@@ -39,25 +39,25 @@ ids! {
         Albedo, AlbedoFaded, AlbedoCopy, AlbedoDecals, ObjectAlbedoDecals, DecalsAlbedo, DecalsBump, DecalsLit, DecalsWater,
         SinglePass, SinglePassFar, SinglePassObjects, SinglePassMask, SinglePassComposite,
         StaticLighting, StaticLightingFaded, SkyTransparents, ShadowedTransparents, SolidParticles, Transparents,
-        TransparentsBehind, Particles, CheapParticles, Trails, EffectScenery, DetailObjects,
+        TransparentsBehind, Particles, CheapParticlesUpdate, CheapParticles, Trails, EffectScenery, DetailObjects,
         // Halo CE and Halo 2 layers
         MirrorClear, MirrorView, MirrorReflections, MirrorGlass, ReflectionMask, Objects, ObjectDecals, Lightmap,
         ObjectLightmap, LightmapProbe, StructureDiffuse, StructureTransparent, DecalsLight, DecalsPrimary, DecalsSecondary, SpecularLights,
         DynamicLights, LightAlbedo, LightDiffuse, LightSpecular, LightReceivers, TexAccum, Environment, DecalLayer, SelfIllumination, Overlay,
         DepthAsColor, FrameCopy, Hologram, HologramCopy,
         // lights and shadows
-        ShadowMaskClear, ShadowStencil, ShadowMap, ShadowBlurAcross, ShadowBlurDown, ShadowApply, SunShadowMap, SunShadowApply,
+        ShadowMaskClear, ShadowDepthCopy, ShadowStencil, ShadowMap, ShadowBlurAcross, ShadowBlurDown, ShadowApply, SunShadowMap, SunShadowApply,
         SelfShadowMap, SelfShadowMask, SelfShadowApply, LightShadowMap, LightShadowBlur,
         ScreenLights, ScreenLightsSubtract, ForwardLights, ForwardLightsSubtract, RerenderLight, LightCones, ObjectLights,
         SsaoDepth, SsaoMask, SsaoMaskMax, SsaoStamp, SsaoBlur, SsaoApply,
         // fog, water, weather
         AtmosphericFog, FogTable, ScreenFog, FogScreen, PlanarFog, PatchyFogDepth, PatchyFogLayers, PatchyFog,
         VolumeFogClear, VolumeFogStencil, VolumeFogDepth, VolumeFogOverlap, VolumeFogBlur, VolumeFog,
-        RippleApply, RippleSlope, WaterReflectionClear, WaterReflection, WaterCopy, WaterDepthCopy, WaterEdgeBlend, Water, WaterDepth,
+        RippleApply, RippleSlope, WaterReflectionClear, WaterReflection, WaterCopy, WaterDepthCopy, WaterEdgeBlend, WaterTessellation, Water, WaterDepth,
         UnderwaterCopy, UnderwaterFog, Weather, WeatherPlates, RainShelter, Rain, Splashes,
         // effects on the picture
         CamoLightClear, CamoLight, BehindCopy, CamoDepth, Camo, CamoBloomSource, CamoBackdrop, BackdropMap, BackdropKeptClear, BackdropKept, Backdrop, Shield, ScopeScreen,
-        DistortionAccumulate, DistortionCopy, DistortionApply, FlareCount, Flares, SunGlowMask, SunGlowCopy, SunGlowBlur, SunGlow,
+        DistortionAccumulate, DistortionCopy, DistortionApply, FirstPersonEffects, FlareCount, Flares, SunGlowMask, SunGlowCopy, SunGlowBlur, SunGlow,
         BloomSource, BloomThreshold, BloomThresholdLdr, BloomDown, BloomBlurAcross, BloomBlurDown, BloomAdd, Exposure,
         LightShaftsExtract, LightShaftsDown, LightShaftsMarch, LightShaftsAdd,
         Resolve, MotionBlur, DepthOfField, ScreenShaders, ScreenBlur, Composite, Fxaa, Visr, Gamma,
@@ -66,6 +66,8 @@ ids! {
         // editor
         HelpersUnder, HelpersOver, Labels, Wireframe, PlainDepth, PlainOpaque, PlainTransparents, PlainEncode,
         CeFogScreenDepth, CeFogScreenCoverage,
+        // the page of an object of Halo 3
+        SoftFadeDepth,
     }
 }
 
@@ -86,7 +88,8 @@ ids! {
         HelpersDepth, Spare0, Spare1, RerenderShadowMap,
         HologramSurface, HologramDepth, HologramCombined, HologramBackground, LightShaftsTemp, DistortionSource,
         CeFogScreenDepth, CeFogScreenCoverage, BackdropMap, BackdropThrough, BackdropKept, BackdropKeptBehind,
-        GammaSource,
+        GammaSource, ShadowDepth, SoftFadeDepth,
+        ScaledPicture, StillDisplacement, LightShadowDepth, TurnedNormal,
     }
 }
 

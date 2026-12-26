@@ -16,12 +16,12 @@ pub const MOST_ITERATIONS: i32 = 15;
 /// Its passes, a sheet that keeps coming apart included.
 pub const MOST_PASSES: usize = 16;
 
-/// How far Reach's `cloth_enforce_attachments` (the 360's 0x82C8F9B0) lets
-/// the object's bounding sphere move before it carries the whole sheet along.
+/// How far `cloth_enforce_attachments` (Reach's on the 360 0x82C8F9B0, Halo 2
+/// Sapien 0xA53BA0) lets the object's bounding sphere move before it carries the whole sheet along.
 pub const CENTER_JUMP: f32 = 0.4;
 
-/// The relaxations Reach's `cloth_new_attachment` (the 360's 0x82C8E2F0)
-/// settles a new sheet with.
+/// The relaxations `cloth_new_attachment` (Reach's on the 360 0x82C8E2F0,
+/// Halo 2 Sapien 0xA541B0) settles a new sheet with.
 pub const NEW_SHEET_RELAXATIONS: usize = 5;
 
 pub const ERROR_MAX: f32 = 2.0;
@@ -59,18 +59,18 @@ pub struct ClothRules {
     /// Whether the name the preview lists a sheet by keeps the tag's
     /// `.cloth` ([`Self::sheet_name`]).
     pub region_keeps_extension: bool,
-    /// `cloth_reset_flag_to_default_positions`: Halo 2 and 3 move the sheet up
-    /// to its first pin; Reach's leaves it at the world's origin.
+    /// `cloth_reset_flag_to_default_positions`: Halo 3 moves the sheet up to
+    /// its first pin; Halo 2's and Reach's leave it at the world's origin.
     pub rests_at_first_pin: bool,
-    /// Reach's `cloth_enforce_attachments` first carries the whole sheet with
+    /// Halo 2's and Reach's `cloth_enforce_attachments` first carries the whole sheet with
     /// the object's bounding sphere, where that has jumped.
     pub follows_center: bool,
     /// `cloth_constrain_positions_relaxation`'s limits: the iterations a pass
     /// runs, and the passes before it gives up.
     pub most_iterations: i32,
     pub most_passes: usize,
-    /// Reach's `cloth_new_attachment` pins a new sheet and relaxes it five
-    /// times.
+    /// Halo 2's and Reach's `cloth_new_attachment` pins a new sheet and
+    /// relaxes it five times.
     pub settles_new_sheet: bool,
     /// Whose wind blows the sheets.
     pub wind: ClothWind,
@@ -126,9 +126,10 @@ impl ClothRules {
     pub const HALO3: Self = super::cloth_rules_halo3::CLOTH;
     pub const ODST: Self = Self::HALO3;
     pub const REACH: Self = super::cloth_rules_reach::CLOTH;
-    pub const HALO4: Self = Self::REACH;
+    /// Reach's, and Halo 3's distance test (0x1412F63C0).
+    pub const HALO4: Self = Self { distance_cadence: true, ..Self::REACH };
     pub const H2A: Self = Self::HALO4;
-    pub const PLAIN: Self = Self::REACH;
+    pub const PLAIN: Self = Self { distance_cadence: false, ..Self::REACH };
 
     /// The name the preview lists the sheet of the tag at `path` by, beside
     /// the model's regions; no game lists sheets. It is the tag's name; Reach's
@@ -143,6 +144,14 @@ impl ClothRules {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A still Reach sheet far away steps every second, fourth or eighth tick
+    /// (Sapien 0x14115D7B0), as Halo 3's and Halo 4's (Sapien 0x1412F63C0) do.
+    #[test]
+    fn reach_slows_a_still_sheet_far_away() {
+        assert!([ClothRules::HALO3, ClothRules::REACH, ClothRules::HALO4].iter().all(|rules| rules.distance_cadence));
+        const { assert!(!ClothRules::PLAIN.distance_cadence, "control") };
+    }
 
     /// Reach lists a sheet as its tag's whole name, apart from any region a
     /// model's variant names; the others as the tag's name.

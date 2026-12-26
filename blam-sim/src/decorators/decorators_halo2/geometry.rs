@@ -6,6 +6,7 @@
 //! Solid and Textured, they face the way that shader would turn them for an
 //! eye looking along +Y.
 
+use blam_tags::math::color_math::rgb_color_to_pixel32_halo2;
 use blam_tags::math::real_math::{cross, nonzero_unit, perpendicular};
 
 use super::DecoratorSlot;
@@ -32,7 +33,7 @@ const DECAL_LIFT: f32 = 0.001;
 /// A quad's corners, in the order the cache builder writes them
 /// (`0xCC1178`, `0xCC11D8`), and its two triangles.
 const CORNERS: [[f32; 2]; 4] = [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]];
-const QUAD: [u32; 6] = [0, 2, 1, 2, 0, 3];
+pub const QUAD: [u32; 6] = [0, 2, 1, 2, 0, 3];
 
 /// The name a type of `set` goes by: its class's and permutation's.
 pub fn halo_2_type_name(set: &Halo2Set, class: usize, permutation: usize) -> String {
@@ -88,25 +89,11 @@ pub fn placement_color(permutation: &Permutation, record: &Record, light: f32) -
 }
 
 /// A color as a vertex's `D3DCOLOR` holds it, as MCC Halo 2 Sapien's cache
-/// build (`0x8067C0`, after the placement color `0x80C320`) packs it with
-/// `real_rgb_color_to_pixel32` (`0x5C7E40`): each channel times 255 on the
-/// x87 stack, stored by `fistp` in the default rounding (to nearest, ties to
-/// even), and its low byte kept (`and 0FFh`); no alpha. A channel past 0 to 1
-/// (which the function's `assert_valid_real_rgb_color` complains of) wraps
-/// round rather than holding at the end.
+/// build (`0x8067C0`, after the placement color `0x80C320`) packs it: by
+/// [`rgb_color_to_pixel32_halo2`], with no alpha.
 pub fn vertex_color(color: [f32; 3]) -> [f32; 4] {
-    let [r, g, b] = color.map(|channel| f32::from(pixel_byte(channel)) / 255.0);
+    let [r, g, b] = rgb_color_to_pixel32_halo2(color).map(|byte| f32::from(byte) / 255.0);
     [r, g, b, 0.0]
-}
-
-/// One channel of `real_rgb_color_to_pixel32`: `fistp` of `channel · 255`
-/// (exact in the x87's precision, so in an `f64`), whose low byte is kept. A
-/// product past what an `i32` holds is stored as the integer indefinite,
-/// 0x80000000, whose low byte is 0.
-fn pixel_byte(channel: f32) -> u8 {
-    let scaled = (f64::from(channel) * 255.0).round_ties_even();
-    let stored = if (-2_147_483_648.0..2_147_483_648.0).contains(&scaled) { scaled as i32 } else { i32::MIN };
-    stored as u8
 }
 
 /// `set`'s records as a model: a region and a batch per permutation, each drawn
@@ -385,13 +372,52 @@ fn quad(
     }
 }
 
-/// A decal on the ground beneath its placement (`sub_6B0090`): its corners
-/// `((x − rx)·W, (y − ry)·H, 0)` in the frame of the ground's
-/// perpendicular turned by its yaw, the ground's left of that and its
-/// normal, lifted off the ground a little. A projected decal is clipped to
-/// the level in game; on flat ground it is the same quad. `upright` stands a
-/// decal's sprite up a wall (its tangent `+Z`), which flat ground has none
-/// of to stand along.
+/// How far off its placement a floating decal's ray starts.
+const DECAL_RAY_START: f32 = 0.1;
+
+/// The ray that finds a floating decal's surface (MCC Sapien `0x804740`): from
+/// just off the placement at `position`, one of its stored normals down.
+pub fn floating_decal_ray(position: [f32; 3], record: &Record) -> ([f32; 3], [f32; 3]) {
+    let normal = record.normal();
+    (std::array::from_fn(|axis| position[axis] + normal[axis] * DECAL_RAY_START), normal.map(|n| -n))
+}
+
+/// A floating decal's corners and where each reads its sprite, on the surface
+/// its ray met at `ground` (MCC Sapien `0x804740`): `((x − rx)·W, (y − ry)·H,
+/// 0)` in the frame of the surface's perpendicular turned by its yaw, the
+/// surface's left of that and its normal, lifted a little. An `upright` one
+/// stands along the world's up instead, its yaw an eighth of that about a
+/// quarter turn. `None`: nothing to see of the sprite.
+pub fn floating_decal(plate: Option<&Plate>, permutation: &Permutation, record: &Record, ground: [f32; 3], normal: [f32; 3]) -> Option<[([f32; 3], [f32; 2]); 4]> {
+    use std::f32::consts::{FRAC_PI_2, PI};
+    let sprite = sprite(plate, permutation, record);
+    let ([wide, high], [rx, ry]) = sprite_size(plate, sprite, record.scale(permutation.scale));
+    if wide <= 0.0 || high <= 0.0 {
+        return None;
+    }
+    let [left, right, top, bottom] = sprite.bounds;
+    let (toward, angle) = if permutation.upright {
+        ([0.0, 0.0, 1.0], (record.yaw() - PI - UPRIGHT_LEAN) * 0.125 + FRAC_PI_2)
+    } else {
+        (perpendicular(normal), record.yaw())
+    };
+    let (sin, cos) = angle.sin_cos();
+    let across = cross(normal, toward);
+    let along = cross(across, normal);
+    let forward: [f32; 3] = std::array::from_fn(|axis| across[axis] * sin + along[axis] * cos);
+    let sideways: [f32; 3] = std::array::from_fn(|axis| across[axis] * cos - along[axis] * sin);
+    Some(CORNERS.map(|[cx, cy]| {
+        let offset = [(cx - rx) * wide, (cy - ry) * high];
+        let position = std::array::from_fn(|at| ground[at] + normal[at] * DECAL_LIFT + forward[at] * offset[0] + sideways[at] * offset[1]);
+        (position, [if cx > 0.0 { left } else { right }, if cy > 0.0 { bottom } else { top }])
+    }))
+}
+
+/// Taken off an `upright` decal's yaw.
+const UPRIGHT_LEAN: f32 = 0.209_439_52;
+
+/// A decal on the flat ground a set stands on by itself. A projected one is
+/// cut from the level's surfaces in game; on flat ground it is the same quad.
 fn decal(
     plate: Option<&Plate>,
     permutation: &Permutation,
@@ -399,32 +425,19 @@ fn decal(
     color: [f32; 3],
     built: &mut Built,
 ) {
-    let sprite = sprite(plate, permutation, record);
-    let ([wide, high], [rx, ry]) = sprite_size(plate, sprite, record.scale(permutation.scale));
-    let [left, right, top, bottom] = sprite.bounds;
     let normal = [0.0, 0.0, 1.0];
-    let (sin, cos) = record.yaw().sin_cos();
-    let along = perpendicular(normal);
-    let across = cross(normal, along);
-    let forward: [f32; 3] = std::array::from_fn(|axis| along[axis] * cos + across[axis] * sin);
-    let sideways = cross(normal, forward);
     let [x, y, _] = record.position();
-    let ground = [x, y, DECAL_LIFT];
-    let mut corners = [0; 4];
-    for (corner, [cx, cy]) in corners.iter_mut().zip(CORNERS) {
-        let offset = [(cx - rx) * wide, (cy - ry) * high];
-        let position = std::array::from_fn(|at| {
-            ground[at] + forward[at] * offset[0] + sideways[at] * offset[1]
-        });
-        let u = if cx > 0.0 { left } else { right };
-        let v = if cy > 0.0 { bottom } else { top };
+    // Flat ground has no wall to stand an upright one along.
+    let flat = Permutation { upright: false, ..permutation.clone() };
+    let Some(placed) = floating_decal(plate, &flat, record, [x, y, 0.0], normal) else { return };
+    let corners = placed.map(|(position, texcoord)| {
         let stream = DecoratorStreamVertex {
             origin: position,
             color: vertex_color(color),
             ..Default::default()
         };
-        *corner = built.vertex(position, normal, [u, v], stream);
-    }
+        built.vertex(position, normal, texcoord, stream)
+    });
     for face in [QUAD, [QUAD[0], QUAD[2], QUAD[1], QUAD[3], QUAD[5], QUAD[4]]] {
         built.indices.extend(face.map(|at| corners[at as usize]));
     }
@@ -434,6 +447,34 @@ fn decal(
 mod tests {
     use super::*;
     use crate::decorators::decorator_tag_definitions_halo2::{Class, FADE_RATES};
+
+    /// A floating decal lies on the surface its ray met, whatever way that
+    /// faces, turned about its normal; an upright one stands up its wall.
+    #[test]
+    fn a_floating_decal_lies_on_its_surface() {
+        use blam_tags::math::real_math::dot;
+        let sub = |a: [f32; 3], b: [f32; 3]| -> [f32; 3] { std::array::from_fn(|axis| a[axis] - b[axis]) };
+        let record = Record { class: 0, permutation: 0, yaw: 4, tint: 0, scale: 0, normal: [15, 8, 8], cell: [0; 3], place: [0; 3] };
+        let plate = Plate { size: [256.0; 2], sequences: Vec::new() };
+        let ground = [5.0, 6.0, 7.0];
+        for normal in [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.6, 0.0, 0.8]] {
+            for upright in [false, true] {
+                let permutation = Permutation { upright, scale: [1.0; 2], ..Default::default() };
+                let corners = floating_decal(Some(&plate), &permutation, &record, ground, normal).expect("a whole image");
+                for (corner, _) in corners {
+                    assert!((dot(sub(corner, ground), normal) - DECAL_LIFT).abs() < 1e-5, "{normal:?} {upright}: {corner:?}");
+                }
+            }
+        }
+        // Up a wall the yaw only leans it: its first edge climbs the wall.
+        let permutation = Permutation { upright: true, scale: [1.0; 2], ..Default::default() };
+        let corners = floating_decal(Some(&plate), &permutation, &record, ground, [1.0, 0.0, 0.0]).expect("a whole image");
+        let edge = sub(corners[1].0, corners[0].0);
+        assert!(edge[2].abs() > 4.0 * edge[1].abs(), "{edge:?}");
+        // The ray starts off the placement and goes down its own normal.
+        let (from, ray) = floating_decal_ray(ground, &record);
+        assert_eq!((from[0], ray[0]), (5.1, -1.0));
+    }
 
     /// All of a permutation's placements are one batch, with a stream vertex
     /// for each vertex; a type without a shader is a region with nothing in it.

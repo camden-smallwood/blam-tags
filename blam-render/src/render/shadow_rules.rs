@@ -76,7 +76,8 @@ pub enum SsaoKind {
 }
 
 /// The camera's share of who casts: a caster out of view still counts while a
-/// ball of three times its radius meets the view (Reach S 0x140A53F80).
+/// ball of three times its radius meets the view (Reach S 0x140A53F80). Halo 4
+/// and H2A have no such ball.
 const SPHERE_SCALE: f32 = 3.0;
 
 /// Texels of an object's map: `clamp(int(512 x resolution), 16, 512)`, never
@@ -98,10 +99,12 @@ const REACH_BUDGET: BudgetRules =
     BudgetRules { limit: 5, over_twice: 0.9, over: 0.985, restore: BudgetRestore::Times(1.01), least: 0.000_1, most: 1.0, dead_band: 1 };
 
 /// Halo 3 and ODST. The direction is turned down and falls at least 0.1
-/// (Halo 3 S 0x140814F30, ODST S 0x1408B16EB).
+/// (Halo 3 S 0x140814F30, ODST S 0x1408B16EB). A dead biped's shadow goes from 2
+/// to 3 seconds after its death, one placed dead counting from when it is made
+/// (Halo 3 S 0x140815A10, ODST S 0x1408B19F0): at rest it has none.
 const HALO3_OBJECT: ObjectShadowRules = ObjectShadowRules {
     direction_floor: Some(-0.1),
-    sphere_scale: SPHERE_SCALE,
+    sphere_scale: Some(SPHERE_SCALE),
     budget: growing_budget(5),
     alpha: ShadowAlpha::Halo3,
     side: SIDE,
@@ -112,7 +115,7 @@ const HALO3_OBJECT: ObjectShadowRules = ObjectShadowRules {
 /// The distance of a dead unit counts three times (Halo 4 S 0x140ADEA43).
 const HALO4_OBJECT: ObjectShadowRules = ObjectShadowRules {
     direction_floor: Some(-0.4),
-    sphere_scale: SPHERE_SCALE,
+    sphere_scale: None,
     budget: growing_budget(4),
     alpha: ShadowAlpha::Halo4,
     side: SIDE,
@@ -155,7 +158,7 @@ const fn classic_apply(cull: CullKey) -> ShadowApplyRules {
 }
 
 /// Lights in the order of the list, none cut.
-const LISTED: LightChoiceRules = LightChoiceRules { order: LightOrder::Listed, budget: None, cheap_cap: 0, cut: None };
+const LISTED: LightChoiceRules = LightChoiceRules { order: LightOrder::Listed, budget: None, cheap_cap: 0, cut: None, fade_scale: 1.0 };
 
 /// Halo 3 and ODST: by priority, with fades over time. The order alone caps
 /// them, by the level's throttles.
@@ -238,7 +241,7 @@ impl ShadowRules {
     pub const REACH: Self = Self {
         object: Some(ObjectShadowRules {
             direction_floor: Some(-0.1),
-            sphere_scale: SPHERE_SCALE,
+            sphere_scale: Some(SPHERE_SCALE),
             budget: REACH_BUDGET,
             alpha: ShadowAlpha::Reach,
             side: ShadowSide { high_quality: true, ..SIDE },

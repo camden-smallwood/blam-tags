@@ -4,7 +4,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use super::vertex_stages::{CLASSIFICATIONS, HALO1_PROGRAMS, HALO2_PROGRAMS, Halo1Vertex, Halo2Vertex};
+use super::vertex_registers::{BAKED_LIGHTMAPS, HALO1_SURFACES, HALO2_SURFACES};
+use super::vertex_stages::{CLASSIFICATIONS, Halo1Vertex, Halo2Vertex};
 use super::{Dx9Pixel, pixel_stage};
 use crate::hlsl::emit::{LinkedPass, Stage};
 use crate::hlsl::naga_check::naga_check;
@@ -29,20 +30,45 @@ impl ShaderSources for KitFiles {
     }
 }
 
-/// Our stages read nothing.
-struct NoFiles;
+/// A vertex shader as Halo 2's tags have it, whatever the tag, by the element
+/// asked for: the second has one node, the seventh some.
+struct OneShader;
 
-impl ShaderSources for NoFiles {
-    fn file(&self, _: &ShaderFile) -> Result<Arc<SourceText>, SourceError> {
-        Err(SourceError::Missing)
+impl ShaderSources for OneShader {
+    fn file(&self, file: &ShaderFile) -> Result<Arc<SourceText>, SourceError> {
+        let ShaderFile::Tag { group: [b'v', b'r', b't', b'x'], field, .. } = file else { return Err(SourceError::Missing) };
+        let skinned = field.contains("dx11[6]");
+        let nodes = if skinned { ", float4 n : BLENDINDICES0, float4 w : BLENDWEIGHT0" } else { "" };
+        let place = if skinned {
+            "int4 a0; float4 at = n * c[7].wwww; a0.x = at.x; float4 r0 = float4(0, 0, 0, 1); \
+             r0.x = dot(p, w.xxxx * c[a0.x + 50]); r0.y = dot(p, w.xxxx * c[a0.x + 51]); r0.z = dot(p, w.xxxx * c[a0.x + 52]);"
+        } else if field.contains("dx11[1]") {
+            "float4 r0 = float4(dot(p, c[50]), dot(p, c[51]), dot(p, c[52]), 1);"
+        } else {
+            "float4 r0 = p;"
+        };
+        Ok(Arc::new(SourceText::of(&format!(
+            "struct VS_OUTPUT {{ float4 oPos : SV_POSITION; float4 oT0 : TEXCOORD0; float4 oT7 : TEXCOORD7; }};\n\
+             float4 c[96*2+16] : register(c0);\n\
+             VS_OUTPUT main(float4 p : POSITION0, float4 t : TEXCOORD0{nodes}) {{\n\
+             \x20   VS_OUTPUT o;\n    {place}\n    float4 oPos = float4(dot(r0, c[0]), dot(r0, c[1]), dot(r0, c[2]), dot(r0, c[3]));\n\
+             \x20   o.oT0 = t * c[18 + 2].xyyy + c[18 + 2].zwww;\n    o.oPos = float4(oPos.x, oPos.y, c[10].z + c[10].w * oPos.w, oPos.w);\n\
+             \x20   o.oT7 = oPos;\n    return o;\n}}\n"
+        ))))
     }
 }
 
 /// `pixel` behind a vertex stage, through naga.
 pub(super) fn linked(pixel: &Dx9Pixel) -> Result<(), String> {
-    let vertex = Halo2Vertex::World;
-    let text = vertex.text(&NoFiles).map_err(|fault| format!("{:?}", fault.why))?;
-    let linked = link_dx9(&text, pixel, &vertex.link_rules())?;
+    let outputs = |write: &dyn Fn(&str, &str) -> String| -> String {
+        VARYINGS.iter().map(|(name, _)| write(if *name == "v_fog" { "float" } else { "vec4" }, name)).collect()
+    };
+    let text = format!(
+        "in vec3 a_position;\n{}void main() {{\n    gl_Position = baboon_draw_view_projection * vec4(a_position, 1.0);\n{}}}\n",
+        outputs(&|ty, name| format!("out {ty} {name};\n")),
+        outputs(&|ty, name| format!("    {name} = {ty}(1.0);\n")),
+    );
+    let linked = link_dx9(&text, pixel, &Dx9LinkRules { kit_clip: false, vertex_bank: None, pin_far: false })?;
     let text = linked.pixel.as_deref().ok_or("no pixel stage")?;
     naga_check(text, Stage::Pixel).map(drop).map_err(|why| format!("{why}\n{text}"))
 }
@@ -73,42 +99,80 @@ fn semantics(linked: &LinkedPass) -> Vec<&str> {
     linked.interface.attributes.iter().map(|attribute| attribute.semantic.as_str()).collect()
 }
 
+/// The registers of a surface's stage are the renderer's rows and its vertices
+/// the mesh's, whole. Every stage of the surface finds the place by the same
+/// lines, and hands on the clip position that the depth's digits are from.
 #[test]
-fn every_halo_2_stage_links() {
-    let lightmaps = HALO2_PROGRAMS.iter().filter_map(|(name, _)| name.strip_prefix("lightmap_dynamic"));
-    let baked = lightmaps.flat_map(|rest| [format!("lightmap_perpixel{rest}"), format!("lightmap_pervertex{rest}")]);
-    for name in HALO2_PROGRAMS.iter().map(|(name, _)| (*name).to_owned()).chain(baked) {
-        for (classification, nodes) in [(0, false), (1, false), (6, true)] {
-            let vertex = tag(&name, classification);
-            let text = vertex.text(&NoFiles).unwrap();
-            let linked = checked(&name, &text, &vertex.link_rules());
-            assert_eq!(semantics(&linked).contains(&"BLENDWEIGHT0"), nodes, "{name}");
-            assert_eq!(semantics(&linked).contains(&"TEXCOORD2"), name.starts_with("lightmap_per") || name.starts_with("prt"), "{name}");
-        }
+fn a_halo_2_surface_reads_the_renderers_rows() {
+    for (classification, nodes) in [(0, false), (1, false), (6, true)] {
+        let vertex = tag("lightmap_dynamic_tex", classification);
+        let text = vertex.text(&OneShader).unwrap_or_else(|fault| panic!("{:?}", fault.why));
+        assert!(!text.contains("c[") && text.contains("u_texture_rows[2]") && text.contains("(-baboon_view_row(1))"), "{text}");
+        assert_eq!(text.contains("node_row(int("), nodes, "{text}");
+        assert_eq!((text.contains("uniform vec4 u_bones[192];"), text.contains("uniform vec4 u_bones[3];")), (nodes, classification == 1), "{text}");
+        let linked = checked("lightmap_dynamic_tex", &text, &vertex.link_rules());
+        assert_eq!(semantics(&linked).contains(&"BLENDWEIGHT0"), nodes);
+        assert!(text.contains("v_tc7 = "), "{text}");
     }
-    let rigid = tag("hologram", 1).text(&NoFiles).unwrap();
-    assert!(rigid.contains("uniform vec4 u_bones[3];") && !tag("hologram", 0).text(&NoFiles).unwrap().contains("u_bones"));
+    // `water_static` has codes for vertices in the world and for one node, so
+    // a skinned mesh's are brought into the world first.
+    let brought = tag("water_static", 6);
+    let text = brought.text(&OneShader).unwrap();
+    assert!(text.contains("a_POSITION0 = (vec4(brought_point(), 1.0));") && text.contains("uniform vec4 u_bones[192];"), "{text}");
+    checked("water_static", &text, &brought.link_rules());
 }
 
-/// A `*_sky` shader is its namesake on the far plane.
+/// A `*_sky` shader is on the far plane, and so is what is drawn there.
 #[test]
 fn a_sky_stage_is_pinned_to_the_far_plane() {
     let (near, far) = (tag("transparent_generic_default", 0), tag("transparent_generic_default_sky", 0));
-    assert_eq!(near.text(&NoFiles).unwrap(), far.text(&NoFiles).unwrap());
-    assert!(!near.link_rules().pin_far && far.link_rules().pin_far);
-    assert_eq!(Halo2Vertex::World.text(&NoFiles).unwrap(), near.text(&NoFiles).unwrap());
+    assert!(!near.link_rules().pin_far && far.link_rules().pin_far && near.clone().at_far_plane().link_rules().pin_far);
+    assert_eq!(Halo2Vertex::World.source_file(), near.source_file());
+    assert!(!near.uses_scale_rows() && !far.uses_scale_rows() && tag("hologram", 0).uses_scale_rows());
 }
 
+/// Every vertex shader asks for the code that MCC runs, a surface's and one
+/// with its own bank of registers alike: the grid's `water` once took the
+/// `dx9` code, which reads the picture behind it another way.
 #[test]
-fn every_halo_ce_stage_links() {
-    for (name, _) in HALO1_PROGRAMS {
-        let vertex = kit(name);
-        let text = vertex.text(&NoFiles).unwrap();
-        let linked = checked(name, &text, &vertex.link_rules());
-        assert!(!semantics(&linked).contains(&"BLENDWEIGHT0"), "{name}");
-        let model = vertex.for_mesh(true);
-        let linked = checked(name, &model.text(&NoFiles).unwrap(), &model.link_rules());
-        assert!(semantics(&linked).contains(&"BLENDWEIGHT0"), "{name}");
+fn halo_2_shaders_take_the_dx11_code() {
+    let baked = BAKED_LIGHTMAPS.map(|prefix| format!("{prefix}_tex"));
+    let banks = ["water", "effect", "particle", "particle_distortion", "weather_particle", "decal", "screen"].map(str::to_owned);
+    for name in HALO2_SURFACES.iter().map(|(name, _)| (*name).to_owned()).chain(baked).chain(banks) {
+        for classification in [0, 1, 6] {
+            let Some(ShaderFile::Tag { field, .. }) = tag(&name, classification).source_file() else { panic!("{name}: no tag") };
+            assert!(field.starts_with("geometry classifications dx11["), "{name}: {field}");
+        }
+    }
+    let grid = Halo2Vertex::Decorator(r"rasterizer\vertex_shaders_dx9\water[0]".to_owned());
+    assert!(matches!(grid.source_file(), Some(ShaderFile::Tag { field: "geometry classifications dx11[0]/code", .. })));
+    assert!(grid.link_rules().kit_clip && tag("screen", 0).link_rules().kit_clip);
+}
+
+/// Without the kit's file there is no stage, and the fault names the file.
+#[test]
+fn a_missing_file_is_named() {
+    for (vertex, file) in [(Halo1Vertex::Screen, "screen.vsh"), (Halo1Vertex::Model, "model_fogged.vsh"), (kit("transparent_plasma"), "transparent_plasma_m.vsh")] {
+        let fault = vertex.text(&OneShader).unwrap_err();
+        assert_eq!(fault.why, ShaderFaultKind::MissingFile(ShaderFile::Kit(format!("shaders\\vsh\\{file}"))));
+    }
+}
+
+/// With `BLAM_TEST_HCEEK`, every surface's stage links for a level's vertices
+/// and for an object's, with the renderer's rows for all of its registers.
+#[test]
+fn every_halo_ce_surface_links() {
+    let Some(root) = blam_tags::test_kits::kit_tags("BLAM_TEST_HCEEK") else { return };
+    let sources = KitFiles::beside(&root);
+    let text = |vertex: &Halo1Vertex| vertex.text(&sources).unwrap_or_else(|fault| panic!("{vertex:?}: {:?}", fault.why));
+    for (name, ..) in HALO1_SURFACES {
+        for skinned in [false, true] {
+            let vertex = kit(name).for_mesh(skinned);
+            let text = text(&vertex);
+            assert!(!text.contains("uniform vec4 c["), "{name}: {text}");
+            let linked = checked(name, &text, &vertex.link_rules());
+            assert_eq!(semantics(&linked).contains(&"BLENDWEIGHT0"), skinned, "{name}");
+        }
     }
     for vertex in [
         Halo1Vertex::Model,
@@ -118,21 +182,23 @@ fn every_halo_ce_stage_links() {
         Halo1Vertex::TransparentLit,
         Halo1Vertex::GlassDiffuseLight,
     ] {
-        checked(&format!("{vertex:?}"), &vertex.text(&NoFiles).unwrap(), &vertex.link_rules());
+        checked(&format!("{vertex:?}"), &text(&vertex), &vertex.link_rules());
     }
-    let fault = Halo1Vertex::Screen.text(&NoFiles).unwrap_err();
-    assert_eq!(fault.why, ShaderFaultKind::MissingFile(ShaderFile::Kit("shaders\\vsh\\screen.vsh".to_owned())));
-}
 
-/// Only a surface with a lightmap page has the page's coordinates: what
-/// draws glass on an object feeds none.
-#[test]
-fn glass_reads_the_lightmap_page_only_where_there_is_one() {
+    // Only a surface with a lightmap page has the page's coordinates: what
+    // draws glass on an object feeds none.
     for (vertex, page) in [(Halo1Vertex::GlassDiffuseLight, true), (kit("transparent_glass_diffuse_light"), false)] {
-        let linked = checked("glass", &vertex.text(&NoFiles).unwrap(), &vertex.link_rules());
+        let linked = checked("glass", &text(&vertex), &vertex.link_rules());
         assert_eq!(semantics(&linked).contains(&"TEXCOORD1"), page);
-        assert_eq!(linked.vertex.contains("v_tc2.xy = a_lightmap_texcoord;"), page);
-        assert!(!semantics(&linked).contains(&"BLENDWEIGHT0"));
+    }
+
+    // A shiny part fades by where its object is, not by where it is itself
+    // (sapien 0x61EEF0), so that all parts of one object fade together.
+    let model = text(&Halo1Vertex::Model);
+    assert!(model.contains("faded(u_tints[0])") && model.contains("uniform vec4 u_object_center;"), "{model}");
+    // The fog's rows are read by every stage that fogs.
+    for name in ["model", "transparent_generic", "transparent_glass_tint", "transparent_plasma", "transparent_water_opacity"] {
+        assert!(text(&kit(name)).contains("u_gel_rows["), "{name}");
     }
 }
 
@@ -159,6 +225,11 @@ fn ce_environment_kit_stages_trim_their_static_vertex_banks() {
         (Halo1Vertex::Environment, 17),
         (kit("environment_texture"), 13),
         (kit("environment_fog"), 9),
+        // These four have only the registers they read.
+        (kit("convolution"), 8),
+        (kit("lens_flare"), 5),
+        (kit("screen"), 5),
+        (kit("screen2"), 11),
     ] {
         let name = format!("{vertex:?}");
         let text = vertex.text(&sources).unwrap_or_else(|fault| panic!("{name}: {:?}", fault.why));
@@ -171,15 +242,6 @@ fn ce_environment_kit_stages_trim_their_static_vertex_banks() {
             assert_eq!(block.members[0].offset, 0, "{name}");
         }
     }
-}
-
-/// A shiny part fades by where its object is, not by where it is itself
-/// (sapien 0x61EEF0), so that all parts of one object fade together.
-#[test]
-fn a_models_reflection_fades_by_the_objects_center() {
-    let text = Halo1Vertex::Model.text(&NoFiles).unwrap();
-    let center = text.split("void main()").nth(1).expect("a main").matches("object_center()").count();
-    assert!(center > 0 && text.contains("uniform vec4 u_object_center;"), "{text}");
 }
 
 /// With `BLAM_TEST_HCEEK`, every vertex shader of the kit links as a stage of
@@ -203,101 +265,4 @@ fn every_kit_vertex_shader_validates() {
         let text = vertex.text(&kit).unwrap_or_else(|fault| panic!("{file}: {:?}", fault.why));
         checked(&file, &text, &vertex.link_rules());
     }
-}
-
-/// Halo CE's vertex fog (the fog block of the kit's `transparent_*.vsh`)
-/// runs only when the draw sets texture row 9's `w`, and after the stage's
-/// own outputs, which it scales: every transparent stage fogs both fades
-/// (`D0.a`, `D1`), glass and plasma `D0.a` alone, water's opacity writes the
-/// atmospheric term to `T2`, the bumped reflections `T4`. The model stage
-/// writes the planar term to `D0.a`.
-#[test]
-fn transparent_stages_fog_only_when_the_level_feeds_it() {
-    const GATE: &str = "if (u_texture_rows[9].w != 0.0)";
-    let text = |vertex: Halo1Vertex| {
-        let name = format!("{vertex:?}");
-        let text = vertex.text(&NoFiles).unwrap_or_else(|fault| panic!("{name}: {:?}", fault.why));
-        let main = text.split_once("void main()").map(|(_, main)| main.to_owned()).unwrap_or_else(|| panic!("{name}: no main"));
-        (name, main)
-    };
-    for vertex in [Halo1Vertex::Transparent, Halo1Vertex::TransparentCube, Halo1Vertex::TransparentLit, kit("transparent_generic_screenspace")] {
-        let (name, main) = text(vertex);
-        let (before, after) = main.split_once(GATE).unwrap_or_else(|| panic!("{name}: no fog block"));
-        assert!(before.contains("v_color0 = ") && before.contains("v_color1 = "), "{name}: the fade is written first");
-        assert!(after.contains("v_color0.a *= fog_survival;") && after.contains("v_color1 *= fog_survival;"), "{name}");
-    }
-    let (_, model) = text(Halo1Vertex::Model);
-    let (_, fog) = model.split_once(GATE).expect("the model's fog block");
-    assert!(fog.contains("v_color0.a = fog_planar;"), "`model_fogged.vsh`: {model}");
-    for vertex in [kit("transparent_glass_tint"), kit("transparent_glass_reflection_flat"), kit("transparent_plasma")] {
-        let (name, main) = text(vertex);
-        let (before, after) = main.split_once(GATE).unwrap_or_else(|| panic!("{name}: no fog block"));
-        assert!(before.contains("v_tc0."), "{name}: after the stage's own outputs");
-        assert!(after.contains("v_color0.a *= fog_survival;") && !after.contains("v_color1 *="), "{name}: glass fogs D0.a only");
-    }
-    let (_, water) = text(kit("transparent_water_opacity"));
-    let (_, fog) = water.split_once(GATE).expect("water's fog block");
-    assert!(fog.contains("v_tc2 = vec4(clamp(dot(vec4(position, 1.0), u_gel_rows[0]), 0.0, 1.0));"), "{water}");
-    for vertex in [kit("transparent_glass_reflection_bumped"), kit("transparent_water_reflection")] {
-        let (name, main) = text(vertex);
-        let (_, fog) = main.split_once(GATE).unwrap_or_else(|| panic!("{name}: no fog block"));
-        assert!(fog.contains("v_tc4 = vec4(clamp(fog_z, 0.0, 1.0));") && fog.contains("v_color0.a *= fog_survival;"), "{name}");
-    }
-}
-
-/// The kit's files that do the same as one of our stages line for line take
-/// that stage.
-#[test]
-fn halo_2_files_that_match_a_stage_share_it() {
-    let text = |name: &str| tag(name, 0).text(&NoFiles).unwrap();
-    for same in [
-        &["lightaccum_frustum_no_specular_tex", "lightaccum_frustum_tex_first_person"][..],
-        &["lightaccum_frustum_no_specular_tex_detail", "lightaccum_frustum_tex_first_person_detail", "lightaccum_frustum_tex_first_person_change_color"],
-        &["water_edge_blend", "texture_camera"],
-    ] {
-        for name in &same[1..] {
-            assert_eq!(text(name), text(same[0]), "{name}");
-        }
-    }
-    // Detail at `tc3`, not `tc4` as the gel's own.
-    assert!(text("lightaccum_frustum_no_specular_tex_detail").contains("v_tc3.xy = base * u_texture_rows[1].xy"));
-    assert!(!text("lightaccum_frustum_no_specular_tex").contains("v_tc3.xy = base"));
-}
-
-/// The lightmap pass of a change-color shader reads `Vn11` to `Vn15`, which
-/// the game has at c203 to c207.
-#[test]
-fn a_change_color_lightmap_reads_vn11_to_vn15() {
-    for name in ["lightmap_dynamic_tex_change_color", "lightmap_dynamic_tex_change_color_env"] {
-        let vertex = tag(name, 6);
-        let text = vertex.text(&NoFiles).unwrap();
-        for register in 1..6 {
-            assert!(text.contains(&format!("u_tints[{register}]")), "{name}: Vn{}", register + 10);
-        }
-        let linked = checked(name, &text, &vertex.link_rules());
-        assert!(linked.vertex.contains("u_tints"), "{name}");
-    }
-    let env = tag("lightmap_dynamic_tex_change_color_env", 0).text(&NoFiles).unwrap();
-    assert!(env.contains("v_tc2.xyz = normal * dot(normal, to_eye)"));
-}
-
-/// The water stages read c21 to c25 from the draw; no other stage has them.
-#[test]
-fn only_the_water_stages_read_the_water_rows() {
-    for (name, _) in HALO2_PROGRAMS {
-        let text = tag(name, 0).text(&NoFiles).unwrap();
-        assert_eq!(text.contains("uniform vec4 u_water_rows[5];"), name.starts_with("water_") && name != "water_edge_blend", "{name}");
-    }
-    let pool = tag("water_pool", 0).text(&NoFiles).unwrap();
-    // Held to the screen, and the screen's y turned as the game's runs down.
-    assert!(pool.contains("max(min(screen.xy / screen.w, water_row(0).x), 0.0)"));
-    assert!(pool.contains("vec4(drawn.x, -drawn.y, drawn.zw)"));
-}
-
-/// `transparent_simple_world` draws the vertex's color.
-#[test]
-fn the_simple_world_stage_reads_the_vertex_color() {
-    let vertex = tag("transparent_simple_world", 0);
-    let linked = checked("transparent_simple_world", &vertex.text(&NoFiles).unwrap(), &vertex.link_rules());
-    assert!(semantics(&linked).contains(&"COLOR0"));
 }

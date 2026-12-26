@@ -15,7 +15,10 @@ use blam_shade::uniform_writer::UniformValue;
 use blam_sim::objects::object_placement::ObjectIndex;
 use blam_sim::render::render_view::View;
 
+use crate::rasterizer::rasterizer::DeviceBound;
+use crate::rasterizer::rasterizer_errors::CreateError;
 use crate::rasterizer::{Gpu, GpuTexture, PassState};
+use crate::render::render_frame_graph::GraphCaps;
 use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_instance::DrawableTags;
 use crate::render::render_mesh::PartKind;
@@ -243,6 +246,8 @@ pub struct DrawStage {
     pub indices: Option<Arc<ViewIndices>>,
     /// Selected parts that draw a span of their existing mesh index backing.
     pub mesh_indices: Option<Arc<StageMeshIndices>>,
+    /// Instances whose vertices a compute shader of the frame made and counted.
+    pub indirect: Option<Arc<StageIndirect>>,
     /// Values, textures and index ranges over what the material and the part
     /// say. They belong to the stage, never to the material: two views may
     /// share a material, and preparing one must not change what the other's
@@ -292,6 +297,7 @@ impl Default for DrawStage {
             stipple: None,
             indices: None,
             mesh_indices: None,
+            indirect: None,
             overrides: None,
             copy_before: Vec::new(),
             sorted_groups: Arc::default(),
@@ -312,6 +318,40 @@ pub struct StageParts(pub Vec<(u32, Arc<[u16]>)>);
 /// same index backing, as for a run of structure imposters.
 #[derive(Debug, Clone)]
 pub struct StageMeshIndices(pub Vec<(u32, u16, Range<u32>)>);
+
+/// The counts by instance slot, sorted. Such an instance has one part, whose
+/// pass reads its vertices from a storage buffer by their number.
+#[derive(Debug, Clone)]
+pub struct StageIndirect(pub Vec<(u32, Arc<IndirectArgs>)>);
+
+/// The four words of a draw without indices that a compute shader fills in:
+/// vertices, instances, first vertex, first instance. All 0 until then.
+#[derive(Default)]
+pub struct IndirectArgs(DeviceBound<wgpu::Buffer>);
+
+impl std::fmt::Debug for IndirectArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IndirectArgs").field("made", &self.0.is_made()).finish()
+    }
+}
+
+impl IndirectArgs {
+    const BYTES: u64 = size_of::<wgpu::util::DrawIndirectArgs>() as u64;
+
+    /// The words on `gpu`'s device; refused where it has no indirect draws.
+    pub fn buffer(&self, gpu: &Gpu) -> Result<Arc<wgpu::Buffer>, CreateError> {
+        if !gpu.indirect_draws() {
+            return Err(CreateError::Invalid("the device cannot take a draw's count from a buffer".to_owned()));
+        }
+        let mut usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST;
+        if cfg!(test) {
+            usage |= wgpu::BufferUsages::COPY_SRC;
+        }
+        Ok(self.0.get_or_make(gpu, || {
+            gpu.device.create_buffer(&wgpu::BufferDescriptor { label: Some("indirect draw"), size: Self::BYTES, usage, mapped_at_creation: false })
+        }))
+    }
+}
 
 /// Index ranges made for one view.
 #[derive(Debug, Clone, Default)]
@@ -496,11 +536,8 @@ pub enum DrawOrder {
     /// them, a cluster's instanced geometry and then its own structure parts;
     /// everything else last. Within a group, preserve list order.
     ///
-    /// The order is what keeps an alpha-tested card's quad off what lies
-    /// behind it: the lit pass clips on the albedo target's alpha, and
-    /// where the card's albedo pass clipped that holds the surface behind
-    /// it, so the card's lit pass shades its whole quad; the surface behind,
-    /// drawn later at its own (equal) depth, writes over it again.
+    /// The order shows where two surfaces lie at one depth: the lit pass
+    /// takes equal depth, so the last one drawn stays.
     ClusterTwoPass,
     /// The order of the visible set: decals (creation order), anything the
     /// game does not sort.
@@ -545,6 +582,10 @@ pub struct StageDesc {
     /// never scissored (wgpu's load action clears the whole target), and a
     /// [`StageKind::Copy`] ignores it.
     pub scissor: Option<[u32; 4]>,
+    /// Where the corners of clip space lie, `[x, y, width, height]` in pixels of
+    /// the stage's targets, for a draw that shows a window of what it reads:
+    /// they may lie outside. `None`: [`StageView::viewport`].
+    pub corners: Option<[f32; 4]>,
     /// The blend constant (`BlendFactor::Constant`) set after the pass
     /// begins; `None` leaves wgpu's 0. A material's own replaces it for its
     /// draws.
@@ -584,6 +625,7 @@ impl StageDesc {
             clear: None,
             view: None,
             scissor: None,
+            corners: None,
             blend_constant: None,
             stencil_reference: 0,
             depth_read_only: false,
@@ -704,8 +746,15 @@ fn show_back_faces(stages: &mut [StageDesc]) {
 /// [`StageDesc::reads`]), in the encoder that holds what came before; nothing
 /// is submitted for it.
 pub trait FrameHook: Send + Sync + std::fmt::Debug {
-    /// Prepare device pipelines without recording commands or advancing view history.
-    fn warm(&self, _gpu: &Gpu, _depth: wgpu::TextureFormat) {}
+    /// Prepare device pipelines without recording commands or advancing view
+    /// history. `caps`: the formats of the picture's depth and light.
+    fn warm(&self, _gpu: &Gpu, _caps: &GraphCaps) {}
+
+    /// Whether it also runs when no stage reads what it writes, because
+    /// something else waits for its result.
+    fn runs_unread(&self) -> bool {
+        false
+    }
 
     fn record(&self, cx: &mut HookContext<'_>) -> Result<(), String>;
 }

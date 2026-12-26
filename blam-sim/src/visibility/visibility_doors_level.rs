@@ -34,7 +34,7 @@
 //! [`CreatedObject::gone`]: crate::objects::object_placement::CreatedObject::gone
 //! [`CreatedObject::device_position`]: crate::objects::object_placement::CreatedObject::device_position
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use blam_tags::TagStruct;
 use blam_tags::game::GameFamily;
@@ -42,9 +42,10 @@ use blam_tags::math::RealPoint3d;
 
 use crate::objects::object_bounds::ObjectBounds;
 use crate::objects::object_definitions::ObjectDefinition;
-use crate::objects::object_placement::{ObjectType, placement_transform};
+use crate::objects::object_placement::{LevelObjects, ObjectIndex, ObjectOrigin, ObjectType, placement_transform};
 use crate::physics::collisions::LeafLocator;
 use crate::scenario::scenario::Placement;
+use crate::scenario::scenario_sky::sky_children;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::tag_files::Tags;
@@ -122,6 +123,23 @@ fn placed_sphere(p: &Placement, definition_bounds: Option<ObjectBounds>) -> (Rea
     let world = bounds.world(&placement_transform(p));
     let [x, y, z] = world.center;
     (RealPoint3d { x, y, z }, world.radius)
+}
+
+/// The roots among `objects` whose activity is not that of their own cluster:
+/// - what hangs from a sky, which is active with it;
+/// - a machine that owns door portals, active while a cluster on either side
+///   of one is (the custom activation that `object_should_be_active` asks
+///   for, Halo 4 Sapien `0x14122E2B0`). It counts as active everywhere here.
+pub fn always_active_roots(level: &Level, doors: Option<&LevelDoors>, objects: &LevelObjects) -> BTreeSet<ObjectIndex> {
+    let hung = sky_children(level, objects).into_iter().filter_map(|(object, _)| Some(objects.get(ObjectIndex(object))?.root));
+    // Halo 3 and ODST name a door's machine by its id, the others by its tag.
+    let owns = |machine: &&LevelMachine| machine.door || level.portals.doors.iter().any(|door| door.device_id == Some(machine.unique_id));
+    let owners: BTreeSet<u32> = doors.into_iter().flat_map(|doors| &doors.machines).filter(owns).map(|machine| machine.placement).collect();
+    let machines = objects.iter().filter_map(|(_, object)| match object.origin {
+        ObjectOrigin::Placed { placement, .. } if owners.contains(&placement) => Some(object.root),
+        _ => None,
+    });
+    hung.chain(machines).collect()
 }
 
 /// The level's created machines, their tags read through `tags` (once per

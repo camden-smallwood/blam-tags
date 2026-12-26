@@ -34,7 +34,7 @@ impl ModuleKey {
     pub(crate) fn new(stage: &ShaderStage, shaded_depth: bool) -> Self {
         let knows = |source: &StageSource| match source {
             StageSource::Glsl { source, fragment: true } => source.contains(SHADED_DEPTH),
-            StageSource::Glsl { .. } | StageSource::Wgsl(_) => false,
+            StageSource::Glsl { .. } | StageSource::Compute(_) | StageSource::Wgsl(_) => false,
         };
         Self { stage: stage.id(), shaded_depth: shaded_depth && knows(stage.source()) }
     }
@@ -52,6 +52,9 @@ fn module(gpu: &Gpu, stage: &ShaderStage, key: ModuleKey) -> wgpu::ShaderModule 
             stage: if *fragment { wgpu::naga::ShaderStage::Fragment } else { wgpu::naga::ShaderStage::Vertex },
             defines,
         },
+        StageSource::Compute(source) => {
+            wgpu::ShaderSource::Glsl { shader: (&**source).into(), stage: wgpu::naga::ShaderStage::Compute, defines }
+        }
     };
     gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(stage.label()), source })
 }

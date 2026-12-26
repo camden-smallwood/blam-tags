@@ -184,21 +184,22 @@ fn the_bloom_grows_with_distance_past_where_it_starts() {
 fn a_hologram_scales_highlight_and_inherent_bloom_by_distance() {
     let rules = BloomRules::of(blam_tags::game::GameId::Halo4).expect("Halo 4 has a bloom chain");
     let holograms = H4Holograms {
-        bloom: BloomChain::new(rules),
-        curve: ScreenPass::new("hologram bloom curve", 1, 1, CURVE),
+        bloom: Some(BloomChain::placed(rules, BloomSource::Holograms(SURFACE))),
         combine: ScreenQuad::placed(0, COMBINE),
         composite: ScreenQuad::placed(1, APPLY),
         meshes: Vec::new(),
     };
     let stages = |scale: f32| {
         let mut out = StageList::<Halo4Game>::new();
-        holograms.bloom_stages([1280, 720], scale, &mut out);
+        holograms.bloom_stages(&View::default(), [1280, 720], scale, &mut out);
         out.finish().into_iter().map(|stage| {
-            let constants = match &stage.kind {
-                StageKind::FullScreen(pass) => pass.constants.as_deref().map(<[[f32; 4]]>::to_vec),
+            let StageKind::Draw(draw) = &stage.kind else { panic!("{:?}: a shader of the kit", stage.id) };
+            let values = &draw.overrides.as_ref().expect("its constants").values;
+            let scale = values.iter().find_map(|(_, name, value)| match value {
+                OverrideValue::Vec4(row) if *name == "ps_scale" => Some(*row),
                 _ => None,
-            };
-            (stage.id, constants)
+            });
+            (stage.id, scale.expect("the scale of the pass"))
         }).collect::<Vec<_>>()
     };
     let (near, far) = (stages(1.0), stages(3.0));
@@ -208,11 +209,9 @@ fn a_hologram_scales_highlight_and_inherent_bloom_by_distance() {
         assert_eq!(id, other);
         if *id == StageId::BloomThreshold {
             thresholds += 1;
-            let near = near.as_ref().expect("the curve's constants")[0];
-            let far = far.as_ref().expect("the curve's constants")[0];
-            assert_eq!([near[2], near[3]], [HOLOGRAM_BLOOM.point, HOLOGRAM_BLOOM.inherent]);
-            assert_eq!(far[..2], near[..2], "the size does not scale");
-            assert_eq!([far[2], far[3]], [HOLOGRAM_BLOOM.point * 3.0, HOLOGRAM_BLOOM.inherent * 3.0]);
+            assert_eq!(near[..2], [HOLOGRAM_BLOOM.point, HOLOGRAM_BLOOM.inherent]);
+            assert_eq!(far[..2], [HOLOGRAM_BLOOM.point * 3.0, HOLOGRAM_BLOOM.inherent * 3.0]);
+            assert_eq!(far[2..], near[2..], "the rest does not scale");
         } else {
             assert_eq!(near, far, "{id:?} does not scale");
         }
@@ -295,7 +294,7 @@ fn a_tile_places_the_holograms_by_its_own_camera() {
     let stage = |screen: HologramScreen, size: [u32; 2]| StageDesc {
         scissor: Some(turned_scissor_of(screen.crop, size[1] as i32)),
         targets: TargetSet { color: vec![COMBINED], ..TargetSet::default() },
-        ..StageDesc::draw(StageId::Hologram, DrawStage { overrides: Some(Arc::new(combine_values(screen, size, None))), ..DrawStage::default() })
+        ..StageDesc::draw(StageId::Hologram, DrawStage { overrides: Some(Arc::new(combine_values(screen, size, true, None))), ..DrawStage::default() })
     };
     let numbers = |stage: &StageDesc| {
         let StageKind::Draw(draw) = &stage.kind else { panic!("a draw") };

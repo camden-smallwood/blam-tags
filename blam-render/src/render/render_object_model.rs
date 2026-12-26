@@ -21,6 +21,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+use blam_sim::animations::clip_poses::ObjectClips;
+use blam_sim::animations::facial_animation::FacialMeshes;
 use blam_sim::models::models::{BatchOutline, InstancedRenderMesh, LoadedRenderModel, ModelVariant, RenderModelBatch};
 use blam_sim::objects::object_definitions::{ModelRegion, ObjectDefinition, ObjectModel};
 use blam_sim::render_methods::surface_shader::{SurfaceShader, geometry_shader};
@@ -127,11 +129,12 @@ pub struct ModelMeshes {
     pub bytes: u64,
 }
 
-/// Order of the see-through parts by region, part of what a built model is
-/// found by: the few variants that differ in it get meshes of their own over
-/// the same vertices.
+/// What an object says of its render model that the model itself does not, part
+/// of what a built model is found by. The few that differ in it get meshes of
+/// their own over the same vertices.
 ///
-/// Two rules, not one: `farther` belongs to the variant, `place` to the model.
+/// The order of the see-through parts by region is two rules, not one:
+/// `farther` belongs to the variant, `place` to the model.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RegionOrder {
     /// By region, into [`SortPoint::farther`]. Halo 2: `(option - 5) x 0.001` of
@@ -142,15 +145,30 @@ pub struct RegionOrder {
     /// `region sort`, from 1; 0 is not listed. ODST, Reach, Halo 4, Halo 2
     /// Anniversary. Empty: the model has no such block.
     pub place: Arc<[u8]>,
+    /// The faces that the object's animations can move. Halo 4, Halo 2
+    /// Anniversary.
+    pub faces: Option<FacialMeshes>,
 }
 
 impl RegionOrder {
-    pub fn of(game: GameId, definition: &ObjectDefinition, variant: Option<&ModelVariant>) -> Self {
+    pub fn of(tags: &Tags, game: GameId, definition: &ObjectDefinition, variant: Option<&ModelVariant>) -> Self {
         let regions: &[ModelRegion] = match &definition.model {
             Some(model) => &model.regions,
             None => &[],
         };
-        Self::of_regions(game, regions, &definition.region_sort, variant)
+        // An object plays the clips of its own graph and of that graph's
+        // parents, and no others.
+        let faces = match game {
+            GameId::Halo4 | GameId::Halo2Amp => ObjectClips::new(tags).chain(definition).and_then(|chain| chain.facial_meshes()),
+            GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::CampaignEvolved | GameId::Halo5 => None,
+        };
+        Self { faces, ..Self::of_regions(game, regions, &definition.region_sort, variant) }
+    }
+
+    /// The faces of `model` that can move. The far model of an object is not
+    /// the one its animations were made for.
+    fn faces_of(&self, model: &TagKey) -> Option<FacialMeshes> {
+        self.faces.clone().filter(|faces| &faces.render == model)
     }
 
     fn of_regions(game: GameId, regions: &[ModelRegion], region_sort: &[String], variant: Option<&ModelVariant>) -> Self {
@@ -173,7 +191,7 @@ impl RegionOrder {
         } else {
             regions.iter().map(|region| place_in(listed, &region.name)).collect()
         };
-        Self { farther, place }
+        Self { farther, place, faces: None }
     }
 }
 
@@ -412,6 +430,9 @@ pub struct PartRequest<'a> {
     pub part_kind: PartKind,
     /// Halo CE: the shader permutation of the model's material.
     pub shader_permutation: i16,
+    /// Halo 4: an animation of the object can move the mesh's face, which then
+    /// draws with other passes.
+    pub face_moves: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -451,10 +472,12 @@ pub struct ObjectModelBuilder<R: ModelRules> {
 }
 
 /// A baked scenery copy shares its shader materials, but its vertices have an
-/// extra stream from a particular BSP and lightmap record.
+/// extra stream from a particular BSP and lightmap record. A face that can move
+/// has more passes than one that cannot.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct ModelBuildKey {
     tag: TagKey,
+    faces: Option<FacialMeshes>,
     scenery: Option<(blam_sim::scenario::scenario_constants::BspIndex, u16)>,
 }
 
@@ -519,7 +542,11 @@ impl<R: ModelRules> ObjectModelBuilder<R> {
         }
         for ((key, _), entry) in missing.into_iter().zip(made) {
             if entry.is_none() {
-                cx.tags.note(format!("{}: no material could be made, its parts are not drawn", shader_name(cx.tags, key.surface.shader.as_ref())));
+                let name = shader_name(cx.tags, key.surface.shader.as_ref());
+                // The note that names the file says enough.
+                if !cx.tags.is_missing_a_file(&name) {
+                    cx.tags.note(format!("{name}: no material could be made, its parts are not drawn"));
+                }
             }
             self.library.add(sink, key, entry);
         }
@@ -538,7 +565,7 @@ impl<R: ModelRules> ObjectModelBuilder<R> {
     }
 
     pub fn known(&self, model: &TagKey, order: &RegionOrder) -> Option<&Arc<ModelMeshes>> {
-        let key = ModelBuildKey { tag: model.clone(), scenery: None };
+        let key = ModelBuildKey { tag: model.clone(), faces: order.faces_of(model), scenery: None };
         self.models.get(&key)?.orders.iter().map(|built| &built.meshes).find(|meshes| meshes.order == *order)
     }
 
@@ -611,7 +638,9 @@ impl<'a> Job<'a> {
         let mut places = HashMap::new();
         let mut asked = Vec::with_capacity(models.len());
         for (model, order, wanted, scenery) in models {
-            let key = ModelBuildKey { tag: tags.key(&model.render_model)?, scenery: scenery.map(|bucket| (bucket.bsp, bucket.entry)) };
+            let tag = tags.key(&model.render_model)?;
+            let faces = order.faces_of(&tag);
+            let key = ModelBuildKey { tag, faces, scenery: scenery.map(|bucket| (bucket.bsp, bucket.entry)) };
             let place = *places.entry(key.clone()).or_insert_with(|| {
                 jobs.push(Self { key, model, scenery: *scenery, orders: Vec::new() });
                 jobs.len() - 1
@@ -770,6 +799,8 @@ struct PlannedMesh {
     parts: Vec<PlannedPart>,
     ao: Option<ModelAoPiece>,
     scenery_light: Option<VertexRange>,
+    /// An animation can move it as a face.
+    face_moves: bool,
     bounds: Aabb,
     bytes: u64,
 }
@@ -829,7 +860,7 @@ impl PlannedMesh {
             return None;
         }
         let mut mesh = MeshDesc::of_piece(piece, self.bounds, drawn);
-        if piece.layout == LevelVertexLayout::Halo4Skinned {
+        if self.face_moves {
             mesh.facial = piece.source_vertices.as_ref().map(|source| super::render_mesh::FacialGeometry {
                 mesh_index: self.mesh,
                 source: source.clone(),
@@ -883,7 +914,7 @@ impl Prepared {
         let geometry = read_geometry(rules.spec(), cx, &job.key.tag, &list, &unread, everything)?;
 
         let lightmap = if missing.is_empty() { None } else { list.source.lightmap(cx.tags)? };
-        let mut planner = Planner { rules, cx, model: job.model, list: &list, scenery: job.scenery, shaders: BTreeMap::new() };
+        let mut planner = Planner { rules, cx, model: job.model, list: &list, scenery: job.scenery, faces: job.key.faces.as_ref(), shaders: BTreeMap::new() };
         let planned: BTreeMap<u32, Vec<PlannedMesh>> = missing
             .into_iter()
             .map(|number| {
@@ -1351,6 +1382,7 @@ struct Planner<'a, 'c, R> {
     model: &'a ObjectModel,
     list: &'a MeshList,
     scenery: Option<SceneryBucket<'a>>,
+    faces: Option<&'a FacialMeshes>,
     /// By material index.
     shaders: BTreeMap<u16, PartShader>,
 }
@@ -1396,10 +1428,13 @@ impl<R: ModelRules> Planner<'_, '_, R> {
                 model: model.clone(), lightmap: key.clone(), mesh: number, piece: at,
             });
             let excluded = self.list.source.lightmap.as_ref().and_then(|source| source.excluded.get(number as usize));
+            let face_moves = piece.layout == LevelVertexLayout::Halo4Skinned
+                && piece.source_vertices.is_some()
+                && self.faces.is_some_and(|faces| faces.contains(number as usize));
             // Every permutation that draws the piece asks for the same.
             let materials: Vec<Vec<PartMaterial>> = piece.parts.iter().zip(&piece.part_numbers).map(|(part, orig)| {
                 let excluded = excluded.and_then(|flags| flags.get(usize::from(*orig))).copied().unwrap_or(true);
-                self.part(mesh, part, ao, excluded, scenery_light.is_some())
+                self.part(mesh, part, ao, excluded, scenery_light.is_some(), face_moves)
             }).collect();
             let mut parts = Vec::new();
             for place in &places {
@@ -1436,6 +1471,7 @@ impl<R: ModelRules> Planner<'_, '_, R> {
                     bytes: piece_bytes(piece) + ao.and_then(|ao| ao.uv.as_ref()).map_or(0, |uv| u64::from(uv.len))
                         + scenery_light.as_ref().map_or(0, |light| u64::from(light.len)),
                     scenery_light,
+                    face_moves,
                 });
             }
         }
@@ -1461,7 +1497,15 @@ impl<R: ModelRules> Planner<'_, '_, R> {
     }
 
     /// What the rules want for a part.
-    fn part(&mut self, mesh: &GeometryMesh, part: &RenderMeshPart, ao: Option<&ModelAoPiece>, excluded: bool, scenery_lit: bool) -> Vec<PartMaterial> {
+    fn part(
+        &mut self,
+        mesh: &GeometryMesh,
+        part: &RenderMeshPart,
+        ao: Option<&ModelAoPiece>,
+        excluded: bool,
+        scenery_lit: bool,
+        face_moves: bool,
+    ) -> Vec<PartMaterial> {
         let game = self.cx.game;
         let list = self.list;
         let listed = list.source.materials.get(usize::from(part.material_index));
@@ -1478,6 +1522,7 @@ impl<R: ModelRules> Planner<'_, '_, R> {
             mesh,
             part_kind: part_kind(shader.transparent, shader.policy, part.flags),
             shader_permutation: listed.map_or(0, |material| material.permutation),
+            face_moves,
         };
         let mut materials = match ao {
             Some(ao) => self.rules.lightmapped_requests(&request, ao, excluded),
@@ -2001,6 +2046,7 @@ mod tests {
                 parts: vec![glass],
                 ao: None,
                 scenery_light: None,
+                face_moves: false,
                 bounds: Aabb { min: [0.0; 3], max: [f32::from(mesh) + 1.0; 3] },
                 bytes: 10,
             };
@@ -2026,7 +2072,7 @@ mod tests {
         let mut model = built(&surface);
         let all = BTreeSet::from([0, 1]);
         let near = RegionOrder::default();
-        let far = RegionOrder { farther: Arc::new([0.0, 0.5]), place: Arc::new([0, 1]) };
+        let far = RegionOrder { farther: Arc::new([0.0, 0.5]), place: Arc::new([0, 1]), faces: None };
         let mut place = |order| model.placed(&key("model"), order, &all, &library, &mut sink, &|_| {});
         let (first, second, other) = (place(&near), place(&near), place(&far));
         assert!(Arc::ptr_eq(&first, &second));

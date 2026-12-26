@@ -10,30 +10,10 @@ use blam_tags::math::real_math::dot;
 use blam_tags::tag_function::FunctionType;
 
 use super::*;
-use crate::effects::cheap_particles_reach::{CheapTurbulence, CheapType};
 use crate::tag_files::test_kits;
 
 fn texels(texels: Vec<[f32; 4]>) -> Arc<CheapTexels> {
     Arc::new(CheapTexels { width: texels.len(), height: 1, texels })
-}
-
-/// A type that only falls by `gravity`.
-fn falling(gravity: f32) -> CheapType {
-    let mut rows = [[0.0; 4]; 5];
-    rows[crate::effects::cheap_particles_reach::PHYSICS] = [0.0, gravity, 0.0, 0.0];
-    CheapType { rows, texture: 0 }
-}
-
-fn library(types: Vec<CheapType>) -> CheapLibrary {
-    CheapLibrary {
-        names: (0..types.len()).map(|at| format!("type{at}")).collect(),
-        types,
-        random: texels(vec![[0.5; 4]]),
-        turbulence: vec![CheapTurbulence { texels: texels(vec![[0.0; 4]]), rates: [0.0; 4], centered: false }],
-        render: None,
-        turbulence_per_type: false,
-        type_offset: 0,
-    }
 }
 
 /// Spawned where it stands, a unit a second along z, living a second.
@@ -49,6 +29,7 @@ fn definition() -> CheapEmitterDefinition {
         range: FunctionName::NONE,
         lod: distance_fade([100.0, 150.0]),
         parameters: [[0.0, 0.0, 0.0, 254.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0; 4], [0.0; 4]],
+        lifetime: 1.0,
         lighting: [1.0, 0.0, -11.0, 11.0],
         position: texels(vec![[0.0; 4]]),
         velocity: texels(vec![[0.0, 0.0, 1.0, 0.0]]),
@@ -128,21 +109,6 @@ fn types_pick_by_cumulative_weights_and_step_between_indices() {
     assert_eq!(steps, [0.0, 4.0, 0.0, 0.0], "a first type not found is 0");
 }
 
-/// Halo 4 keeps a type less 128 in its signed byte, so a type past 127
-/// survives the packing and indexes its own row again; Reach's byte holds none
-/// past 127.
-#[test]
-fn a_halo_4_type_past_127_survives_its_signed_byte() {
-    let (_, steps) = type_thresholds([Some(150), None, None, None], [1.0, 0.0, 0.0, 0.0], 128);
-    assert_eq!(steps[0], 22.0);
-    let [packed, ..] = pack_sbyte4([steps[0], 0.0, 0.0, 0.0]);
-    let halo4 = CheapLibrary { type_offset: 128, ..library(vec![falling(0.0); 152]) };
-    assert_eq!(halo4.type_index(i32::from(packed)), Some(150));
-    let (_, steps) = type_thresholds([Some(150), None, None, None], [1.0, 0.0, 0.0, 0.0], 0);
-    let [packed, ..] = pack_sbyte4([steps[0], 0.0, 0.0, 0.0]);
-    assert_eq!(packed, 127, "Reach's byte holds no type past 127");
-}
-
 /// `spawn_params0` to `2`: rotation held to 0..1, the modifier to 0..2 and
 /// packed by 254, lifetimes inverted over at least 1e-4.
 #[test]
@@ -169,20 +135,6 @@ fn spawn_parameters_clamp_and_invert_as_postprocess_does() {
     assert!((p1[1] - 0.4).abs() < 1e-6 && p1[2] == 2.0 && p1[3] == 7.0, "{p1:?}");
     assert!((p2[2] - 10_000.0).abs() < 1.0, "a lifetime of none is 1e-4: {p2:?}");
     assert!((p2[3] - (0.25 - p2[2])).abs() < 1e-3);
-}
-
-/// On MCC the lighting is a signed byte: an exposure above about −0.086 packs
-/// to 127 and draws at 0.942, never brighter; below it, as computed
-/// (`cheap_particles_render.hlsl`: `exp2(y · 22/256 − 11)`).
-#[test]
-fn mcc_holds_the_lighting_byte_at_127() {
-    let packed = |lighting: [f32; 4]| pack_sbyte4([0.0, packed_lighting(lighting, 1.0), 0.0, 0.0])[1];
-    assert_eq!(packed([1.0, 0.0, 0.0, 0.0]), 127, "exposure 0 is 128 before the clamp");
-    assert!((illumination(127) - 0.942).abs() < 1e-3, "{}", illumination(127));
-    assert_eq!(packed([1.0, -0.25, -11.0, 11.0]), 125);
-    assert_eq!(packed([1.0, 5.0, -11.0, 11.0]), 127);
-    assert_eq!(packed([1.0, -20.0, -11.0, 11.0]), 0, "held at the minimum");
-    assert_eq!(pack_sbyte4([3.9, -2.7, 200.0, -300.0]), [3, -2, 127, -128], "truncated and held");
 }
 
 /// A rate by the frame and scale, rounded by the roll.
@@ -269,47 +221,6 @@ fn a_rotated_emitters_up_crosses_its_forward_unnormalized() {
     assert!(lengths.iter().any(|length| (length - 1.0).abs() > 0.05), "{lengths:?}");
 }
 
-/// Spawned with no speed and no flatten, a particle sits at the emitter, takes
-/// a tenth of the subframe as its age (`position_and_age.w += 0.1 ·
-/// subframe_delta_time`, at least 0.0001), and its type from where the
-/// random's w falls among the thresholds.
-#[test]
-fn a_spawned_particle_takes_its_subframe_and_type() {
-    let library = library(vec![falling(0.0), falling(40.0)]);
-    let mut emitter = definition();
-    let at = CheapSubmission { position: [1.0, 2.0, 3.0], forward: [1.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], scale: 1.0, intensity: 1.0 };
-    let transforms = [[0.0; 4]; 3];
-    let particle = emitter.spawn_particle(&library, &at, &transforms, 128.0, 0, 0.5);
-    assert_eq!(particle.position, [1.0, 2.0, 3.0]);
-    assert_eq!(particle.age, 0.0001, "no subframe: the least age");
-    assert_eq!(particle.parameters, [0, 127, -63, 0], "type 0, the lighting held, no rotation");
-    // A subframe of half the step: the age is a tenth of it, not by the life.
-    emitter.parameters[2] = [0.5, 0.0, 1.0, 0.0];
-    emitter.parameters[3] = [0.0, 0.25, 1.0, 1.0];
-    emitter.parameters[4] = [0.0, 1.0, 0.0, 0.0];
-    let particle = emitter.spawn_particle(&library, &at, &transforms, 128.0, 0, 0.5);
-    assert_eq!(particle.age, 0.1 * 0.25);
-    assert_eq!(particle.parameters[0], 1, "w 0.5 passes 0.25, not 1");
-    assert!(particle.position[2] < 3.0 && particle.velocity[2] < 0.0, "type 1 falls over its subframe");
-}
-
-/// In local space a texture's x runs along up, y along left and z along
-/// forward; flatten takes forward's share away.
-#[test]
-fn local_space_and_flatten_follow_the_emitters_axes() {
-    let library = library(vec![falling(0.0)]);
-    let mut emitter = CheapEmitterDefinition { position: texels(vec![[1.0, 0.0, 0.0, 0.0]]), ..definition() };
-    emitter.parameters[0] = [2.0, 0.0, 0.0, 0.0];
-    let at = CheapSubmission { position: [0.0; 3], forward: [0.0, 1.0, 0.0], up: [0.0, 0.0, 1.0], scale: 1.0, intensity: 1.0 };
-    let place = |emitter: &CheapEmitterDefinition| emitter.spawn_particle(&library, &at, &[[0.0; 4]; 3], 0.0, 0, 0.0).position;
-    assert_eq!(place(&emitter), [2.0, 0.0, 0.0], "world space: x is x");
-    emitter.position_local = true;
-    assert_eq!(place(&emitter), [0.0, 0.0, 2.0], "local space: x is up");
-    emitter.position = texels(vec![[0.0, 0.0, 1.0, 0.0]]);
-    emitter.parameters[0] = [2.0, 1.0, 0.0, 0.0];
-    assert_eq!(place(&emitter), [0.0, 0.0, 0.0], "forward flattened away");
-}
-
 /// With `BLAM_TEST_HREK`: m52's electrical sparks (version 3, so not upgraded)
 /// read as `postprocess` leaves them: the flags, the fade from 180 to 200,
 /// position scale 0 and flatten 1 with a modifier of 1.5 packed by 254, speed
@@ -336,22 +247,27 @@ fn kit_an_electrical_fire_reads_its_postprocessed_sparks() {
     let first = library.names.iter().position(|known| known == "spark_electrical01").expect("the sparks' type") as f32;
     assert_eq!((p3, p4), ([0.0; 4], [first, 0.0, 0.0, 0.0]));
     assert_eq!(definition.spawn_rate.evaluate(0.0, 0.5), 5000.0, "the mapping's, not the `spawn rate` field's 30000");
-    assert_eq!(pack_sbyte4([0.0, packed_lighting(definition.lighting, 1.0), 0.0, 0.0])[1], 127);
+    assert_eq!(definition.lifetime, 4.0);
+    assert!(packed_lighting(definition.lighting, 1.0) >= 127.0);
 }
 
-/// A spawned particle packs the intensity its emitter was submitted at
-/// (`setup_emitter_spawn_state`): a quarter is two stops down, 104; 1, the
-/// intensity without a lightprobe, packs 128 held at 127.
+/// What the spawn shader is given: where the emitter is, with the intensity it
+/// was submitted at packed (a quarter of the light is 104), its axes, its
+/// parameters and its longest life.
 #[test]
-fn a_cheap_particle_packs_its_lightprobe_intensity() {
-    let library = library(vec![falling(0.0)]);
-    let emitter = definition();
-    let lit = |intensity: f32| {
-        let at = CheapSubmission { position: [0.0; 3], forward: [1.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], scale: 1.0, intensity };
-        emitter.spawn_particle(&library, &at, &[[0.0; 4]; 3], packed_lighting(emitter.lighting, at.intensity), 0, 0.5).parameters[1]
-    };
-    assert_eq!(lit(0.25), 104);
-    assert_eq!(lit(1.0), 127, "the control: no lightprobe");
+fn a_spawn_gives_the_shader_its_emitter() {
+    let emitter = CheapEmitterDefinition { velocity_local: true, lifetime: 2.5, ..definition() };
+    let at = CheapSubmission { position: [1.0, 2.0, 3.0], forward: [0.0, 1.0, 0.0], up: [0.0, 0.0, 1.0], scale: 1.0, intensity: 0.25 };
+    let slots = vec![8190..8192, 0..3];
+    let spawn = emitter.spawn(&at, slots.clone(), &mut Random(3));
+    let [x, y, z, lighting] = spawn.place;
+    assert_eq!([x, y, z], at.position);
+    assert_eq!(lighting as i32, 104);
+    assert_eq!((spawn.forward, spawn.up, spawn.slots, spawn.lifetime), (at.forward, at.up, slots, 2.5));
+    assert_eq!((spawn.normalize, spawn.position_local, spawn.velocity_local), (false, false, true));
+    assert_eq!(spawn.parameters, emitter.parameters);
+    assert_eq!(spawn.transforms, spawn_transforms(&mut Random(3), true));
+    assert!(Arc::ptr_eq(&spawn.velocity, &emitter.velocity));
 }
 
 /// `requires_lighting_sample` (the 360's Reach 0x83082FB8): only an emitter

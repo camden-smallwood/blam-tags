@@ -6,14 +6,15 @@
 //! ([`crate::effects::decals_halo1`]: `decal.vsh` + `decal_shader.psh`, by blend function,
 //! map and image, in the layer's stage).
 //!
-//! The decals change every step, so a batch is a storage-fed part
-//! ([`LIVE_DECAL_WGSL`], the two shaders as WGSL reading the batch's
-//! triangles from a storage buffer by vertex index), one per batch key any
-//! of the level's effect decal definitions can make.
+//! The decals change every step, so a batch is a storage-fed part (the kit's
+//! vertex shader reading the batch's triangles from a storage buffer by vertex
+//! index, [`LIVE_DECAL_FEED`]), one per batch key any of the level's effect
+//! decal definitions can make.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use blam_shade::vertex_feed::VertexFeed;
 use blam_sim::effects::effect_world::DecalRequest;
 use blam_sim::objects::object_placement::ObjectIndex;
 use blam_sim::scenario::scenario_zone_state::LoadedLevel;
@@ -22,7 +23,6 @@ use blam_sim::structures::structure_runtime_decals_halo1::{CeDecalCache, Halo1De
 
 /// Floats of one decal vertex record: position (w 1), colour (RGBA), uv.
 pub const LIVE_DECAL_FLOATS: usize = 12;
-
 
 /// The most triangle corners one batch draws a frame: a batch of no cluster
 /// (decals in a cluster no probe found), and one of a cluster.
@@ -33,96 +33,23 @@ const CLUSTER_BATCH_CORNERS: u32 = 3 * 4096;
 /// none for the batch that takes decals of clusters no probe found).
 pub type LiveDecalCell = (LiveDecalKey, Option<(u8, u16)>);
 
-/// `vsh/decal.vsh` and `fx/decal_shader.psh` as WGSL, reading the batch's
-/// triangles (three records each) from the part's storage buffer. The
-/// header is the stage's (view-projection, eye, params); `branch` is pixel
-/// c0 ([`super::decal_branch`]), `reference.x` c1.x ([`super::decal_alpha_reference`]).
-pub const LIVE_DECAL_WGSL: &str = r#"
-struct Draw {
-    view_proj: mat4x4<f32>,
-    eye: vec4<f32>,
-    params: vec4<f32>,
-    branch: vec4<f32>,
-    reference: vec4<f32>,
-};
-@group(3) @binding(3) var<uniform> draw: Draw;
-@group(1) @binding(0) var map: texture_2d<f32>;
-@group(1) @binding(1) var map_sampler: sampler;
-
-struct Record {
-    position: vec4<f32>,
-    color: vec4<f32>,
-    uv: vec4<f32>,
-};
-@group(2) @binding(0) var<storage, read> records: array<Record>;
-
-struct VsOut {
-    @builtin(position) position: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-    @location(1) color: vec4<f32>,
+/// The corners of a batch in front of `decal.vsh`: the records of its triangles,
+/// three rows each ([`LIVE_DECAL_FLOATS`]), by vertex index.
+pub(super) const LIVE_DECAL_FEED: VertexFeed<'static> = VertexFeed {
+    textures: &[],
+    functions: "",
+    code: "    int record = int(gl_VertexIndex) * 3;\n",
+    inputs: &[
+        ("POSITION0", "uintBitsToFloat(feed_buffer[record])"),
+        ("COLOR0", "uintBitsToFloat(feed_buffer[record + 1])"),
+        ("TEXCOORD0", "uintBitsToFloat(feed_buffer[record + 2])"),
+    ],
+    registers: &[],
+    constants: &[],
 };
 
-@vertex
-fn vs_decal(@builtin(vertex_index) index: u32) -> VsOut {
-    if (index >= arrayLength(&records)) {
-        var out: VsOut;
-        out.position = vec4<f32>(0.0, 0.0, -2.0, 1.0);
-        return out;
-    }
-    let r = records[index];
-    return placed(r.position.xyz, r.color, r.uv.xy);
-}
-
-@vertex
-fn vs_placed(@location(0) position: vec3<f32>, @location(7) color: vec4<f32>, @location(2) uv: vec2<f32>) -> VsOut {
-    return placed(position, color, uv);
-}
-
-fn placed(position: vec3<f32>, color: vec4<f32>, uv: vec2<f32>) -> VsOut {
-    var out: VsOut;
-    var p = draw.view_proj * vec4<f32>(position, 1.0);
-    if (draw.params.x > 0.5) {
-        p.z = (p.z + p.w) * 0.5;
-    }
-    p.y = -p.y;
-    out.position = p;
-    out.uv = uv;
-    out.color = color;
-    return out;
-}
-
-@fragment
-fn fs_decal(i: VsOut) -> @location(0) vec4<f32> {
-    let tex = textureSample(map, map_sampler, i.uv);
-    let col = i.color;
-    var res = vec4<f32>(1.0, 0.0, 0.0, 1.0);
-    let b = draw.branch;
-    if (b.x > 0.0) {
-        res = vec4<f32>(tex.rgb * col.rgb * (1.0 - col.a), tex.a);
-    }
-    if (b.y > 0.0) {
-        var rgb = (vec3<f32>(1.0) - tex.rgb) * (vec3<f32>(1.0) - col.rgb) + tex.rgb;
-        rgb = (1.0 - col.a) * rgb + vec3<f32>(col.a);
-        res = vec4<f32>(rgb, (1.0 - col.a) * tex.a + col.a);
-    }
-    if (b.z > 0.0) {
-        var rgb = (vec3<f32>(0.5) - max(vec3<f32>(0.0), tex.rgb)) * (vec3<f32>(1.0) - col.rgb) + tex.rgb;
-        rgb = (1.0 - col.a) * rgb + vec3<f32>(col.a * 0.5);
-        res = vec4<f32>(rgb, (1.0 - col.a) * tex.a + col.a * 0.5);
-    }
-    if (b.w > 0.0) {
-        res = vec4<f32>(tex.rgb * col.rgb, tex.a * (1.0 - col.a));
-    }
-    if (dot(b, vec4<f32>(1.0)) <= 0.0) {
-        res = vec4<f32>((1.0 - col.a) * tex.rgb * col.rgb, (1.0 - col.a) * tex.a);
-    }
-    // `AlphaTest_GreaterREF`: `clip(a - ref)`.
-    if (res.a - draw.reference.x < 0.0) {
-        discard;
-    }
-    return res;
-}
-"#;
+// The three rows that `LIVE_DECAL_FEED` spells out.
+const _: () = assert!(LIVE_DECAL_FLOATS == 3 * 4);
 
 /// What a decal batch is keyed by (`rasterizer_decals_batch_add_decal`:
 /// blend function, map and image; the layer picks the stage).

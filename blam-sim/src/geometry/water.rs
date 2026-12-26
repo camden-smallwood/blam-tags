@@ -34,7 +34,7 @@ use crate::scenario::scenario_zone_state::{Level, LoadedBsp, lightmap_for_bsp};
 use crate::structures::structures::StructureBspModel;
 use crate::tag_files::Tags;
 
-pub use super::water_halo4::{water_corners_halo4, water_records_halo4};
+pub use super::water_halo4::water_records_halo4;
 pub use super::water_reach::{reach_water_vertex_position, water_batch_reach, water_records_reach};
 
 /// One corner of a water triangle: the drawn mesh's vertex, and what

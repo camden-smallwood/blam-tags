@@ -742,8 +742,8 @@ fn a_light_and_a_shadow_reach_what_is_moved_into_them() {
 }
 
 /// What stands in the shadow maps for `object`'s live rows: each stand-in's
-/// parts (start, count, and whether it is drawn with its row's own material or
-/// the shared solid pass) beside the parts of the row it stands for, sorted.
+/// parts (start, count, and whether it is drawn with its row's own material)
+/// beside the parts of the row it stands for, sorted.
 fn stand_ins_of(world: &RenderWorld, object: blam_sim::objects::object_placement::ObjectIndex) -> Vec<String> {
     use crate::render::render_instance::DrawableTags;
     use crate::render::render_picking::Picked;
@@ -764,8 +764,7 @@ fn stand_ins_of(world: &RenderWorld, object: blam_sim::objects::object_placement
             let drawn_parts: Vec<_> = drawn.parts.iter().zip(&own.parts)
                 .map(|(part, own)| (part.index_start, part.index_count, part.material == own.material))
                 .collect();
-            let solid = drawn_parts.iter().any(|&(_, count, own)| count > 0 && !own);
-            Some(format!("{} {:?} {:?} {:?} -> {:?}", if solid { "solid" } else { "cutout" }, of.tags, of.transform, own_parts, drawn_parts))
+            Some(format!("{:?} {:?} {:?} -> {:?}", of.tags, of.transform, own_parts, drawn_parts))
         })
         .collect();
     found.sort_unstable();
@@ -774,9 +773,7 @@ fn stand_ins_of(world: &RenderWorld, object: blam_sim::objects::object_placement
 
 /// With `BLAM_TEST_H3EK`: a Guardian object made again by the editor (its
 /// placement deleted, then put back by the undo) casts at once as the level's
-/// load made it cast: the same stand-ins, its solid parts under the shared
-/// solid pass. Without them its solid parts cast nothing until a reload, since
-/// a Halo 3 object material has a caster entry only for its holes.
+/// load made it cast: the same stand-ins, each part under its own material.
 #[test]
 fn an_object_made_by_an_edit_casts_as_the_load_made_it() {
     use blam_sim::objects::object_placement::ObjectIndex;
@@ -790,19 +787,18 @@ fn an_object_made_by_an_edit_casts_as_the_load_made_it() {
     let live_kit = kit(&source, &documents);
     let mut live = load_guardian(loader(&live_kit, &shaders));
 
-    // A placed object with a solid part in its shadow.
+    // A placed object that casts.
     let scenario = &live.preview.level.as_ref().expect("Guardian level").scenario;
     let objects = live.preview.world.objects.objects();
-    let solid = |shown: &[String]| shown.iter().any(|stand_in| stand_in.starts_with("solid"));
     let (object, placement) = objects
         .iter()
         .find_map(|(id, row)| {
             let ObjectOrigin::Placed { placement, .. } = row.origin else { return None };
             let slot = PlacementSlot(placement);
             let editable = scenario.placements.get(slot.at()).and_then(|placed| address_of(placed, scenario)).is_some();
-            (editable && solid(&stand_ins_of(&live.preview.world, id))).then_some((id, slot))
+            (editable && !stand_ins_of(&live.preview.world, id).is_empty()).then_some((id, slot))
         })
-        .expect("a placed Guardian object with a solid caster part");
+        .expect("a placed Guardian object that casts");
     let loaded = stand_ins_of(&live.preview.world, object);
 
     let placed = scenario.placements.get(placement.at()).expect("the placement's row");

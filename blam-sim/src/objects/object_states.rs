@@ -14,7 +14,8 @@ use crate::animations::animation_pose::{NodeMap, PosedSkeleton, RootMovement, Sk
 use crate::animations::clip_poses::{ClipPlay, ClipPose, ObjectClips, OverlayPlay, PlaybackClock};
 use crate::animations::facial_animation::FacialSample;
 use crate::animations::model_animations::{AnimationGraphChain, ClipRef};
-use crate::devices::devices::{DeviceDefinition, DeviceRest, GearRates, PositionClipRule};
+use crate::cubemaps::cubemap::ObjectCubemaps;
+use crate::devices::devices::{DeviceChange, DeviceDefinition, DeviceRest, GearRates, PositionClipRule, share_of_rate};
 use crate::effects::effect_world::{CarriedNow, PartLocation};
 use crate::effects::surroundings::StructureGround;
 use crate::game::game_rules::GameRules;
@@ -43,6 +44,7 @@ use crate::render::render_objects_static_lighting_halo4::Halo4ObjectLight;
 use crate::render::render_objects_static_lighting_reach::ReachObjectLight;
 use crate::render::render_sky_halo1::{CeSkyAnimation, SkyAnimationRead};
 use crate::render::render_view::View;
+use crate::structures::cluster_partitions::ObjectLocationRetry;
 use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::tag_files::Tags;
 use crate::units::unit_animation::UnitHolds;
@@ -98,6 +100,7 @@ pub struct ObjectState {
     pub camo_from: Option<ObjectIndex>,
     pub device: Option<DeviceRest>,
     pub light: ObjectLight,
+    pub cubemaps: ObjectCubemaps,
     pub age: f64,
     pub shown: bool,
     pub running: Running,
@@ -108,6 +111,9 @@ pub struct ObjectState {
     initial_colors: [[f32; 3]; 4],
     own_sphere: BoundingSphere,
     family_radius: f32,
+    /// The sphere a root was last connected to the map with
+    /// ([`ObjectStates::reconnect`]).
+    connected: BoundingSphere,
     sound_reach: Option<f32>,
     anchor: [f32; 12],
     attachment: Option<[f32; 12]>,
@@ -225,6 +231,23 @@ fn device_definition(definition: Option<&ObjectDefinition>) -> Option<&DeviceDef
     }
 }
 
+/// Whether a device that is asked to move from `position` waits for its delay
+/// first: from Halo 3 on only where it stands at 0 (`device_update`, Halo 3
+/// Sapien `0x1409D9B20`, Reach `0x1411440F7`, Halo 4 `0x1412BADF0`, H2A
+/// `0x1412B95D0`).
+fn waits_at(game: GameId, position: f32) -> bool {
+    match game {
+        GameId::HaloCe | GameId::Halo2 => true,
+        GameId::Halo3
+        | GameId::Halo3Odst
+        | GameId::HaloReach
+        | GameId::Halo4
+        | GameId::Halo2Amp
+        | GameId::CampaignEvolved
+        | GameId::Halo5 => position == 0.0,
+    }
+}
+
 fn row_at_rest(
     objects: &LevelObjects,
     index: ObjectIndex,
@@ -277,6 +300,7 @@ fn row_at_rest(
         sphere: object.sphere,
         own_sphere: object.sphere,
         family_radius: object.sphere.radius,
+        connected: object.sphere,
         sound_reach: None,
         cluster: object.cluster,
         light_sphere: object.sphere,
@@ -294,6 +318,7 @@ fn row_at_rest(
         carried_camo: None,
         device: object.device,
         light: ObjectLight::None,
+        cubemaps: ObjectCubemaps::at_rest(object.cubemap),
         age: 0.0,
         shown: true,
         requested_shown: true,
@@ -387,6 +412,9 @@ impl ObjectStates {
         let clock_rows = Arc::new(clock_rows(&rows));
         let mut table = Self { objects, rows: Arc::new(rows), order, time: 0.0, tick_time: 0.0, wall_clock: None, clock_rows, player_controlled: false };
         table.refresh(0.0, 0.0, true);
+        for row in Arc::make_mut(&mut table.rows) {
+            row.connected = row.sphere;
+        }
         table
     }
 
@@ -711,6 +739,15 @@ impl ObjectStates {
         Some(posed_node_local(&row.bind_nodes, Some(&posed.rows), node))
     }
 
+    /// The position Halo 2 keeps with an object (its `+100`): that of a root in
+    /// the world, that of a child in the space of the node it hangs on
+    /// (0x9CD400 takes a child's through its parent's node to place it).
+    pub fn own_position(&self, object: ObjectIndex) -> [f32; 3] {
+        let row = self.row(object);
+        let [.., x, y, z] = row.attachment.unwrap_or(row.transform);
+        [x, y, z]
+    }
+
     pub fn node_world(&self, object: ObjectIndex, node: u16) -> [f32; 12] {
         self.rows.get(object.at()).map_or(IDENTITY_TRANSFORM, |row| node_world(row, node))
     }
@@ -719,7 +756,7 @@ impl ObjectStates {
         if object.at() >= self.len() {
             return;
         }
-        let ObjectStateEdit { object: rebuilt, transform, permutations, change_colors, placed, device, light, shown, cluster } = edit;
+        let ObjectStateEdit { object: rebuilt, transform, permutations, change_colors, placed, device, light, shown, cluster, cubemaps } = edit;
         if let Some(rebuilt) = rebuilt {
             let mut objects = Arc::clone(&self.objects);
             Arc::make_mut(&mut objects).objects[object.at()] = *rebuilt;
@@ -779,6 +816,9 @@ impl ObjectStates {
         if let Some(shown) = shown {
             row.requested_shown = shown;
         }
+        if let Some(cubemaps) = cubemaps {
+            row.cubemaps = cubemaps;
+        }
         row.revision += 1;
         if let Some(cluster) = cluster {
             self.set_cluster(object, cluster);
@@ -824,6 +864,33 @@ impl ObjectStates {
                 row.cluster = cluster;
                 row.revision += 1;
             }
+        }
+    }
+
+    /// Finds the cluster anew of every object whose sphere left the one it was
+    /// connected with, and gives it to its children: a machine that its own
+    /// animation carries through the level is listed where it is, not where it
+    /// was placed. `locate`: the cluster that holds a point.
+    ///
+    /// `object_compute_bounding_sphere` does it wherever the sphere changes, by
+    /// [`OBJECT_BOUNDING_SPHERE_MOTION_DISTANCE`] at least (Halo 2 Sapien
+    /// 0x9C7870 with `object_reconnect_to_map` 0x9D0EA0; Halo 3, Ares
+    /// `objects.cpp:9586` and `:8389`). Halo CE's does not look; its movers
+    /// connect the object again themselves (Sapien 0x4A25F0, 0x4A2860, with
+    /// 0x4A3800). What comes to stand in no cluster keeps its last one.
+    pub fn reconnect(&mut self, locate: &dyn Fn([f32; 3]) -> Option<ClusterReference>) {
+        let game = self.objects.game;
+        let moved = |row: &ObjectState| {
+            let (old, new) = (row.connected, row.sphere);
+            length(minus(new.center, old.center)).max((new.radius - old.radius).abs()) > OBJECT_BOUNDING_SPHERE_MOTION_DISTANCE
+        };
+        let roots = self.objects.iter().filter(|(index, object)| *index == object.root && !matches!(object.origin, ObjectOrigin::Sky { .. }));
+        let moved: Vec<ObjectIndex> = roots.map(|(index, _)| index).filter(|index| self.rows.get(index.at()).is_some_and(moved)).collect();
+        for object in moved {
+            let Some(row) = Arc::make_mut(&mut self.rows).get_mut(object.at()) else { continue };
+            row.connected = row.sphere;
+            let found = ObjectLocationRetry::for_game(game).locate(locate, row.sphere.center, position(&row.transform));
+            self.set_cluster(object, found);
         }
     }
 
@@ -920,9 +987,11 @@ impl ObjectStates {
 
     pub fn set_device(&mut self, object: ObjectIndex, position: Option<f32>, power: Option<f32>) {
         let delay = self.objects.definition_of(object).and_then(|definition| device_definition(Some(definition))).map_or(0.0, |device| device.delay.max(0.0));
+        let game = self.objects.game;
         let now = self.time;
         let Some(row) = self.row_mut(object) else { return };
         let Some(device) = row.device else { return };
+        let delay = if waits_at(game, device.position) { delay } else { 0.0 };
         row.device_motion.request(device, position, power, delay, now);
         self.refresh_now();
     }
@@ -1187,6 +1256,22 @@ impl DeviceMotion {
     fn moves(self) -> bool {
         self.position.is_some() || self.power.is_some() || self.close_at.is_some()
     }
+
+    /// What it exports at `now`.
+    fn change(self, definition: &DeviceDefinition, now: f64) -> DeviceChange {
+        let waited = self.delay_started.filter(|_| self.position.is_some() && definition.delay > 0.0);
+        DeviceChange {
+            position: share_of_rate(self.velocity[0], definition.position_rate[0]),
+            power: share_of_rate(self.velocity[1], definition.power_rate[0]),
+            delay: waited.map_or(0.0, |started| ((now - started) as f32 / definition.delay).clamp(0.0, 1.0)),
+            closes: self.velocity[0] < 0.0,
+        }
+    }
+
+    /// It waits for its delay to pass.
+    fn waits(self, now: f64) -> bool {
+        self.position.is_some() && self.starts_at > now
+    }
 }
 
 fn advance_channel(current: f32, target: f32, velocity: &mut f32, rate: f32, acceleration: f32, dt: f32) -> f32 {
@@ -1246,7 +1331,7 @@ impl ObjectStates {
 
     /// Whether a player controls the opened unit, as against an actor or
     /// nobody (the default): what a weapon in its hands asks
-    /// ([`held_by_opened_unit`]).
+    /// (`held_by_opened_unit`).
     pub fn set_player_controlled(&mut self, controlled: bool) {
         self.player_controlled = controlled;
     }
@@ -1944,7 +2029,9 @@ impl ObjectStates {
                 let root = node_world(row, 0);
                 row.base_inputs.set_compass(&root, objects.local_north);
             }
+            let old_cooldown = device_definition(definition).and_then(|device| device.cooldown_at(row.age));
             row.age = (time - row.created).max(0.0);
+            changed |= device_definition(definition).and_then(|device| device.cooldown_at(row.age)) != old_cooldown;
             if object.root != index && let Some(cluster) = cluster {
                 changed |= row.cluster != cluster;
                 row.cluster = cluster;
@@ -1994,6 +2081,7 @@ impl ObjectStates {
             }
 
             let vitality = [row.vitality[0], row.shield_state.as_ref().map_or(row.vitality[1], |shield| shield.vitality)];
+            changed |= row.device_motion.waits(time);
             changed |= row.body != vitality[0] || row.shield != vitality[1] || old_device != row.device || old_play != row.shield_play;
             let shield_changed = old_shield.zip(row.shield_state).is_some_and(|(old, shield)| {
                 old.damage != shield.damage || old.vitality != shield.vitality
@@ -2041,7 +2129,9 @@ impl ObjectStates {
                 let colors = definition.map_or(row.initial_colors, |definition| {
                     change_colors_at(row.initial_colors, &definition.change_colors.functions, values)
                 });
-                let camo = definition.and_then(|definition| definition.camo.as_ref()).map_or(0.0, |rule| values.get(rule.amount).or_zero().clamp(0.0, 1.0));
+                let camo = definition.and_then(|definition| definition.camo.as_ref()).map_or(0.0, |rule| {
+                    rule.always.unwrap_or_else(|| values.get(rule.amount).or_zero().clamp(0.0, 1.0))
+                });
                 let (camo, camo_from) = match row.carried_camo {
                     // Halo 2 hands its children the submission's own amount
                     // (0x672D03 to 0x672DFD), also to one whose function
@@ -2144,9 +2234,27 @@ fn update_exports(
     }
     if let Some(device) = row.device {
         let position = row.gear.map_or(device.position, |gear| gear.start);
-        inputs.set_device(&DeviceRest { position, ..device }, game);
+        let device = DeviceRest { position, ..device };
+        inputs.set_device(&device, game);
+        if game != GameId::HaloCe
+            && let Some(definition) = device_definition(definition)
+        {
+            inputs.set_device_change(&device, row.device_motion.change(definition, time), game);
+            if let Some(cooldown) = definition.cooldown_at(row.age) {
+                inputs.set_cooldown(cooldown);
+            }
+        }
     } else if object.device.is_some() {
-        for name in [FunctionName::POSITION, FunctionName::POWER, FunctionName::LOCKED, FunctionName::LOOP] {
+        for name in [
+            FunctionName::POSITION,
+            FunctionName::POWER,
+            FunctionName::LOCKED,
+            FunctionName::LOOP,
+            FunctionName::CHANGE_IN_POSITION,
+            FunctionName::CHANGE_IN_POWER,
+            FunctionName::DELAY,
+            FunctionName::POSITION_WITH_DIRECTION,
+        ] {
             inputs.set(name, None);
         }
     }
@@ -2186,6 +2294,7 @@ fn poses_with_time(row: &ObjectState) -> bool {
 fn live(row: &ObjectState, definition: Option<&ObjectDefinition>) -> bool {
     poses_with_time(row)
         || row.device_motion.moves()
+        || device_definition(definition).and_then(|device| device.use_cooldown).is_some_and(|seconds| row.age < f64::from(seconds))
         || row.shield_state.is_some_and(|shield| shield.moves())
         || !row.shots.is_empty()
         || WEAPON_INPUTS.iter().any(|name| !row.weapon.triggers.is_empty() && row.functions.inputs().get(*name).unwrap_or(0.0) > 0.0)
@@ -2201,7 +2310,7 @@ fn update_bounds(row: &mut ObjectState, object: &LevelObject, definition: Option
     let (mut sphere, light) = if let Some(definition) = definition {
         let cull = definition.cull_bounds.world(node);
         let mut light = definition.light_receive_bounds.world(node);
-        if game == GameId::Halo2 {
+        if matches!(game, GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst) {
             light.center = std::array::from_fn(|axis| cull.center[axis] + definition.light_receive_bounds.center[axis] - definition.cull_bounds.center[axis]);
         }
         (if object.uses_stored_sphere(definition) { moved() } else { cull }, light)
@@ -2222,14 +2331,25 @@ fn update_bounds(row: &mut ObjectState, object: &LevelObject, definition: Option
 }
 
 impl ObjectStates {
+    /// The definition's [`lighting_bounds`](ObjectDefinition::lighting_bounds)
+    /// where `object` stands now: Halo CE's shadow matrix and its dynamic
+    /// lights' reach. The object's light may be older: an edit moves an object
+    /// without lighting it again. `None` without a definition.
+    pub fn lighting_sphere(&self, object: ObjectIndex) -> Option<BoundingSphere> {
+        Some(self.objects.definition_of(object)?.lighting_bounds.world(&self.row(object).transform))
+    }
+
     /// The sphere the game connects `object` to the map by, and so lists it in
     /// clusters by: Halo 3 and later widen the sphere that holds the object
     /// and its children by [`OBJECT_BOUNDING_SPHERE_MOTION_DISTANCE`] (Halo 3
     /// Sapien `object_compute_bounding_sphere` 0x140946DA0 adds 0.1 at
     /// 0x140946E91 before `object_reconnect_to_map`). Halo CE and Halo 2 list
-    /// by the object's own sphere.
+    /// by the object's own sphere. An object whose definition says so goes by
+    /// its light sphere instead ([`ObjectDefinition::attaches_by_light_sphere`]).
     pub fn attached_sphere(&self, object: ObjectIndex) -> BoundingSphere {
-        let sphere = self.row(object).sphere;
+        let row = self.row(object);
+        let by_light = self.objects.definition_of(object).is_some_and(|definition| definition.attaches_by_light_sphere);
+        let sphere = if by_light { row.light_sphere } else { row.sphere };
         if family_sphere(self.objects.game) {
             BoundingSphere { radius: sphere.radius + OBJECT_BOUNDING_SPHERE_MOTION_DISTANCE, ..sphere }
         } else {
@@ -2496,7 +2616,7 @@ mod tests {
     /// with; once it moves the clip follows it. Halo 5 keeps Halo 4's rule.
     #[test]
     fn a_device_rests_at_its_power_clips_first_frame_until_the_power_moves() {
-        let rest = DeviceRest { position: 0.0, power: 1.0, reversed: false };
+        let rest = DeviceRest { position: 0.0, power: 1.0, reversed: false, machine: None };
         let games = [GameId::Halo2, GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach, GameId::Halo4, GameId::Halo2Amp, GameId::Halo5];
         for game in games {
             assert_eq!(power_channel_clock(game, Some(rest), false), PlaybackClock::Ratio(0.0), "{game:?} at rest");
@@ -2515,6 +2635,7 @@ mod tests {
             power_effects: Vec::new(),
             delay_effect: None,
             position_clip: PositionClipRule::default(),
+            use_cooldown: None,
         };
         let mut device = rest;
         let mut motion = DeviceMotion::default();
@@ -2527,6 +2648,71 @@ mod tests {
         assert!((device.power - 0.9).abs() < 1e-6);
     }
 
+    /// A device on its way exports its speed as a share of the powered one,
+    /// and its delay until it stands again.
+    #[test]
+    fn a_moving_device_exports_its_change_and_delay() {
+        let definition = DeviceDefinition {
+            kind: ObjectType::Machine,
+            position_rate: [0.5, 0.25],
+            position_acceleration: [0.0; 2],
+            power_rate: [1.0; 2],
+            power_acceleration: [0.0; 2],
+            delay: 2.0,
+            door_open_time: 0.0,
+            gear: None,
+            effects: Vec::new(),
+            power_effects: Vec::new(),
+            delay_effect: None,
+            position_clip: PositionClipRule::default(),
+            use_cooldown: None,
+        };
+        let mut device = DeviceRest { position: 0.0, power: 0.0, reversed: false, machine: None };
+        let mut motion = DeviceMotion::default();
+        assert_eq!(motion.change(&definition, 0.0), DeviceChange::default(), "at rest");
+        motion.request(device, Some(1.0), None, definition.delay, 0.0);
+        motion.advance(&mut device, &definition, 1.0, 1.0, false);
+        assert_eq!(motion.change(&definition, 1.0), DeviceChange { delay: 0.5, ..DeviceChange::default() });
+        assert!(motion.waits(1.0) && !motion.waits(2.0));
+        motion.advance(&mut device, &definition, 3.0, 1.0, false);
+        assert_eq!(motion.change(&definition, 3.0), DeviceChange { position: 0.5, delay: 1.0, ..DeviceChange::default() }, "without power at half the speed");
+        motion.advance(&mut device, &definition, 7.0, 4.0, false);
+        assert_eq!((device.position, motion.change(&definition, 7.0)), (1.0, DeviceChange::default()), "there");
+        motion.request(device, Some(0.0), None, 0.0, 7.0);
+        motion.advance(&mut device, &definition, 8.0, 1.0, false);
+        assert!(motion.change(&definition, 8.0).closes);
+        assert!(waits_at(GameId::Halo4, 0.0) && !waits_at(GameId::Halo4, 1.0));
+    }
+
+    /// A dispenser counts its cooldown in whole seconds from its making.
+    #[test]
+    fn a_dispenser_is_ready_after_its_cooldown() {
+        let mut inputs = FunctionInputs::default();
+        let definition = |seconds| DeviceDefinition {
+            kind: ObjectType::Dispenser,
+            position_rate: [0.0; 2],
+            position_acceleration: [0.0; 2],
+            power_rate: [0.0; 2],
+            power_acceleration: [0.0; 2],
+            delay: 0.0,
+            door_open_time: 0.0,
+            gear: None,
+            effects: Vec::new(),
+            power_effects: Vec::new(),
+            delay_effect: None,
+            position_clip: PositionClipRule::default(),
+            use_cooldown: seconds,
+        };
+        let mut read = |seconds, age| {
+            inputs.set_cooldown(definition(Some(seconds)).cooldown_at(age).expect("a dispenser"));
+            [FunctionName::COOLDOWN, FunctionName::READY].map(|name| inputs.get(name))
+        };
+        assert_eq!(read(4, 1.9), [Some(0.25), Some(0.0)]);
+        assert_eq!(read(4, 9.0), [Some(1.0), Some(1.0)]);
+        assert_eq!(read(0, 9.0), [Some(0.0), Some(0.0)], "0 over 0");
+        assert_eq!(definition(None).cooldown_at(9.0), None);
+    }
+
     /// Halo CE keeps no power channel: its device's node pass lays the power
     /// clip at the power whether or not it has moved, at frame `frame count ·
     /// power`, a frame past the last blending toward frame 0 (Sapien 0x63CC40
@@ -2534,7 +2720,7 @@ mod tests {
     /// power as the ratio.
     #[test]
     fn a_halo_ce_device_lays_its_power_clip_at_its_power_over_the_whole_count() {
-        let rest = DeviceRest { position: 0.0, power: 0.75, reversed: false };
+        let rest = DeviceRest { position: 0.0, power: 0.75, reversed: false, machine: None };
         for moved in [false, true] {
             assert_eq!(power_channel_clock(GameId::HaloCe, Some(rest), moved), PlaybackClock::SkyOverlay { phase: 0.75 }, "moved {moved}");
         }

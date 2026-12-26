@@ -91,15 +91,21 @@ impl<T: Send> ReadbackRing<T> {
     /// Record a copy of the first texel of `texture` into `encoder`, unless
     /// too many already wait. [`Self::collect`] hands out the texel's bytes.
     pub fn copy_texel(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, texture: &GpuTexture, tag: T) {
+        self.copy_texel_at(gpu, encoder, texture, [0; 2], tag);
+    }
+
+    /// [`Self::copy_texel`] of the texel `at` (column, row).
+    pub(crate) fn copy_texel_at(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, texture: &GpuTexture, at: [u32; 2], tag: T) {
         let Some(texel) = texture.format.block_copy_size(None) else {
             return;
         };
         if texture.format.block_dimensions() != (1, 1) {
             return;
         }
+        let origin = wgpu::Origin3d { x: at[0], y: at[1], z: 0 };
         self.copy(gpu, encoder, u64::from(texel), tag, |encoder, buffer| {
             encoder.copy_texture_to_buffer(
-                wgpu::TexelCopyTextureInfo { texture: &texture.texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                wgpu::TexelCopyTextureInfo { texture: &texture.texture, mip_level: 0, origin, aspect: wgpu::TextureAspect::All },
                 wgpu::TexelCopyBufferInfo {
                     buffer,
                     layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT), rows_per_image: None },

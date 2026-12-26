@@ -24,6 +24,7 @@ use crate::cubemaps::cubemap_reach::{
 use crate::scenario::scenario::ScenarioCubemap;
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::Level;
+use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::structures::structure_cluster_palettes::ClusterBounds;
 use crate::structures::structures::{InstanceInfo, StructureClusterInfo};
 use crate::tag_files::Tags;
@@ -382,7 +383,7 @@ pub fn instance_cubemap(instance: &InstanceInfo) -> u16 {
 // ---------------------------------------------------------------------------
 // A placed object's dynamic cubemap
 
-/// An object's dynamic cubemap: both maps the same entry, blend 1.
+/// One of an object's dynamic cubemaps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ObjectCubemap {
     pub bsp: BspIndex,
@@ -390,31 +391,120 @@ pub struct ObjectCubemap {
     /// The image of the BSP's `cubemap bitmap group reference`.
     pub bitmap_index: u16,
     pub scenario_cubemap: u16,
+    /// Its place in the cluster's list. `None`: the list is empty.
+    pub entry: Option<u16>,
 }
 
-/// The image an object at `at` in `cluster` reflects, and the scenario cubemap
-/// it is of. Halo 4 and Halo 2 Anniversary take image 0 of the BSP's bitmap
-/// where the cluster's list is empty, as in all of Halo 2 Anniversary's kit
-/// (`c_dynamic_cubemap_sample::search_for_cubemap_sample_in_cluster`, Halo 4 X
-/// `0x82B96F30`); its scenario cubemap is then `u16::MAX`.
-pub fn object_cluster_cubemap(game: GameId, lists: &ClusterCubemaps, cluster: u16, at: [f32; 3]) -> Option<(u16, u16)> {
-    let first_image = || matches!(game, GameId::Halo4 | GameId::Halo2Amp).then_some((0, u16::MAX));
-    nearest_cluster_cubemap(lists, cluster, at).or_else(first_image)
+impl ObjectCubemap {
+    /// The cubemap of an object made at `center` in `at`. Halo 4 and Halo 2
+    /// Anniversary take image 0 of the BSP's bitmap where the cluster's list is
+    /// empty, as in all of Halo 2 Anniversary's kit
+    /// (`c_dynamic_cubemap_sample::search_for_cubemap_sample_in_cluster`, Halo 4
+    /// X `0x82B96F30`); its scenario cubemap is then `u16::MAX`.
+    pub fn nearest(game: GameId, lists: &ClusterCubemaps, at: ClusterReference, center: [f32; 3]) -> Option<Self> {
+        let first_image = || {
+            matches!(game, GameId::Halo4 | GameId::Halo2Amp)
+                .then_some(Self { bsp: at.bsp, cluster: at.cluster, bitmap_index: 0, scenario_cubemap: u16::MAX, entry: None })
+        };
+        nearest_entry(lists, at, center).map(|(_, found)| found).or_else(first_image)
+    }
 }
 
-/// The nearest entry of `cluster`'s list (squared distance, first strictly
-/// smallest), as `c_dynamic_cubemap_sample` searches it.
-pub fn nearest_cluster_cubemap(lists: &ClusterCubemaps, cluster: u16, at: [f32; 3]) -> Option<(u16, u16)> {
-    let list = lists.clusters.get(usize::from(cluster))?;
-    let mut best: Option<(f32, u16, u16)> = None;
-    for entry in list {
-        let p = entry.position.to_array();
-        let d = (0..3).map(|i| (p[i] - at[i]) * (p[i] - at[i])).sum::<f32>();
-        if best.is_none_or(|(b, _, _)| d < b) {
-            best = Some((d, entry.cubemap_bitmap_index, entry.scenario_cubemap_index));
+/// The nearest entry of the cluster's list and its squared distance, the first
+/// strictly smallest, as `c_dynamic_cubemap_sample` searches it.
+fn nearest_entry(lists: &ClusterCubemaps, at: ClusterReference, center: [f32; 3]) -> Option<(f32, ObjectCubemap)> {
+    let list = lists.clusters.get(usize::from(at.cluster))?;
+    let mut best = None;
+    let mut best_distance = f32::MAX;
+    for (index, entry) in list.iter().enumerate() {
+        let distance = squared_distance(entry.position, center);
+        if distance < best_distance {
+            best_distance = distance;
+            best = Some((
+                distance,
+                ObjectCubemap {
+                    bsp: at.bsp,
+                    cluster: at.cluster,
+                    bitmap_index: entry.cubemap_bitmap_index,
+                    scenario_cubemap: entry.scenario_cubemap_index,
+                    entry: Some(index as u16),
+                },
+            ));
         }
     }
-    best.map(|(_, bitmap, scenario)| (bitmap, scenario))
+    best
+}
+
+fn squared_distance(point: RealPoint3d, center: [f32; 3]) -> f32 {
+    let [x, y, z] = std::array::from_fn(|i| center[i] - point.to_array()[i]);
+    (y * y + x * x) + z * z
+}
+
+/// What an object shows of its dynamic cubemaps (`c_dynamic_cubemap_sample`):
+/// the one it has, and the one it had, which fades out.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ObjectCubemaps {
+    /// The shaders' map 0.
+    pub current: Option<ObjectCubemap>,
+    /// The shaders' map 1.
+    pub last: Option<ObjectCubemap>,
+    /// The weight of `current`.
+    pub blend: f32,
+}
+
+impl Default for ObjectCubemaps {
+    fn default() -> Self {
+        Self::at_rest(None)
+    }
+}
+
+impl ObjectCubemaps {
+    /// How much nearer another cubemap has to be. All callers give it.
+    const MINIMUM_PERCENT_CLOSER: f32 = 0.1;
+
+    pub fn at_rest(cubemap: Option<ObjectCubemap>) -> Self {
+        Self { current: cubemap, last: cubemap, blend: 1.0 }
+    }
+
+    /// The search of an object that moved to `center`, in the lists of `at`'s
+    /// BSP. Halo 3 (Sapien `0x140861910`), ODST (`0x1408E50F0`) and Reach
+    /// (`0x140B5D320`) keep what they have where nothing is much nearer, and
+    /// fade to what they find. Halo 4 (`0x140C4F3F0`) and Halo 2 Anniversary
+    /// (tag_test `0x1408A6420`) fade nothing, and a search that finds nothing
+    /// much nearer binds image 0, still counted from the entry it had.
+    pub fn search(&mut self, game: GameId, lists: &ClusterCubemaps, at: ClusterReference, center: [f32; 3]) {
+        let fades = match game {
+            GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach => true,
+            GameId::Halo4 | GameId::Halo2Amp => false,
+            GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => return,
+        };
+        if fades && self.blend < 1.0 {
+            return;
+        }
+        let Some((distance, found)) = nearest_entry(lists, at, center) else {
+            if !fades {
+                *self = Self::at_rest(ObjectCubemap::nearest(game, lists, at, center));
+            }
+            return;
+        };
+        let margin = 1.0 - Self::MINIMUM_PERCENT_CLOSER;
+        let had = self.current.filter(|had| (had.bsp, had.cluster) == (at.bsp, at.cluster));
+        let stays = had.filter(|had| {
+            let entry = had.entry.and_then(|entry| lists.clusters[usize::from(at.cluster)].get(usize::from(entry)));
+            entry.is_some_and(|entry| squared_distance(entry.position, center) * (margin * margin) <= distance)
+        });
+        *self = match (stays, self.current) {
+            (Some(_), _) if fades => return,
+            (Some(had), _) => Self::at_rest(Some(ObjectCubemap { bitmap_index: 0, ..had })),
+            (None, Some(had)) if fades => Self { current: Some(found), last: Some(had), blend: 0.0 },
+            (None, _) => Self::at_rest(Some(found)),
+        };
+    }
+
+    /// `update_cubemap_sample`.
+    pub fn step(&mut self, share: f32) {
+        self.blend = (self.blend + share).min(1.0);
+    }
 }
 
 #[cfg(test)]
@@ -433,6 +523,71 @@ mod tests {
         let cubemaps: Vec<ScenarioCubemap> = positions.iter().map(|&position| ScenarioCubemap { position, ..Default::default() }).collect();
         let sources = CubemapSources { bsp: 0, cubemaps: &cubemaps, registrations: None, sole_image_is_shared: false, bounds, cluster_at };
         ClusterCubemaps::build(&sources, ImageRule::RunningCount)
+    }
+
+    const HERE: ClusterReference = ClusterReference { bsp: 0, cluster: 0 };
+
+    /// One cluster with an entry at each of `at`, whose images count from 4,
+    /// then an empty one.
+    fn listed(at: &[f32]) -> ClusterCubemaps {
+        let entry = |(index, &x): (usize, &f32)| ClusterCubemap { position: p(x), scenario_cubemap_index: index as u16 + 10, cubemap_bitmap_index: index as u16 + 4 };
+        ClusterCubemaps { clusters: vec![at.iter().enumerate().map(entry).collect(), Vec::new()], ..ClusterCubemaps::default() }
+    }
+
+    fn images(cubemaps: &ObjectCubemaps) -> (Option<u16>, Option<u16>, f32) {
+        let image = |cubemap: Option<ObjectCubemap>| cubemap.map(|cubemap| cubemap.bitmap_index);
+        (image(cubemaps.current), image(cubemaps.last), cubemaps.blend)
+    }
+
+    #[test]
+    fn an_objects_first_cubemap_is_the_nearest_of_its_cluster() {
+        let lists = listed(&[0.0, 10.0]);
+        let image = |game, x| ObjectCubemap::nearest(game, &lists, HERE, [x, 0.0, 0.0]).map(|found| found.bitmap_index);
+        assert_eq!([7.0, 2.0, 5.0].map(|x| image(GameId::Halo3, x)), [Some(5), Some(4), Some(4)], "a tie keeps the first");
+        let bad = listed(&[f32::NAN, f32::INFINITY, f32::MAX, -2.0, 2.0]);
+        assert_eq!(ObjectCubemap::nearest(GameId::Halo4, &bad, HERE, [0.0; 3]).map(|found| found.entry), Some(Some(3)));
+        let empty = ClusterReference { bsp: 0, cluster: 1 };
+        for (game, image) in [(GameId::Halo3, None), (GameId::HaloReach, None), (GameId::Halo4, Some(0)), (GameId::Halo2Amp, Some(0))] {
+            assert_eq!(ObjectCubemap::nearest(game, &lists, empty, [0.0; 3]).map(|found| found.bitmap_index), image, "{game:?}");
+        }
+    }
+
+    #[test]
+    fn a_moved_object_fades_to_a_cubemap_that_is_a_tenth_nearer() {
+        let lists = listed(&[0.0, 10.0]);
+        for game in [GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach] {
+            let mut shown = ObjectCubemaps::at_rest(ObjectCubemap::nearest(game, &lists, HERE, [0.0; 3]));
+            shown.search(game, &lists, HERE, [5.1, 0.0, 0.0]);
+            assert_eq!(images(&shown), (Some(4), Some(4), 1.0), "nearer, not by a tenth");
+            shown.search(game, &lists, HERE, [6.0, 0.0, 0.0]);
+            assert_eq!(images(&shown), (Some(5), Some(4), 0.0));
+            shown.step(0.25);
+            shown.search(game, &lists, HERE, [0.0; 3]);
+            assert_eq!(images(&shown), (Some(5), Some(4), 0.25), "no search before the fade is over");
+            shown.step(3.0);
+            shown.search(game, &lists, ClusterReference { bsp: 0, cluster: 1 }, [0.0; 3]);
+            assert_eq!(images(&shown), (Some(5), Some(4), 1.0), "an empty list changes nothing");
+            let mut none = ObjectCubemaps::default();
+            none.search(game, &lists, HERE, [6.0, 0.0, 0.0]);
+            assert_eq!(images(&none), (Some(5), Some(5), 1.0), "nothing to fade from");
+        }
+    }
+
+    #[test]
+    fn a_moved_object_of_halo_4_shows_image_zero_until_another_is_a_tenth_nearer() {
+        let lists = listed(&[1.0, 0.9]);
+        for game in [GameId::Halo4, GameId::Halo2Amp] {
+            let mut shown = ObjectCubemaps::at_rest(ObjectCubemap::nearest(game, &lists, HERE, [1.0, 0.0, 0.0]));
+            assert_eq!(images(&shown), (Some(4), Some(4), 1.0));
+            shown.search(game, &lists, HERE, [1.0, 0.0, 0.0]);
+            assert_eq!(images(&shown), (Some(0), Some(0), 1.0), "zero distance does not beat zero");
+            shown.search(game, &lists, HERE, [0.05, 0.0, 0.0]);
+            assert_eq!(images(&shown), (Some(5), Some(5), 1.0), "the entry it had still counts");
+            shown.search(game, &lists, ClusterReference { bsp: 0, cluster: 1 }, [0.0; 3]);
+            assert_eq!(images(&shown), (Some(0), Some(0), 1.0), "an empty list");
+            shown.search(game, &lists, HERE, [1.0, 0.0, 0.0]);
+            assert_eq!(images(&shown), (Some(4), Some(4), 1.0), "another cluster needs no margin");
+        }
     }
 
     #[test]

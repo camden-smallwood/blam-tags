@@ -201,6 +201,7 @@ fn imposter_rules(cx: &LoadCx<'_>) -> Result<ImposterRules, LoadError> {
         exposure_stops: false,
         wetness: false,
         lod_modifier: cx.level.and_then(|level| level.throttles.set.instance_lod_scale).unwrap_or(1.0),
+        hidden_groups: 0,
     })
 }
 
@@ -242,10 +243,7 @@ struct Effects(EffectFeatures);
 
 impl LayerOutput for Effects {
     fn rebase(&mut self, at: SceneBase) {
-        let EffectFeatures { particles, trails, cheap, distortion, native_particles, native_trails } = &mut self.0;
-        if let Some(particles) = particles {
-            particles.rebase(at);
-        }
+        let EffectFeatures { trails, cheap, distortion, native_particles, native_trails, .. } = &mut self.0;
         if let Some(trails) = trails {
             trails.rebase(at);
         }

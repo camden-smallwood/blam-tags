@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use blam_sim::game::game_rules::GameRules;
-use blam_sim::objects::object_placement::{ObjectIndex, ObjectType};
+use blam_sim::objects::object_placement::{ObjectIndex, ObjectOrigin, ObjectType};
 use blam_sim::objects::object_states::ObjectStates;
 use blam_sim::physics::collisions::{LeafLocator, LevelCollision};
 use blam_sim::render::render_view::{View, mat_vec, view_frame_of};
@@ -51,10 +51,11 @@ use blam_sim::visibility::visibility_portal_traversal_halo1::limit_volumes;
 use blam_sim::visibility::visibility_projections_and_volumes::{
     SphereTest, VisibilityProjection, VisibilityVolume, visibility_volume_test_sphere,
 };
-use blam_tags::game::GameFamily;
+use blam_tags::game::{GameFamily, GameId};
 use blam_tags::math::real_math::{Aabb, BoundingSphere, dot, minus, plane_distance, unit_or_unchanged};
 use blam_tags::math::{RealPoint3d, RealVector3d};
 
+use crate::effects::effect_feed::effect_pvs_row;
 use crate::render::render_game_frame::ViewContext;
 use crate::render::render_instance::DrawableTags;
 use crate::render::render_rules::RenderRules;
@@ -105,6 +106,11 @@ pub struct VisibleSet {
     /// Part choices of this view where they differ from the instance's own
     /// (level of detail by distance or size), sorted by slot.
     pub parts: Vec<(u32, Arc<[u16]>)>,
+    /// Halo 2: what stands in the cluster that owns the visible sky, taken out of
+    /// [`Self::instances`]: it draws in the place the sky gives it, takes no
+    /// fog, and no light's or shadow's collection has it (0x671700 adds that
+    /// cluster to the camera's alone).
+    pub with_sky: Vec<(u32, f32)>,
     pub(crate) occluder_filter: OccluderFilter,
     /// The slots of [`Self::instances`], with their number when the set was
     /// made.
@@ -119,6 +125,13 @@ impl VisibleSet {
     pub fn parts_of(&self, slot: u32) -> Option<&Arc<[u16]>> {
         let at = self.parts.binary_search_by_key(&slot, |(slot, _)| *slot).ok()?;
         Some(&self.parts[at].1)
+    }
+
+    /// Moves the slots that `carried` accepts to [`Self::with_sky`].
+    pub(crate) fn part_with_sky(&mut self, carried: impl Fn(u32) -> bool) {
+        let (with_sky, instances) = std::mem::take(&mut self.instances).into_iter().partition(|&(slot, _)| carried(slot));
+        (self.with_sky, self.instances) = (with_sky, instances);
+        self.members = OnceLock::new();
     }
 
     /// Whether `slot` is in [`Self::instances`], over a bit set that the first
@@ -190,9 +203,37 @@ pub struct Walk {
     pub region: VisibilityRegion,
     pub projection: VisibilityProjection,
     pub far: Option<f32>,
-    /// Halo 2: the objects that hang on nothing and that the walk collected, in
-    /// that order, also those of which nothing draws. Empty for the others.
+    /// Halo CE and Halo 2: the objects that hang on nothing and that the walk
+    /// collected, in that order, also those of which nothing draws. Empty for
+    /// the others.
     pub roots: Vec<ObjectIndex>,
+    /// Halo 3, ODST and Reach: the objects whose shadow may show, ascending
+    /// ([`SHADOW_BOUNDS_SCALE`]). Halo 4 and Halo 2 Anniversary: those whose own
+    /// sphere shows (Halo 4 Sapien `0x140B47310`). Empty for the others.
+    pub casters: Vec<ObjectIndex>,
+    /// Halo 4 and Halo 2 Anniversary: every object that a reached cluster
+    /// lists, ascending. One with `requires shadow bounds visibility test`
+    /// casts without being seen.
+    pub listed: Vec<ObjectIndex>,
+}
+
+/// Halo 3, ODST and Reach look for an object's shadow in a cluster that lists the
+/// object, through that cluster's volumes, by its sphere three times as wide
+/// (Halo 3 Sapien `0x1407748A0`, `0x140775380`, `0x1408279B0`; ODST Sapien
+/// `0x1407FDD80`, `0x1407FE950`; Reach Sapien `0x140A53F80`, `0x140A80520`,
+/// `0x140BA6490`).
+const SHADOW_BOUNDS_SCALE: f32 = 3.0;
+
+/// What a walk's region lets one see.
+struct Collected {
+    /// Each instance once.
+    set: VisibleSet,
+    /// [`Walk::roots`].
+    roots: Vec<ObjectIndex>,
+    /// [`Walk::casters`].
+    casters: Vec<ObjectIndex>,
+    /// [`Walk::listed`].
+    listed: Vec<ObjectIndex>,
 }
 
 /// How far the walk sees from this cluster, when that is nearer than the
@@ -208,15 +249,41 @@ pub struct WalkLimit {
 /// holds.
 pub struct LevelVisibility {
     rules: &'static VisibilityRules,
-    portals: Arc<PortalGraph>,
+    pub(super) portals: Arc<PortalGraph>,
     collision: Arc<LevelCollision>,
     active: BspMask,
+    /// Only objects in the active clusters are active ([`activates_by_pvs`]).
+    activates: bool,
     /// The portals the doors leave open at rest.
     activity: PortalActivity,
     /// Whose instances are culled by the sphere their tag stores
     /// ([`Self::listed_only`]); empty for the other games.
     structures: Vec<(BspIndex, Arc<StructureBspModel>)>,
     kept: Mutex<Kept>,
+}
+
+/// Whether Sapien activates the objects of the scenario at `path` by the PVS
+/// of the camera's cluster. A game that is no campaign has all of its clusters
+/// active:
+/// - Halo 3 and ODST: `object_should_be_active` asks for the game's mode
+///   (`0x1409578B0`, `0x1409F3880`), and Sapien runs every scenario as a
+///   campaign (`main_game_launch` `0x140416C80`, `0x14047BCF0`);
+/// - Reach: `game_new` (`0x1404BC0F0`) computes the masks for a campaign alone;
+///   `main_game_launch` (`0x1404E76B0`) makes these three paths firefight;
+/// - Halo 4, Halo 2 Anniversary: the same (`0x14052CBF0`, `0x140530790`);
+///   `main_game_launch` (`0x1405528B0`, `0x140550E70`) makes `levels\multi\`
+///   multiplayer and `levels\firefight\` firefight.
+///
+/// Halo CE has a mask of its own ([`LevelVisibility::extend_active_clusters`]).
+fn activates_by_pvs(game: GameId, path: &str) -> bool {
+    let path = path.replace('/', "\\").to_ascii_lowercase();
+    let lies_in = |folders: &[&str]| folders.iter().any(|folder| path.contains(folder));
+    match game {
+        GameId::Halo3 | GameId::Halo3Odst => true,
+        GameId::HaloReach => !lies_in(&[r"levels\firefight\", r"levels\dlc\ff_unearthed", r"levels\dlc\cex_ff_halo"]),
+        GameId::Halo4 | GameId::Halo2Amp => !lies_in(&[r"levels\multi\", r"levels\firefight\"]),
+        GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => false,
+    }
 }
 
 /// What is worked out from the world's rows and stays while they do.
@@ -227,6 +294,26 @@ struct Kept {
     /// Per-walk deduplication scratch, reused by the next view under the lock.
     seen: SlotBits,
     owners_seen: SlotBits,
+}
+
+impl VisibleLevel {
+    /// The cluster the camera stands in now, for what asks 0x826D70 first:
+    /// `None` outside the map, where [`Self::start`] is the last good one.
+    pub(crate) fn camera_cluster(&self) -> Option<ClusterReference> {
+        self.start.filter(|_| !self.outside)
+    }
+
+    /// Whether the view collected what `object` hangs on. Halo CE and Halo 2
+    /// draw an object's widgets and those of its children with their root
+    /// (Halo CE Sapien 0x66FAC0 collects it, 0x5E72C0 goes through its family;
+    /// Halo 2 0x81FF80 and 0x8210B0), wherever the widget itself is. Always so
+    /// without a walk, and for what a sky carries.
+    pub(crate) fn collected_carrier(&self, objects: &ObjectStates, object: Option<ObjectIndex>) -> bool {
+        let (Some(walk), Some(object)) = (&self.walk, object) else { return true };
+        let placed = |object: ObjectIndex| objects.objects().get(object);
+        let root = placed(object).map_or(object, |placed| placed.root);
+        placed(root).is_some_and(|placed| matches!(placed.origin, ObjectOrigin::Sky { .. })) || walk.roots.contains(&root)
+    }
 }
 
 impl LevelVisibility {
@@ -241,19 +328,138 @@ impl LevelVisibility {
             portals: Arc::clone(&level.portals),
             collision: Arc::clone(&level.collision),
             active: level.active,
+            activates: activates_by_pvs(level.scenario.game, &level.scenario.path),
             activity,
             structures: bsps.map(|bsp| (bsp.index, Arc::clone(&bsp.structure))).collect(),
             kept: Mutex::default(),
         }
     }
 
-    /// Clusters reachable from a simulation eye. Use the level's existing
-    /// portal graph and door state, without gathering or culling any draws.
+    /// The clusters that are active for a simulation eye; none where it stands
+    /// outside the map. Halo CE: the stored PVS of the eye's cluster, whichever
+    /// way it looks and whatever its doors do. Every tick writes it into the
+    /// players' globals at +C8h (Sapien `0x4C7B90`, `0x4CBB10`), from the camera
+    /// (observer 0, `0x4DD4F0`) and not from a player. The others:
+    /// [`Self::extend_walked_clusters`].
     pub(crate) fn extend_active_clusters(&self, view: &View, clusters: &mut Vec<ClusterReference>) {
+        let start = self.collision.cluster_at(self.active, engine_point(view.position));
+        match start.and_then(|start| self.active_row(start)) {
+            Some(row) => clusters.extend(row),
+            None => self.extend_walked_clusters(view, clusters),
+        }
+    }
+
+    /// The clusters whose effects a view with its camera in `start` shows
+    /// ([`effect_pvs_row`]). Where the game computes no masks it leaves
+    /// `cluster_pvs` full ([`activates_by_pvs`]; Reach `0x1404BC0F0`, asserted
+    /// each frame by `0x1404C2C80`), wherever the camera is: only an effect
+    /// outside every BSP is hidden there.
+    pub(crate) fn effect_pvs_row(&self, start: Option<ClusterReference>, all_clusters: bool) -> Option<Arc<[ClusterReference]>> {
+        let full = match self.rules.family {
+            GameFamily::Halo1 | GameFamily::Halo2 => false,
+            GameFamily::Halo3 | GameFamily::Reach | GameFamily::Halo4 => !self.activates,
+        };
+        if full && !all_clusters {
+            return Some(self.portals.every_cluster().collect());
+        }
+        effect_pvs_row(&self.portals, start, all_clusters)
+    }
+
+    /// Whether an object of this level sleeps outside the active clusters.
+    pub(crate) fn activates_objects(&self) -> bool {
+        self.activates
+    }
+
+    /// The cluster whose stored PVS row is active for an eye at `position`,
+    /// from Halo 3 on. An eye outside the map keeps its last cluster, as the
+    /// picture's walk does ([`walk_level`]), so no object that a picture can
+    /// show sleeps.
+    pub(crate) fn activation_start(&self, position: [f32; 3], kept: &mut CameraClusterState) -> Option<ClusterReference> {
+        starting_cluster(&*self.collision, &self.portals, self.active, engine_point(position), kept)
+    }
+
+    /// The clusters active around `start`: its stored PVS row, whichever way
+    /// the eye looks (Halo 3 Sapien `0x140422150`, ODST `0x140432670`, Reach
+    /// `0x1404B9BA0`, Halo 4 `0x14052A9A0`, Halo 2 Anniversary `0x140528FC0`).
+    /// `None` where the level has no PVS.
+    pub(crate) fn activation_row(&self, start: ClusterReference) -> Option<Vec<ClusterReference>> {
+        self.portals.pvs_row(start)
+    }
+
+    /// Halo CE: the stored PVS row of `start`. `None` where the BSP has no PVS.
+    fn active_row(&self, start: ClusterReference) -> Option<Vec<ClusterReference>> {
+        match self.rules.family {
+            GameFamily::Halo1 => self.portals.pvs_row(start),
+            GameFamily::Halo2 | GameFamily::Halo3 | GameFamily::Reach | GameFamily::Halo4 => None,
+        }
+    }
+
+    /// Clusters a view reaches through the level's portals and doors, without
+    /// gathering or culling any draws.
+    pub(crate) fn extend_walked_clusters(&self, view: &View, clusters: &mut Vec<ClusterReference>) {
         let eye = engine_point(view.position);
         let Some(start) = self.collision.cluster_at(self.active, eye) else { return };
         let walk = self.portal_region(view, start, WalkLimit::default());
         clusters.extend(walk.region.clusters.into_iter().map(|reached| reached.cluster));
+    }
+
+    /// What a view reaches from `start` ([`Self::activation_start`]), as the
+    /// picture's walk does.
+    pub(crate) fn region_from(&self, view: &View, start: ClusterReference) -> VisibilityRegion {
+        self.portal_region(view, start, WalkLimit::default()).region
+    }
+
+    /// Whether a view of this level submits the cheap emitters of the objects
+    /// it collected alone (Reach Sapien `0x140BDC8B0`, Halo 4 `0x140C9AF70`,
+    /// Halo 2 Anniversary `0x140C9E1F0`).
+    pub(crate) fn submits_by_object(&self) -> bool {
+        match self.rules.family {
+            GameFamily::Reach | GameFamily::Halo4 => true,
+            GameFamily::Halo1 | GameFamily::Halo2 | GameFamily::Halo3 => false,
+        }
+    }
+
+    /// Adds those of `roots` that `view`, in cluster `start`, collects: a
+    /// reached cluster that lists the object shows its sphere or, of one that
+    /// casts, its shadow's (Reach Sapien `0x140A541B0`, `0x1408412E0`,
+    /// `0x140A53F80`). The game then also asks whether the shadow's own box
+    /// shows (`0x140BA6520`), which is not asked here. What stands in no cluster
+    /// is in no list; a sky object goes with its sky, which every view may show.
+    pub(crate) fn extend_seen_objects(
+        &self, view: &View, start: ClusterReference, objects: &ObjectStates, roots: &[ObjectIndex], seen: &mut Vec<ObjectIndex>,
+    ) {
+        let walk = self.portal_region(view, start, WalkLimit::default());
+        for &root in roots {
+            if seen.contains(&root) {
+                continue;
+            }
+            let Some(from) = objects.row(root).cluster else {
+                if objects.objects().get(root).is_some_and(|object| matches!(object.origin, ObjectOrigin::Sky { .. })) {
+                    seen.push(root);
+                }
+                continue;
+            };
+            let sphere = objects.attached_sphere(root);
+            let casts = casts_lightmap_shadow(objects.objects(), root);
+            let clusters = object_clusters_in_sphere(&self.portals, from, sphere, casts, MAXIMUM_CLUSTERS_PER_OBJECT);
+            let radius = if casts { sphere.radius * SHADOW_BOUNDS_SCALE } else { sphere.radius };
+            let shows = |volume: &VisibilityVolume| visibility_volume_test_sphere(volume, engine_point(sphere.center), radius) != SphereTest::Outside;
+            let reached = walk.region.clusters.iter().filter(|reached| clusters.contains(&reached.cluster));
+            if reached.map(|reached| walk.region.cluster_volumes(reached)).any(|volumes| volumes.is_empty() || volumes.iter().any(shows)) {
+                seen.push(root);
+            }
+        }
+    }
+
+    /// The cluster that holds `point`.
+    pub(crate) fn cluster_of(&self, point: [f32; 3]) -> Option<ClusterReference> {
+        self.collision.cluster_at(self.active, engine_point(point))
+    }
+
+    /// The walk of a view that stands in a cluster, with no draws gathered.
+    #[cfg(test)]
+    pub(crate) fn walk_from(&self, view: &View, limit: WalkLimit) -> Option<Walk> {
+        Some(self.portal_region(view, self.cluster_of(view.position)?, limit))
     }
 
     fn portal_region(&self, view: &View, start: ClusterReference, limit: WalkLimit) -> Walk {
@@ -271,7 +477,7 @@ impl LevelVisibility {
         if let Some(far) = limit.far.filter(|_| self.rules.family == GameFamily::Halo1) {
             limit_volumes(&mut region, &projection, far);
         }
-        Walk { region, projection, far: limit.far, roots: Vec::new() }
+        Walk { region, projection, far: limit.far, roots: Vec::new(), casters: Vec::new(), listed: Vec::new() }
     }
 
     /// Placed structure instances draw only from the list of a cluster, so one
@@ -348,10 +554,62 @@ impl LevelVisibility {
         Arc::clone(&self.kept(world).index)
     }
 
-    /// What `region` lets one see, each instance once, and [`Walk::roots`].
+    /// Halo 2: adds the objects of `owner`, the cluster that owns the visible sky,
+    /// to what a walk found, and gives the roots among them. The camera's
+    /// collection takes them last, when the walk reached any cluster (end of
+    /// 0x671700): from the two lists of the cluster (0x9C4E90, 0x9C4EE0), without
+    /// a look at the portals or the sphere (0x6752A0), but none that has faded out
+    /// where it really stands (0x81B3F0). Its lights and its structure are not
+    /// added. One that the walk had met already goes with the sky as well
+    /// (0x6749B0), and children go with their root (0x672760).
+    pub(crate) fn collect_with_sky(
+        &self, world: WorldRef<'_>, input: &ViewInput, owner: ClusterReference, visible: &mut VisibleLevel,
+    ) -> Vec<ObjectIndex> {
+        if visible.clusters.is_empty() {
+            return Vec::new();
+        }
+        let mut kept = self.kept(world);
+        let Kept { index, objects, .. } = &mut *kept;
+        let index: &RowIndex = index;
+        objects.update(&self.portals, world.objects, &index.owners);
+        let placed = world.objects.objects();
+        let stands_alone = |object: &ObjectIndex| {
+            world.objects.row(*object).shown && placed.get(*object).is_some_and(|object| object.parent.is_none())
+        };
+        let roots: Vec<ObjectIndex> =
+            objects.within(owner).iter().map(|&at| index.owners[at as usize].object).filter(stands_alone).collect();
+        if roots.is_empty() {
+            return roots;
+        }
+        let culler = Culler::new(world, input, &input.view, Some(index));
+        let mut seen = SlotBits::default();
+        visible.set.instances.iter().for_each(|&(slot, _)| {
+            seen.insert(slot);
+        });
+        for root in &roots {
+            let family = index.owners.iter().filter(|owner| placed.get(owner.object).is_some_and(|object| object.root == *root));
+            for &slot in family.flat_map(|owner| &owner.slots) {
+                if !seen.insert(slot) || !culler.shown(slot) {
+                    continue;
+                }
+                let fade = culler.fade(slot, &culler.sphere(slot));
+                if fade > 0.0 {
+                    visible.set.instances.push((slot, fade));
+                }
+            }
+        }
+        visible.set.members = OnceLock::new();
+        if let Some(walk) = &mut visible.walk {
+            let walk = Arc::make_mut(walk);
+            let new: Vec<ObjectIndex> = roots.iter().copied().filter(|root| !walk.roots.contains(root)).collect();
+            walk.roots.extend(new);
+        }
+        roots
+    }
+
     fn collect(
         &self, world: WorldRef<'_>, input: &ViewInput, region: &VisibilityRegion, limit: WalkLimit, outside: bool,
-    ) -> (VisibleSet, Vec<ObjectIndex>) {
+    ) -> Collected {
         let mut kept = self.kept(world);
         let Kept { index, objects, seen, owners_seen } = &mut *kept;
         let index: &RowIndex = index;
@@ -366,6 +624,8 @@ impl LevelVisibility {
             instances: Vec::new(),
         };
         let mut roots = Vec::new();
+        let mut casters = Vec::new();
+        let mut listed = Vec::new();
         let pieces_first = self.pieces_first();
         let nothing = ClusterRows::default();
         for reached in &region.clusters {
@@ -389,9 +649,20 @@ impl LevelVisibility {
             }
             for &at in objects.within(reached.cluster) {
                 let (Owner { object, slots }, sphere) = (&index.owners[at as usize], objects.places[at as usize].sphere);
+                let caster_bounds = match self.rules.family {
+                    GameFamily::Halo3 | GameFamily::Reach => Some(BoundingSphere { radius: sphere.radius * SHADOW_BOUNDS_SCALE, ..sphere }),
+                    GameFamily::Halo4 => {
+                        listed.push(*object);
+                        Some(sphere)
+                    }
+                    GameFamily::Halo1 | GameFamily::Halo2 => None,
+                };
+                if caster_bounds.is_some_and(|bounds| found.sees(volumes, &bounds)) {
+                    casters.push(*object);
+                }
                 if !owners_seen.contains(at) && found.sees(volumes, &sphere) {
                     owners_seen.insert(at);
-                    if objects.order == ListOrder::NewestFirst
+                    if matches!(self.rules.family, GameFamily::Halo1 | GameFamily::Halo2)
                         && world.objects.row(*object).shown
                         && world.objects.objects().get(*object).is_some_and(|object| object.parent.is_none())
                     {
@@ -417,7 +688,12 @@ impl LevelVisibility {
                 found.add(slot, &sphere);
             }
         }
-        (VisibleSet::new(found.instances, Vec::new()), roots)
+        // An object may be met in several clusters.
+        for objects in [&mut casters, &mut listed] {
+            objects.sort_unstable();
+            objects.dedup();
+        }
+        Collected { set: VisibleSet::new(found.instances, Vec::new()), roots, casters, listed }
     }
 }
 
@@ -509,8 +785,10 @@ impl RowIndex {
                 clustered.insert(slot);
             }
         }
-        if ListOrder::of(level.rules.family) == ListOrder::NewestFirst {
-            // Halo 2 collects an object whether it has a model or not.
+        if matches!(level.rules.family, GameFamily::Halo1 | GameFamily::Halo2) {
+            // Halo CE and Halo 2 collect an object whether it has a model or
+            // not (Halo CE Sapien 0x66FAC0 asks for the sphere alone, 0x5E72C0
+            // draws the widgets of one without a model).
             for (at, object) in objects.objects().iter().filter(|(at, object)| object.root == *at && object.definition.is_some()) {
                 if at.at() < objects.len() && object.parent.is_none() {
                     owners.entry(at).or_default();
@@ -899,9 +1177,11 @@ pub fn walk_level(cx: &ViewContext<'_>, cluster: &mut CameraClusterState, limit:
         return VisibleLevel { outside, ..VisibleLevel::default() };
     };
     let limit = limit(start);
+    #[cfg(test)]
+    crate::harness::drawn_parts::note_limit(limit);
     let mut walk = level.portal_region(view, start, limit);
-    let (set, roots) = level.collect(world, input, &walk.region, limit, outside);
-    walk.roots = roots;
+    let Collected { set, roots, casters, listed } = level.collect(world, input, &walk.region, limit, outside);
+    (walk.roots, walk.casters, walk.listed) = (roots, casters, listed);
     VisibleLevel {
         set,
         clusters: walk.region.clusters.iter().map(|reached| reached.cluster).collect(),
@@ -912,7 +1192,7 @@ pub fn walk_level(cx: &ViewContext<'_>, cluster: &mut CameraClusterState, limit:
     }
 }
 
-fn every_cluster(origins: &SceneOrigins) -> Vec<ClusterReference> {
+pub(crate) fn every_cluster(origins: &SceneOrigins) -> Vec<ClusterReference> {
     let of_bsp = |&(bsp, count): &(BspIndex, usize)| (0..count).map(move |cluster| ClusterReference { bsp, cluster: cluster as u16 });
     origins.cluster_counts.iter().flat_map(of_bsp).collect()
 }
@@ -1027,16 +1307,19 @@ mod tests {
     use crate::render::render_layer_filter::{Layer, LevelLayers};
     use crate::render::render_mesh::{MeshDesc, MeshEntry, MeshId};
     use crate::render::render_scene::Scene;
-    use crate::render::render_world::RenderWorld;
+    use crate::render::render_world::{RenderWorld, WorldMoment};
     use crate::render::views::render_view_frame::ExposureValue;
     use blam_sim::animations::clip_poses::ObjectClips;
+    use blam_sim::effects::{effect_world::PartLocation, particles::sim::seen_from_cluster};
+    use blam_sim::game::world_clock::WorldClock;
     use blam_sim::objects::object_placement::{LevelObject, LevelObjects, test_placed_object};
+    use blam_sim::physics::{collision_bsp::{Bsp3dNodes, CollisionBspModel}, collisions::BspCollision};
     use blam_sim::render::render_view::{look_along, reversed_projection};
+    use blam_sim::scenario::scenario_pvs::ZoneSetPvs;
     use blam_sim::tag_files::test_kits;
-    use blam_sim::visibility::visibility_collection::{BspPortals, ClusterPortals, FadeRange, Portal, PortalFlags, VisibleCluster};
+    use blam_sim::visibility::visibility_collection::{BspPortals, ClusterPortals, ClusterPvs, FadeRange, Portal, PortalFlags, VisibleCluster};
     use blam_sim::visibility::visibility_doors_level::{LevelMachine, level_doors_from};
     use blam_sim::visibility::visibility_portal_activation::DoorPortals;
-    use blam_tags::game::GameId;
     use blam_tags::math::RealPlane3d;
     use blam_tags::math::matrix_math::translation;
 
@@ -1127,9 +1410,64 @@ mod tests {
             portals: Arc::new(portals),
             collision: Arc::default(),
             active: BspMask::EMPTY.with(0),
+            activates: false,
             structures: Vec::new(),
             kept: Mutex::default(),
         }
+    }
+
+    /// Sapien plays every Halo 3 map as a campaign, and Halo 4's by folder.
+    #[test]
+    fn the_folder_of_a_scenario_decides_whether_its_objects_sleep() {
+        let sleeps = activates_by_pvs;
+        assert!(sleeps(GameId::Halo3, r"levels\multi\guardian\guardian"));
+        assert!(sleeps(GameId::HaloReach, r"levels\multi\forge_halo\forge_halo"));
+        assert!(!sleeps(GameId::HaloReach, r"levels\dlc\ff_unearthed\ff_unearthed"));
+        assert!(sleeps(GameId::Halo4, r"levels\solo\m10_crash\m10_crash"));
+        assert!(!sleeps(GameId::Halo4, r"Levels/Multi/z11_valhalla/z11_valhalla"));
+        assert!(!sleeps(GameId::Halo2, r"scenarios\solo\03a_oldmombasa\oldmombasa"));
+    }
+
+    /// On a level that is no campaign every cluster's effects show, whatever
+    /// the camera's cluster stores, and from outside the map too. The control:
+    /// a campaign's go by the row.
+    #[test]
+    fn a_level_without_masks_shows_the_effects_of_every_cluster() {
+        let of = |rules, activates| {
+            let mut portals = door_tunnel();
+            let mut pvs = ZoneSetPvs::of_clusters(&[(0, 6)]);
+            pvs.set_visible(at(2), at(4), true);
+            portals.zone_set_pvs = Some(Arc::new(pvs));
+            LevelVisibility { activates, ..level(rules, portals, None) }
+        };
+        let every: Vec<ClusterReference> = (0..6).map(at).collect();
+        for rules in [&VisibilityRules::REACH, &VisibilityRules::HALO4] {
+            let firefight = of(rules, false);
+            assert_eq!(firefight.effect_pvs_row(Some(at(2)), false).as_deref(), Some(&every[..]));
+            assert_eq!(firefight.effect_pvs_row(None, false).as_deref(), Some(&every[..]));
+            assert!(firefight.effect_pvs_row(Some(at(2)), true).is_none(), "the pane shows every cluster itself");
+            let campaign = of(rules, true);
+            assert_eq!(campaign.effect_pvs_row(Some(at(2)), false).as_deref(), Some(&[at(4)][..]));
+            assert_eq!(campaign.effect_pvs_row(None, false).as_deref(), Some(&[][..]));
+        }
+    }
+
+    /// An eye outside the map keeps its cluster, whose stored row is what is
+    /// active; without a PVS there is no mask.
+    #[test]
+    fn the_active_clusters_are_the_stored_row_of_the_kept_cluster() {
+        let mut portals = door_tunnel();
+        assert_eq!(level(&VisibilityRules::HALO3, door_tunnel(), None).activation_row(at(2)), None);
+        let mut pvs = ZoneSetPvs::of_clusters(&[(0, 6)]);
+        for to in [1, 2, 4] {
+            pvs.set_visible(at(2), at(to), true);
+        }
+        portals.zone_set_pvs = Some(Arc::new(pvs));
+        let level = level(&VisibilityRules::HALO3, portals, None);
+        let mut kept = CameraClusterState { last: Some(at(2)) };
+        let start = level.activation_start([99.0; 3], &mut kept);
+        assert_eq!(start, Some(at(2)));
+        assert_eq!(level.activation_row(at(2)), Some([1, 2, 4].map(at).to_vec()));
     }
 
     /// Clusters by number, each seen through one volume bounded by the planes
@@ -1161,7 +1499,7 @@ mod tests {
 
     fn collected(world: &RenderWorld, rules: &'static VisibilityRules, region: &VisibilityRegion) -> Vec<u32> {
         let level = level(rules, PortalGraph::default(), None);
-        slots(&level.collect(parts(world), &input(view([0.0; 3])), region, WalkLimit::default(), false).0)
+        slots(&level.collect(parts(world), &input(view([0.0; 3])), region, WalkLimit::default(), false).set)
     }
 
     fn all(world: &RenderWorld, input: &ViewInput) -> VisibleSet {
@@ -1254,7 +1592,7 @@ mod tests {
             let mut index = RowIndex::new(parts(&world), &level);
             index.spheres = vec![stored, stored, stored, stored, None];
             *level.kept.lock().expect("no test panicked here") = Kept { index: Arc::new(index), ..Kept::default() };
-            let (set, _) = level.collect(parts(&world), &input(view([0.0; 3])), &region, WalkLimit::default(), false);
+            let Collected { set, .. } = level.collect(parts(&world), &input(view([0.0; 3])), &region, WalkLimit::default(), false);
             // 0 is in no list; 2 only in that of a cluster whose volume its
             // sphere is outside of; 3 fails there too and is seen through the
             // next. 4 is no placed instance and goes by its own cluster.
@@ -1319,7 +1657,7 @@ mod tests {
         let region = region(&[(0, &[])]);
         for (rules, shows) in [(&VisibilityRules::HALO1, true), (&VisibilityRules::HALO2, false), (&VisibilityRules::HALO3, true)] {
             let level = level(rules, PortalGraph::default(), None);
-            let sees = |outside| !level.collect(parts(&world), &input(view([0.0; 3])), &region, WalkLimit::default(), outside).0.instances.is_empty();
+            let sees = |outside| !level.collect(parts(&world), &input(view([0.0; 3])), &region, WalkLimit::default(), outside).set.instances.is_empty();
             assert!(sees(false));
             assert_eq!(sees(true), shows, "{:?}", rules.family);
         }
@@ -1347,6 +1685,172 @@ mod tests {
         let mut graph = PortalGraph { family: Some(GameFamily::Halo3), bsps: vec![bsp], ..PortalGraph::default() };
         graph.doors.push(DoorPortals { bsp: 0, portals: vec![2], device_id: Some(77) });
         graph
+    }
+
+    /// [`door_tunnel`] of Halo CE or Halo 2, with a leaf for each cluster, so
+    /// an eye is found in it; outside for x < 0. Halo CE's portals face their
+    /// back cluster. Cluster 2 has 0 to 3 in its PVS, the others only themselves.
+    fn classic_tunnel(rules: &'static VisibilityRules) -> LevelVisibility {
+        let mut tunnel = door_tunnel();
+        tunnel.family = Some(rules.family);
+        if rules.family == GameFamily::Halo1 {
+            for portal in &mut tunnel.bsps[0].portals {
+                std::mem::swap(&mut portal.front, &mut portal.back);
+            }
+        }
+        let rows: Vec<u8> = [1_u32, 2, 0b1111, 8, 16, 32].into_iter().flat_map(u32::to_le_bytes).collect();
+        tunnel.bsps[0].pvs = ClusterPvs::from_cluster_data(&rows, 6);
+        let leaf = |leaf: i32| leaf | i32::MIN;
+        let mut nodes = vec![[0, -1, 1]];
+        nodes.extend((1..=5).map(|k| [k, leaf(k - 1), if k < 5 { k + 1 } else { leaf(5) }]));
+        let structure = CollisionBspModel {
+            planes: (0..=5u8).map(|x| RealPlane3d { i: 1.0, j: 0.0, k: 0.0, d: f32::from(x) }).collect(),
+            nodes: Bsp3dNodes::Classic(nodes),
+            ..CollisionBspModel::default()
+        };
+        let bsp = BspCollision { structure: Arc::new(structure), leaf_clusters: Arc::from([0, 1, 2, 3, 4, 5]), ..BspCollision::default() };
+        let collision = LevelCollision { bsps: vec![(0, Arc::new(bsp))], ..LevelCollision::default() };
+        LevelVisibility { collision: Arc::new(collision), ..level(rules, tunnel, None) }
+    }
+
+    /// Steps nothing, as a paused world does each frame.
+    fn look_from(world: &mut RenderWorld, views: &[View]) {
+        world.step(&WorldMoment { time: 0.0, dt: 0.0, step: WorldClock::new(30.0).advance_ticks(0) }, views);
+    }
+
+    /// The masks of Halo CE's effects: the stored PVS of the eye's cluster is
+    /// active (0x4CBB10) and what the picture's walk reaches is drawn
+    /// (0x66E3F0), also of a paused world and of an eye that left the map.
+    #[test]
+    fn ce_effects_go_by_the_clusters_the_picture_shows() {
+        let mut world = world_of(GameId::HaloCe, Vec::new());
+        Arc::make_mut(&mut world.assets).visibility = Some(Arc::new(classic_tunnel(&VisibilityRules::HALO1)));
+        let masks = |world: &RenderWorld| {
+            let of = |which: usize| (0..6).filter(|&cluster| world.sim.effects.classic.masks(at(cluster))[which]).collect::<Vec<u16>>();
+            (of(0), of(1))
+        };
+        let all: Vec<u16> = (0..6).collect();
+        look_from(&mut world, &[]);
+        assert_eq!(masks(&world), (all.clone(), all.clone()), "no view yet hides nothing");
+        look_from(&mut world, &[view([2.5, 0.0, 0.0])]);
+        assert_eq!(masks(&world), (vec![0, 1, 2, 3], vec![2, 3]));
+        assert_eq!(awake(&world), masks(&world).0, "effects go by the active ones (0x4D4D30)");
+        look_from(&mut world, &[]);
+        assert_eq!(masks(&world), (vec![0, 1, 2, 3], vec![2, 3]), "no view changes nothing");
+        look_from(&mut world, &[view([-0.5, 0.0, 0.0])]);
+        assert_eq!(masks(&world).0, Vec::<u16>::new(), "none is active around an eye outside the map");
+        assert_eq!(awake(&world), Vec::<u16>::new());
+        assert!(masks(&world).1.contains(&2), "the picture goes on from the last cluster, and so does what is drawn");
+        world.every_cluster = true;
+        look_from(&mut world, &[view([-0.5, 0.0, 0.0])]);
+        assert_eq!(masks(&world), (all.clone(), all), "with every cluster shown none sleeps");
+    }
+
+    /// The clusters whose effects are awake.
+    fn awake(world: &RenderWorld) -> Vec<u16> {
+        (0..6).filter(|&cluster| world.sim.effects.started.awake_in(at(cluster))).collect()
+    }
+
+    /// Halo 2's effects are awake in the stored PVS of every view's cluster
+    /// (0x5E64E0), whichever way it looks, and go by the last one there of an
+    /// eye that left the map (0x5A7FE0).
+    #[test]
+    fn halo2_effects_are_awake_in_the_pvs_of_the_views() {
+        let mut world = world_of(GameId::Halo2, Vec::new());
+        Arc::make_mut(&mut world.assets).visibility = Some(Arc::new(classic_tunnel(&VisibilityRules::HALO2)));
+        look_from(&mut world, &[]);
+        assert_eq!(awake(&world), [0, 1, 2, 3, 4, 5], "no view yet");
+        look_from(&mut world, &[view([2.5, 0.0, 0.0])]);
+        assert_eq!(awake(&world), [0, 1, 2, 3], "two of them behind the eye");
+        look_from(&mut world, &[view([-0.5, 0.0, 0.0])]);
+        assert_eq!(awake(&world), [0, 1, 2, 3]);
+        look_from(&mut world, &[view([2.5, 0.0, 0.0]), view([4.5, 0.0, 0.0])]);
+        assert_eq!(awake(&world), [0, 1, 2, 3, 4]);
+        world.every_cluster = true;
+        look_from(&mut world, &[view([2.5, 0.0, 0.0])]);
+        assert_eq!(awake(&world), [0, 1, 2, 3, 4, 5]);
+    }
+
+    /// Halo 2's particles get one region a view, from the cluster it was last
+    /// in, and none at all with every cluster shown.
+    #[test]
+    fn halo2_particles_go_by_the_regions_of_the_views() {
+        let mut world = world_of(GameId::Halo2, Vec::new());
+        Arc::make_mut(&mut world.assets).visibility = Some(Arc::new(classic_tunnel(&VisibilityRules::HALO2)));
+        let reached = |world: &RenderWorld| {
+            let sorted = |region: &VisibilityRegion| {
+                let mut clusters: Vec<u16> = region.clusters.iter().map(|reached| reached.cluster.cluster).collect();
+                clusters.sort_unstable();
+                clusters
+            };
+            world.sim.effects.particles.walks().map(|walks| walks.iter().map(sorted).collect::<Vec<_>>())
+        };
+        look_from(&mut world, &[]);
+        assert_eq!(reached(&world), None);
+        look_from(&mut world, &[view([2.5, 0.0, 0.0]), view([4.5, 0.0, 0.0])]);
+        assert_eq!(reached(&world), Some(vec![vec![2, 3, 4, 5], vec![4, 5]]));
+        world.every_cluster = true;
+        look_from(&mut world, &[view([2.5, 0.0, 0.0])]);
+        assert_eq!(reached(&world), None);
+    }
+
+    /// Halo 2 looks for a part through its own cluster alone (0x786680), however
+    /// far it reaches into others, and never outside the map (0x786D30).
+    #[test]
+    fn halo2_sees_a_part_through_its_own_cluster() {
+        let region = classic_tunnel(&VisibilityRules::HALO2).region_from(&view([2.5, 0.0, 0.0]), at(2));
+        let near = BoundingSphere { center: [3.0, 0.0, 0.0], radius: 2.0 };
+        let seen = |location, sphere| seen_from_cluster(&region, location, &sphere);
+        assert_eq!(seen(PartLocation::Cluster(at(3)), near), Some(true));
+        assert_eq!(seen(PartLocation::Cluster(at(1)), near), Some(false), "its cluster is not reached");
+        assert_eq!(seen(PartLocation::Cluster(at(3)), BoundingSphere { center: [3.5, 50.0, 0.0], radius: 1.0 }), Some(false));
+        assert_eq!(seen(PartLocation::Outside, near), Some(false));
+        assert_eq!(seen(PartLocation::Unknown, near), None);
+    }
+
+    /// Halo CE and Halo 2 draw what an object wears with the root they
+    /// collected, and a sky's always.
+    #[test]
+    fn a_widget_goes_with_the_root_of_its_object() {
+        let object = |index: u32, root: u32, origin: ObjectOrigin| LevelObject {
+            origin,
+            root: ObjectIndex(root),
+            parent: (index != root).then_some(ObjectIndex(root)),
+            ..test_placed_object(index, "", translation([0.0; 3]))
+        };
+        let placed = ObjectOrigin::Placed { created: 0, placement: 0 };
+        let objects = vec![object(0, 0, placed), object(1, 0, placed), object(2, 2, placed), object(3, 3, ObjectOrigin::Sky { index: 0 })];
+        let objects = LevelObjects { game: GameId::HaloCe, objects, ..LevelObjects::default() };
+        let tags = test_kits::documents(GameId::HaloCe, Vec::new()).tags();
+        let states = ObjectStates::new(Arc::new(objects), &ObjectClips::new(&tags));
+        let mut walk = classic_tunnel(&VisibilityRules::HALO1).portal_region(&view([2.5, 0.0, 0.0]), at(2), WalkLimit::default());
+        walk.roots.push(ObjectIndex(0));
+        let shown = |visible: &VisibleLevel| [0, 1, 2, 3].map(|object| visible.collected_carrier(&states, Some(ObjectIndex(object))));
+        assert_eq!(shown(&VisibleLevel { walk: Some(Arc::new(walk)), ..VisibleLevel::default() }), [true, true, false, true]);
+        assert_eq!(shown(&VisibleLevel::default()), [true; 4], "no walk hides nothing");
+
+        // Both feeds go by it: collected, nothing of the thing's own is tested.
+        use crate::objects::antennas::worn_bounds;
+        let own = Some(BoundingSphere { center: [900.0, 0.0, 0.0], radius: 0.1 });
+        let mut walk = classic_tunnel(&VisibilityRules::HALO1).portal_region(&view([2.5, 0.0, 0.0]), at(2), WalkLimit::default());
+        walk.roots.push(ObjectIndex(0));
+        let visible = VisibleLevel { walk: Some(Arc::new(walk)), ..VisibleLevel::default() };
+        assert!(matches!(worn_bounds(&visible, &states, Some(ObjectIndex(1)), own), Some(None)));
+        assert!(worn_bounds(&visible, &states, Some(ObjectIndex(2)), own).is_none());
+        // So do Halo 2's light volumes and liquids, but for an effect's.
+        use blam_sim::effects::effect_world::CarriedNow;
+        use blam_sim::objects::object_functions::names::{FunctionValue, FunctionsAt};
+        let queued = |object: u32, made_by_effect: bool| {
+            let now = CarriedNow {
+                object: Some(ObjectIndex(object)), frame: translation([0.0; 3]), functions: FunctionsAt::EMPTY, change_color: None,
+                scales: [FunctionValue::ON; 2], time: 0.0, age: 0.0, made_by_effect,
+            };
+            crate::gpu_particle::light_volume_gpu::is_queued(&visible, &states, &now)
+        };
+        assert_eq!([queued(1, false), queued(2, false), queued(2, true)], [true, false, true]);
+        let later = Arc::new(LevelObjects { game: GameId::Halo3, ..LevelObjects::default() });
+        let later = ObjectStates::new(later, &ObjectClips::new(&tags));
+        assert!(matches!(worn_bounds(&visible, &later, Some(ObjectIndex(2)), own), Some(Some(_))), "control: Halo 3 tests the thing itself");
     }
 
     /// The tunnel with an object of radius 0.25 at `x`, its instance in slot 0.
@@ -1390,11 +1894,119 @@ mod tests {
         let region = region(&[(3, &[])]);
         let collect = |rules: &'static VisibilityRules| {
             let level = level(rules, door_tunnel(), None);
-            let (set, roots) = level.collect(parts(&world), &input(view([0.5, 0.0, 0.0])), &region, WalkLimit::default(), false);
+            let Collected { set, roots, .. } = level.collect(parts(&world), &input(view([0.5, 0.0, 0.0])), &region, WalkLimit::default(), false);
             (slots(&set), roots)
         };
         assert_eq!(collect(&VisibilityRules::HALO2), (vec![0], vec![ObjectIndex(1), ObjectIndex(0)]));
+        assert_eq!(collect(&VisibilityRules::HALO1), (vec![0], vec![ObjectIndex(0), ObjectIndex(1)]), "Halo CE too (0x66FAC0)");
         assert_eq!(collect(&VisibilityRules::HALO3), (vec![0], Vec::new()), "control: another game asks for none");
+    }
+
+    /// The end of Halo 2's 0x671700: the objects of the cluster that owns the
+    /// visible sky are collected though the walk never reaches it, with what
+    /// hangs on them and wherever they stand, and those the walk had met go with
+    /// the sky too. Nothing is when the walk reached no cluster.
+    #[test]
+    fn halo2_collects_what_stands_in_the_cluster_that_owns_the_sky() {
+        let row = |x: f32, object: u32| {
+            let mut row = instance([x, 0.0, 0.0], DrawableTags::OBJECT, None);
+            row.object = Some(ObjectIndex(object));
+            row
+        };
+        // Object 1 hangs on object 0 behind the eye; object 2 stands in view.
+        let mut world = world_of(GameId::Halo2, vec![row(-50.0, 0), row(-90.0, 1), row(3.0, 2)]);
+        let object = |index: u32, root: u32, x: f32, cluster: u16| LevelObject {
+            model: None,
+            sphere: BoundingSphere { center: [x, 0.0, 0.0], radius: 0.25 },
+            cluster: Some(at(cluster)),
+            root: ObjectIndex(root),
+            parent: (index != root).then_some(ObjectIndex(root)),
+            ..test_placed_object(index, "", translation([x, 0.0, 0.0]))
+        };
+        let objects = vec![object(0, 0, -50.0, 5), object(1, 0, -90.0, 4), object(2, 2, 3.0, 3)];
+        let tags = test_kits::documents(GameId::Halo2, Vec::new()).tags();
+        let objects = LevelObjects { game: GameId::Halo2, objects, ..LevelObjects::default() };
+        world.objects = Arc::new(ObjectStates::new(Arc::new(objects), &ObjectClips::new(&tags)));
+        let level = level(&VisibilityRules::HALO2, door_tunnel(), None);
+        let input = input(view([0.5, 0.0, 0.0]));
+        let found = |owner: u16, clusters: Vec<ClusterReference>| {
+            let set = VisibleSet::new(vec![(2, 1.0)], Vec::new());
+            let mut visible = VisibleLevel { set, clusters, ..VisibleLevel::default() };
+            let roots = level.collect_with_sky(parts(&world), &input, at(owner), &mut visible);
+            let of = |slot: u32| world.instances.get(slot).object.and_then(|object| world.objects.objects().get(object)).map(|object| object.root);
+            visible.set.part_with_sky(|slot| of(slot).is_some_and(|root| roots.contains(&root)));
+            let slots = |list: &[(u32, f32)]| list.iter().map(|(slot, _)| *slot).collect::<Vec<u32>>();
+            (roots, slots(&visible.set.with_sky), slots(&visible.set.instances))
+        };
+        assert_eq!(found(5, vec![at(0)]), (vec![ObjectIndex(0)], vec![0, 1], vec![2]));
+        assert_eq!(found(3, vec![at(0)]), (vec![ObjectIndex(2)], vec![2], vec![]), "met by the walk before");
+        assert_eq!(found(1, vec![at(0)]), (vec![], vec![], vec![2]), "nothing stands there");
+        assert_eq!(found(5, Vec::new()), (vec![], vec![], vec![2]), "no cluster was reached");
+    }
+
+    /// An object beside the volume its cluster is seen through casts into the
+    /// picture while its sphere three times as wide reaches that volume. One
+    /// that no reached cluster lists casts nothing there.
+    #[test]
+    fn shadows_come_from_the_clusters_that_list_the_object() {
+        let casters = |rules: &'static VisibilityRules, clusters: &[(u16, &[RealPlane3d])]| {
+            let world = tunnel_world(4.1, None);
+            let collected = level(rules, door_tunnel(), None).collect(
+                parts(&world), &input(view([0.5, 0.0, 0.0])), &region(clusters), WalkLimit::default(), false,
+            );
+            (slots(&collected.set), collected.casters)
+        };
+        // Its center is in cluster 4 and its sphere of 0.35 also reaches 3.
+        let whole: &[RealPlane3d] = &[];
+        assert_eq!(casters(&VisibilityRules::REACH, &[(3, whole)]).1, vec![ObjectIndex(0)], "Reach's rule is the same");
+        assert_eq!(casters(&VisibilityRules::REACH, &[(2, whole)]).1, Vec::new());
+        assert_eq!(casters(&VisibilityRules::HALO3, &[(3, whole), (4, whole)]), (vec![0], vec![ObjectIndex(0)]));
+        assert_eq!(casters(&VisibilityRules::HALO3, &[(3, whole)]), (vec![0], vec![ObjectIndex(0)]), "seen from its neighbor alone");
+        assert_eq!(casters(&VisibilityRules::HALO3, &[(2, whole)]), (Vec::new(), Vec::new()));
+        // y at most -0.5, then at most -2.
+        assert_eq!(casters(&VisibilityRules::HALO3, &[(4, &[side(1.0, -0.5)])]), (Vec::new(), vec![ObjectIndex(0)]));
+        assert_eq!(casters(&VisibilityRules::HALO3, &[(4, &[side(1.0, -2.0)])]), (Vec::new(), Vec::new()));
+        assert_eq!(casters(&VisibilityRules::HALO2, &[(4, whole)]).1, Vec::new(), "control: another game gathers its own");
+    }
+
+    /// Halo 4 asks for the object itself, and also lists the unseen for those
+    /// whose definition wants its shadow's bounds tested.
+    #[test]
+    fn halo4_lists_the_objects_of_a_cluster_beside_those_it_sees() {
+        let found = |clusters: &[(u16, &[RealPlane3d])]| {
+            let world = tunnel_world(4.1, None);
+            let collected = level(&VisibilityRules::HALO4, door_tunnel(), None).collect(
+                parts(&world), &input(view([0.5, 0.0, 0.0])), &region(clusters), WalkLimit::default(), false,
+            );
+            (collected.casters, collected.listed)
+        };
+        assert_eq!(found(&[(4, &[])]), (vec![ObjectIndex(0)], vec![ObjectIndex(0)]));
+        // y at most -0.5: three times its sphere would reach it.
+        assert_eq!(found(&[(4, &[side(1.0, -0.5)])]), (Vec::new(), vec![ObjectIndex(0)]));
+        assert_eq!(found(&[(2, &[])]), (Vec::new(), Vec::new()));
+    }
+
+    #[test]
+    fn halo_4_submits_the_cheap_emitters_of_the_objects_a_view_collects() {
+        for (rules, by_object) in [(&VisibilityRules::REACH, true), (&VisibilityRules::HALO4, true), (&VisibilityRules::H2A, true), (&VisibilityRules::HALO3, false)] {
+            assert_eq!(level(rules, door_tunnel(), None).submits_by_object(), by_object);
+        }
+    }
+
+    /// An object is collected through the portals the view looks along, never
+    /// for being near: a camera turned away leaves it out.
+    #[test]
+    fn a_view_collects_the_objects_its_portals_show() {
+        let world = tunnel_world(5.5, None);
+        let seen = |x: f32| {
+            let (position, forward) = ([0.5, 0.0, 0.0], [x, 0.0, 0.0]);
+            let view = View { view: look_along(position, forward, [0.0, 0.0, 1.0]), forward, ..view(position) };
+            let mut seen = Vec::new();
+            level(&VisibilityRules::HALO3, door_tunnel(), None).extend_seen_objects(&view, at(0), &world.objects, &[ObjectIndex(0)], &mut seen);
+            seen
+        };
+        assert_eq!(seen(1.0), vec![ObjectIndex(0)]);
+        assert!(seen(-1.0).is_empty(), "the camera looks away");
     }
 
     /// The walk from the middle of the tunnel's first cluster.
@@ -1494,7 +2106,7 @@ mod tests {
         let collect = |x| {
             let input = input(view([x, 0.0, 0.0]));
             let limit = WalkLimit { far: Some(2.0), portals: false };
-            slots(&level.collect(parts(&world), &input, &region, limit, false).0)
+            slots(&level.collect(parts(&world), &input, &region, limit, false).set)
         };
         assert_eq!(collect(3.0), [0]);
         let capacities = {
@@ -1539,6 +2151,29 @@ mod tests {
 
         let indoor = level.portal_region(&view, at(0), WalkLimit { far: Some(80.0), portals: true });
         assert_eq!((indoor.projection.z_far, indoor.far), (Some(80.0), Some(80.0)));
+    }
+
+    /// Halo CE's active clusters are the stored row (Sapien `0x4CBB10`): also
+    /// the ones behind the eye, which the walk never reaches. Halo 3 has no
+    /// such row.
+    #[test]
+    fn a_ce_eye_activates_the_stored_pvs_of_its_cluster() {
+        let mut tunnel = door_tunnel();
+        for portal in &mut tunnel.bsps[0].portals {
+            std::mem::swap(&mut portal.front, &mut portal.back);
+        }
+        // Cluster 2 sees 0 to 3, the others only themselves.
+        let rows: Vec<u8> = [1_u32, 2, 0b1111, 8, 16, 32].into_iter().flat_map(u32::to_le_bytes).collect();
+        tunnel.bsps[0].pvs = ClusterPvs::from_cluster_data(&rows, 6);
+        let ce = level(&VisibilityRules::HALO1, tunnel, None);
+        assert_eq!(ce.active_row(at(2)), Some([0, 1, 2, 3].map(at).to_vec()));
+        let walked = ce.portal_region(&view([2.5, 0.0, 0.0]), at(2), WalkLimit::default()).region;
+        let mut walked: Vec<u16> = walked.clusters.iter().map(|reached| reached.cluster.cluster).collect();
+        walked.sort_unstable();
+        assert_eq!(walked, [2, 3], "control: the walk looks ahead only");
+
+        assert_eq!(level(&VisibilityRules::HALO1, door_tunnel(), None).active_row(at(2)), None, "no PVS stored");
+        assert_eq!(level(&VisibilityRules::HALO3, door_tunnel(), None).active_row(at(2)), None);
     }
 
     #[test]

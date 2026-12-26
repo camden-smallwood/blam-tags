@@ -16,6 +16,7 @@
 //! [`shader_library`] is the way in: it is asked for a pass and answers the
 //! two stages with their [`interface`], kept in memory and on disk. Every
 //! stage, a hand-written one too, is a [`stage::ShaderStage`] with its id.
+//! [`vertex_feed`] gives a translated vertex stage its corners from a buffer.
 //!
 //! [`interface`] is the binding convention every translation reports and a
 //! renderer binds by. [`engine_constants`] says which values an engine gives
@@ -40,6 +41,7 @@ pub mod shader_library;
 pub mod stage;
 pub mod translate;
 pub mod uniform_writer;
+pub mod vertex_feed;
 
 /// Which translator this is: a hash of this crate's sources and manifest,
 /// made by `build.rs`. This is independent of the host and its GPU driver.

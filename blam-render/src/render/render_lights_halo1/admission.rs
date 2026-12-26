@@ -1,4 +1,5 @@
-//! Halo CE's per-window light datum admission (`0x500020`).
+//! Halo CE's per-window light datum admission (`0x500020`),
+//! without its room for 128 lights: the size of an array, no rule of a tag.
 
 use std::sync::Arc;
 
@@ -14,8 +15,6 @@ use blam_tags::math::real_math::BoundingSphere;
 
 use crate::render::render_game_frame::ViewContext;
 use crate::render::render_lights_screen::{ClassicLight, ClassicLights};
-
-const MOST_LIGHTS: usize = 128;
 
 #[derive(Default)]
 pub(super) struct CeLightAdmission {
@@ -79,9 +78,6 @@ pub(super) fn select(cx: &ViewContext<'_>, lists: &CeLightAdmission, reflection:
         let hidden = owner.is_some_and(|owner| cx.input.hidden.contains(&owner.kind));
         if hidden && cx.input.only.is_none() {
             continue;
-        }
-        if found.listed.len() == MOST_LIGHTS {
-            break;
         }
         found.listed.push(index);
         let Some(LitLight::Halo1(light)) = &row.lit else { continue };

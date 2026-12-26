@@ -9,20 +9,23 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry};
 use std::sync::Arc;
 
 use blam_tags::game::GameId;
+use blam_tags::math::RealPoint3d;
 use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 use blam_tags::math::real_math::{
     Aabb, BoundingSphere, IDENTITY3, SphereTest, basis_apply, clamped_unit, cross, dot, length, minus, plus, plus_scaled, scaled,
     sphere_test,
 };
 
+use crate::effects::classic_effects::ActiveClusters;
 use crate::effects::effect_world::{CarriedNow, PartKey, PartLocation, RunningPart, WorldStep};
 use crate::effects::effects::definition::{EffectDefinition, EffectFlags, EffectPart, EffectPartKind};
-use crate::effects::effects::started::{EffectHost, RunId, StartedEffect};
+use crate::effects::effects::started::{EffectHost, RunId, StartedEffect, StartedEffects};
 use crate::effects::effects::times::{EffectTimes, ONE_TICK};
 use crate::effects::particles::collision_heap::ParticleHeap;
 use crate::effects::particles::emitter::{EmissionShape, Emitter, ParticleAxis, ParticleTrigger, emit_from_points, emitter_in_view, particle_radius};
 use crate::effects::particles::emitter_terms_halo4::EmitterTerms;
 use crate::effects::particles::global_force::{PlacedForce, card_push, processor_push};
+use crate::effects::particles::jetwash::{Jetwash, JetwashBirth};
 use crate::effects::particles::live::LiveEmitter;
 use crate::effects::particles::look::{ParticleLighting, ParticleLook};
 use crate::effects::particles::movement::{DiesOn, ParticleHit, ParticleSpace};
@@ -30,7 +33,7 @@ use crate::effects::particles::property::ParticleState;
 use crate::effects::particles::rules::{
     ParticleController, ParticlePool, ParticleUpdate, SEEDS, SYSTEM_SEEDS, comes_to_rest, starting_rotation,
 };
-use crate::effects::particles::shader::{ParticleCorner, ParticleDraw};
+use crate::effects::particles::shader::ParticleCorner;
 use crate::effects::particles::system::{ChildPlay, ParticleSystemDefinition};
 use crate::effects::surroundings::{SurroundingLight, Surroundings};
 use crate::effects::trail_world::TrailCarrier;
@@ -41,8 +44,16 @@ use crate::objects::object_placement::ObjectIndex;
 use crate::objects::object_states::{ObjectFunctionSnapshot, ObjectLight, ObjectStates};
 use crate::physics::point_physics::PhysicsConstants;
 use crate::render::render_view::{Mat4, View, ViewFrustum};
+use crate::scenario::scenario_fog_halo2::OwnedSkies;
 use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::tag_files::Tags;
+use crate::visibility::visibility_collection::VisibilityRegion;
+
+#[cfg(any(test, feature = "test-support"))]
+mod census;
+
+#[cfg(any(test, feature = "test-support"))]
+pub use census::EmitterCensus;
 
 /// What the clock steps through before the first moment it is asked for, in
 /// seconds: a view that opens on a running effect finds its particles in flight.
@@ -131,6 +142,8 @@ enum Source {
         ended: Option<f64>,
         /// The effect is no longer known: nothing of it is made again.
         gone: bool,
+        /// Halo 2: the effect sleeps, and pulses none of its systems (0x701230).
+        asleep: bool,
         /// What it hangs on, and else its cluster if it was given one.
         object: Option<ObjectIndex>,
         force_own_lightprobe: bool,
@@ -175,10 +188,20 @@ struct SourceNow {
 }
 
 impl Source {
+    /// Where the effect of `location` stands for the PVS: with its object, in
+    /// the cluster it was given, or else where the marker is.
+    fn location(&self, location: &RunningLocation, world: Option<(&ObjectStates, &StartedEffects)>, around: &dyn Surroundings) -> PartLocation {
+        match (self, world) {
+            (Self::Event { object: Some(object), .. }, Some((states, started))) => started.location_on(*object, states),
+            (Self::Event { cluster: Some(cluster), .. }, _) => PartLocation::Cluster(*cluster),
+            _ => location.cluster.unwrap_or_else(|| PartLocation::found(around.cluster(place_of(&location.world)))),
+        }
+    }
+
     /// At `now`, the end of a step of `dt`.
     fn at(&mut self, now: f64, dt: f32, play: &ChildPlay) -> SourceNow {
         match self {
-            Self::Event { run, times, event, loop_start, began, ended, values, pass, .. } => {
+            Self::Event { run, times, event, loop_start, began, ended, values, pass, asleep, .. } => {
                 if run.is_none() && times.is_over(now - *began) {
                     (*began, *pass) = (now - *loop_start, None);
                 }
@@ -188,13 +211,13 @@ impl Source {
                 // An event that came and went within the step is seen half a tick
                 // in: a step can be longer than an event.
                 let missed = |gone: f64| times.age(*event, since - gone + f64::from(ONE_TICK) * 0.5).unwrap_or(0.0);
-                let running = if off { None } else { times.age(*event, since).or_else(|| begun.filter(|&gone| gone < f64::from(dt)).map(missed)) };
+                let running = if off || *asleep { None } else { times.age(*event, since).or_else(|| begun.filter(|&gone| gone < f64::from(dt)).map(missed)) };
                 // `process_restart_event` marks an event that starts again
                 // reanimated, and `c_particle_system::restart` clears every
                 // location's `ever_pulsed`: the emitters take their starting count
                 // again (Ares `particle_emitter.cpp:561`).
                 let started = begun.map(|gone| since - gone);
-                let again = started.is_some_and(|started| pass.is_none_or(|known| (started - known).abs() > SAME_START));
+                let again = !*asleep && started.is_some_and(|started| pass.is_none_or(|known| (started - known).abs() > SAME_START));
                 if again {
                     *pass = started;
                 }
@@ -253,6 +276,10 @@ struct FrameNow<'a> {
     pool: ParticlePool,
     /// `global_gravity_get`.
     gravity: f32,
+    /// The clusters whose effects the views show; `None` shows all.
+    active: Option<&'a ActiveClusters>,
+    /// Halo 2: the clusters that own a sky the views see.
+    skies: Option<&'a OwnedSkies>,
 }
 
 /// One step for every system.
@@ -279,6 +306,13 @@ struct RunningLocation {
     /// Its marker in the world, and the unit axes its emitters turn from.
     world: [f32; 12],
     axes: [[f32; 3]; 3],
+    /// The scale of its marker, which only [`Self::sky`] reads.
+    scale: f32,
+    /// Halo 2: it was drawn from the cluster that owns the visible sky, or its
+    /// parent was (bit 400h of the system, set at 0x786680 and never cleared).
+    /// No view loses it then, its level of detail is at least 1 (0x7EFFA0), and
+    /// its marker's scale spreads what it emits (0x7EE1A0, 0x7EE7C0).
+    sky: bool,
     seed: f32,
     /// Its level of detail at the last step, the greatest of all views, which
     /// everything it holds reads until the next.
@@ -286,10 +320,19 @@ struct RunningLocation {
     /// Its bounding sphere (`c_particle_location::pulse`, Ares
     /// `particle_location.cpp:391`), and in Halo 2 the one around its particles.
     sphere: Option<BoundingSphere>,
-    /// Halo 2: frames since a view last saw that sphere.
-    unseen: u8,
+    /// Halo 2: frames since a view last saw that sphere. `None` before the first
+    /// step, which counts as seen (0x7F04B0).
+    unseen: Option<u8>,
+    /// Halo 2: no view reached its cluster (0x13C2870, 0x80CA60).
+    unreached: bool,
+    /// Whether the last step's system is handed to the views, and whether one
+    /// of them has tested it since that step.
+    submitted: bool,
+    asked: bool,
     /// The object's change color that tints its effect.
     change_color: Option<[f32; 3]>,
+    /// What its marker blows with, where its object says.
+    jetwash: Option<Jetwash>,
     /// Whether its event, as it last began, made it here.
     made: bool,
     emitters: Vec<RunningEmitter>,
@@ -384,16 +427,23 @@ impl RunningLocation {
             seen: true,
             reach: radius * largest_side(&system.look, emitter),
             stretch: radius * system.look.blur_aspect.map_or(0.0, |stretch| stretch / 30.0),
+            spread: 1.0,
         });
         Self {
             place,
             world: IDENTITY_TRANSFORM,
             axes: IDENTITY3,
+            scale: 1.0,
+            sky: false,
             seed,
             lod: 1.0,
             sphere: None,
-            unseen: 0,
+            unseen: None,
+            unreached: false,
+            submitted: false,
+            asked: false,
             change_color: None,
+            jetwash: None,
             made: true,
             emitters: emitters.collect(),
             state: ParticleState { location_seed: seed, ..ParticleState::default() },
@@ -412,6 +462,7 @@ impl RunningLocation {
         }
         self.world = world;
         let [a, b, c, d, e, f, g, h, i, ..] = world;
+        self.scale = length([a, b, c]);
         self.axes = if system.world_axes { IDENTITY3 } else { [[a, b, c], [d, e, f], [g, h, i]].map(clamped_unit) };
     }
 
@@ -424,13 +475,20 @@ impl RunningLocation {
         self.tracks.clear();
     }
 
+    /// Halo 2: whether a step's particles go at its end, unseen for more than one
+    /// frame (0x7F04B0) or with their system in a cluster that the last frame did
+    /// not reach (0x786F60), and without `cinematics` in either case.
+    fn drops_unseen(&self, system: &ParticleSystemDefinition) -> bool {
+        system.rules.halo2_layout && !system.weather && !system.offscreen.continues && (self.unreached || self.unseen.is_some_and(|frames| frames > 1))
+    }
+
     /// One step: `c_particle_location::pulse` (Ares `particle_location.cpp:373`;
     /// Halo 4 X 0x82A95EF0) and `c_particle_emitter::frame_advance` (Ares
     /// `particle_emitter.cpp:313`) of its emitters. `base` is the system's part of
     /// what its properties read.
     fn step(&mut self, system: &ParticleSystemDefinition, (now, base): (&SourceNow, ParticleState), stream: &mut Random, at: &StepAt<'_>) {
         let (rules, offscreen, origin) = (system.rules, system.offscreen, place_of(&self.world));
-        let FrameNow { around, eyes, distance_scale, none_offscreen, pool, gravity } = at.frame;
+        let FrameNow { around, eyes, distance_scale, none_offscreen, pool, gravity, .. } = at.frame;
         self.events.clear();
         self.tracks.clear();
         self.lod = if eyes.is_empty() {
@@ -438,44 +496,96 @@ impl RunningLocation {
         } else {
             eyes.iter().map(|eye| system.lod_from(origin, eye, distance_scale)).fold(0.0, f32::max)
         };
+        if self.sky {
+            self.lod = self.lod.max(1.0);
+        }
         let lod = self.lod;
+        let spread = if self.sky { self.scale } else { 1.0 };
+        // 0x7EE1A0 multiplies the place itself, too. That of a system in its
+        // parent's space is set again as it is before each draw (0x7EE630).
+        let emits_from = if system.world { scaled(origin, spread) } else { origin };
         // Read whether or not it emits: Halo 2's evaluator (`sub_5DE890`) reads
         // `location random` and `system lod` off the location and the effect scales
         // off the owning effect whatever the emission does.
         let rest = ParticleState { system_age: now.age, lod, location_seed: self.seed, ..base };
         self.state = rest;
-        let running_age = now.running.filter(|_| self.made && lod > 0.0 && base.effect_a > 0.0);
+        let running_age = now.running.filter(|_| self.made && base.effect_a > 0.0);
         let empty = self.count() == 0;
-        let Self { emitters, events, tracks, sphere, unseen, axes, .. } = self;
+        let watched = !eyes.is_empty() && !system.weather;
+        if rules.halo2_layout {
+            self.unseen = if watched { self.unseen.or(Some(0)) } else { Some(0) };
+        }
+        let drops = self.drops_unseen(system);
+        let Self { emitters, events, tracks, sphere, axes, jetwash, .. } = self;
+        let jetwash = jetwash.as_ref().map(|jetwash| (jetwash, around));
         for running in emitters.iter_mut() {
             running.made_before = running.made;
-            running.started &= !now.again;
+            if now.again {
+                running.started = false;
+                // `c_particle_system::restart` (Halo 3 0x1406DFE40) also takes the
+                // system for one never advanced: its next pulse has no way behind it.
+                if !rules.halo2_layout {
+                    running.previous = None;
+                }
+            }
         }
-        if running_age.is_none() && empty {
-            // Asleep. What starts next is a new location's, with its burst.
+        let continues = offscreen.goes_on(none_offscreen);
+        // `c_particle_location::pulse` (Halo 3 Sapien 0x1406E4860, ODST
+        // 0x140774260, Reach 0x1409336C0, Halo 4 0x1409C1250, Halo 2 Anniversary
+        // 0x1409BF690) asks the location, which one emitter in view puts on the
+        // screen; only the freeze (0x1407A0CB0) asks the emitter.
+        let onscreen = !watched || emitters.iter().any(|running| running.seen);
+        // Halo 2's emission (0x7EFFA0, 0x7EE1A0) asks neither the view nor the
+        // level of detail.
+        let pulses = rules.halo2_layout || lod > 0.0 && (onscreen || continues);
+        if empty && (running_age.is_none() || !pulses) {
             for running in emitters.iter_mut() {
-                (running.started, running.previous, running.frame) = (false, None, None);
+                if running_age.is_some() {
+                    running.started = true;
+                } else {
+                    // Asleep. What starts next is a new location's, with its burst.
+                    (running.started, running.previous, running.frame) = (false, None, None);
+                }
+            }
+            if drops {
+                self.measure(system);
             }
             return;
         }
-        let watched = !eyes.is_empty() && !system.weather;
-        let continues = offscreen.continues && (offscreen.ignores_throttles || !none_offscreen);
-        let mut pulsed = false;
+        // `release_particles`: no level of detail, or off the screen and not
+        // frozen. A particle that lives forever is otherwise never recycled.
+        let releases = offscreen.releases && !pulses && (lod <= 0.0 || !offscreen.freezes);
         for (index, (emitter, running)) in system.emitters.iter().zip(emitters).enumerate() {
-            let seen = !watched || if rules.halo2_layout { *unseen <= 1 } else { running.seen };
-            let pulses = lod > 0.0 && (seen || continues);
-            // `release_particles`: no level of detail, or off the screen and not
-            // frozen. A particle that lives forever is otherwise never recycled.
-            let releases = if offscreen.releases { !pulses && (lod <= 0.0 || !seen && !offscreen.freezes) } else { !seen && !continues };
             if releases {
                 running.particles.clear();
             }
             let state = running_age.filter(|_| pulses).map(|age| ParticleState { system_age: age, ..rest });
             let reads = state.unwrap_or(rest);
-            let frame = emitter.frame(rules.direction, (origin, *axes), &reads);
+            // Only a pulse moves the emitter (`calc_matrix` has no other caller:
+            // Halo 3 0x1407A0410, ODST 0x1408253A0, Reach 0x1409661E0, Halo 4
+            // 0x140A5D510).
+            let frame = match running.frame {
+                Some(frame) if !pulses => frame,
+                _ => emitter.frame(rules.direction, (emits_from, *axes), &reads),
+            };
             running.frame = Some(frame);
-            pulsed |= state.is_some();
-            if seen || !offscreen.freezes {
+            running.spread = spread;
+            if let Some(state) = state {
+                let kind = if emitter.update == ParticleUpdate::Gpu { at.room.card } else { at.room.stepped };
+                let room = pool.emitter.saturating_sub(running.particles.len()).min(kind).min(pool.made);
+                emitter.pulse(system, index, state, (&mut *running, &mut *stream), at.dt, (frame, jetwash), room, &mut events.births);
+            } else if running_age.is_none() {
+                (running.started, running.previous) = (false, None);
+            } else {
+                // The location's `ever_pulsed` is set by a pulse that was skipped
+                // too: the starting count is lost, not put off. What is owed and
+                // where the emitter was stay for the next pulse (Halo 3
+                // 0x1407A15A0, ODST 0x140826530, Reach 0x140967510, Halo 4
+                // 0x140A5E890, Halo 2 Anniversary 0x140A5D170), a release or not
+                // (Halo 3 0x1407A1800, Reach 0x140967800).
+                running.started = true;
+            }
+            if !watched || running.seen || !offscreen.freezes {
                 let forces = emitter.global_force.as_ref().map(|global| global.placed(system.world.then_some(frame))).unwrap_or_default();
                 let step = EmitterStep {
                     dt: at.dt,
@@ -485,13 +595,6 @@ impl RunningLocation {
                     heap: at.heap,
                 };
                 let (deaths, hits) = (events.deaths.len(), events.hits.len());
-                if let Some(state) = state {
-                    let kind = if emitter.update == ParticleUpdate::Gpu { at.room.card } else { at.room.stepped };
-                    let room = pool.emitter.saturating_sub(running.particles.len()).min(kind).min(pool.made);
-                    emitter.pulse(system, index, state, (&mut *running, &mut *stream), at.dt, frame, room, &mut events.births);
-                } else {
-                    (running.started, running.previous) = (false, None);
-                }
                 let dies = DiesOn { structure: system.look.dies_on_ground, media: system.look.dies_in_media };
                 emitter.step(reads, running, &step, (dies, system.look.dies_at_rest), events);
                 // They were told where the particle lived. A child starts in the
@@ -517,8 +620,23 @@ impl RunningLocation {
             }
         }
         tracks.sort_unstable_by_key(|track| track.id);
-        if pulsed && !rules.halo2_layout {
+        if pulses && !rules.halo2_layout {
             *sphere = Some(grown_bounds(*sphere, origin, system.world));
+        }
+        if drops {
+            // 0x7F04B0 steps first and grows its box by what it then releases
+            // (0x7EE770). A system carried by a released particle is never pulsed
+            // (0x786F60), so none starts.
+            self.measure(system);
+            self.release();
+            self.events.births.clear();
+            if self.unreached {
+                // 0x785E40 deletes the location with its emitters: the next one
+                // owes nothing and comes from nowhere.
+                for running in &mut self.emitters {
+                    (running.accumulator, running.previous) = (0.0, None);
+                }
+            }
         }
     }
 
@@ -558,20 +676,82 @@ impl RunningLocation {
     }
 
     /// What the views, by their volumes, see of it now. The next step goes by it.
-    fn look(&mut self, system: &ParticleSystemDefinition, views: &[ParticleEye]) {
+    /// `submitted`: whether its system is handed to the views at all. `walks`:
+    /// what each of them reaches, where Halo 2 has a level to walk.
+    fn look(
+        &mut self,
+        system: &ParticleSystemDefinition,
+        (views, eyes, walks): (&[View], &[ParticleEye], Option<&[VisibilityRegion]>),
+        distance_scale: f32,
+        submitted: bool,
+    ) {
         if system.rules.halo2_layout {
             let sphere = self.sphere.unwrap_or(BoundingSphere { center: place_of(&self.world), radius: h2_size_reach(system) });
-            let seen = views.iter().any(|eye| sphere_test(eye.frustum.planes(), &sphere) != SphereTest::Outside);
-            self.unseen = if seen || views.is_empty() { 0 } else { self.unseen.saturating_add(1) };
+            let stands = self.cluster.unwrap_or_default();
+            let walks = walks.filter(|walks| walks.len() == eyes.len());
+            let sees = |(at, eye): (usize, &ParticleEye)| {
+                // 0x786680: through the region of its own cluster and of no
+                // other, or in the whole view.
+                let region = walks.and_then(|walks| seen_from_cluster(&walks[at], system.walk_location(stands), &sphere));
+                region.unwrap_or_else(|| sphere_test(eye.frustum.planes(), &sphere) != SphereTest::Outside)
+            };
+            // The sky's is seen without a test (0x786680).
+            let seen = self.sky || eyes.is_empty() || eyes.iter().enumerate().any(sees);
+            self.unreached = !eyes.is_empty()
+                && walks.zip(stands.cluster()).is_some_and(|(walks, cluster)| !walks.iter().any(|region| region.contains(cluster)));
+            self.unseen = if seen { Some(0) } else { self.unseen.map(|frames| frames.saturating_add(1)) };
+            return;
+        }
+        // `passed || !failed`: only a view that is handed the emitter can fail it
+        // (`c_particle_location::submit`, Halo 3 0x1406E4C10, ODST 0x140774610,
+        // Reach 0x140934450, Halo 4 0x1409C20A0, Halo 2 Anniversary 0x1409C04E0).
+        self.emitters.iter_mut().for_each(|running| running.seen = true);
+        (self.submitted, self.asked) = (submitted, false);
+        self.look_again(system, (views, eyes), distance_scale);
+    }
+
+    /// What further views see of it before the next step: one that sees an
+    /// emitter is enough, whenever it was drawn. The emitter's two bits are only
+    /// cleared as it advances (Halo 3 0x1406E45D0, set by 0x1407A2020).
+    ///
+    /// The games ask only for where the emitter last ran (Halo 4 0x140A5F630), so
+    /// one whose object moved on while neither was in view stays lost until its
+    /// old place is looked at. No tag asks for that: where it is now counts too.
+    fn look_again(&mut self, system: &ParticleSystemDefinition, (views, eyes): (&[View], &[ParticleEye]), distance_scale: f32) {
+        if system.rules.halo2_layout || !self.submitted {
             return;
         }
         let radius = self.sphere.map_or(0.0, |sphere| sphere.radius);
         let stand = (place_of(&self.world), self.axes);
-        for (emitter, running) in system.emitters.iter().zip(&mut self.emitters) {
-            let place = running.frame.unwrap_or_else(|| emitter.frame(system.rules.direction, stand, &self.state)).0;
-            running.seen = views.is_empty() || views.iter().any(|eye| emitter_in_view(eye.frustum.planes(), emitter, place, radius));
+        let asked = views.iter().zip(eyes).filter(|(view, _)| system.lod_from(stand.0, view, distance_scale) > 0.0);
+        for (_, eye) in asked {
+            for (emitter, running) in system.emitters.iter().zip(&mut self.emitters) {
+                let here = emitter.frame(system.rules.direction, stand, &self.state).0;
+                let ran_at = running.frame.map_or(here, |frame| frame.0);
+                let sees = |place| emitter_in_view(eye.frustum.planes(), emitter, place, radius);
+                running.seen = self.asked && running.seen || sees(ran_at) || sees(here);
+            }
+            self.asked = true;
         }
     }
+}
+
+/// Halo 2: whether a view sees `sphere` through the volumes in which it reached
+/// the cluster of `location` (0x790190 with 0x7F07D0), and never outside the map
+/// (0x786D30). `None` for one with no cluster to ask.
+pub fn seen_from_cluster(region: &VisibilityRegion, location: PartLocation, sphere: &BoundingSphere) -> Option<bool> {
+    let [x, y, z] = sphere.center;
+    match location {
+        PartLocation::Unknown => None,
+        PartLocation::Outside => Some(false),
+        PartLocation::Cluster(cluster) => Some(region.test_sphere(cluster, RealPoint3d { x, y, z }, sphere.radius)),
+    }
+}
+
+/// Halo 2: whether a system at `location` stands in a cluster that owns a sky
+/// the views see (0x81D870, asked at 0x786680).
+fn owns_sky(skies: Option<&OwnedSkies>, location: PartLocation) -> bool {
+    skies.zip(location.cluster()).is_some_and(|(skies, cluster)| skies.owns(cluster))
 }
 
 /// A place and a velocity of a local system's particle in the world.
@@ -600,6 +780,12 @@ struct RunningSystem {
     through_walls: bool,
     /// Its effect plays outside every BSP.
     outside_bsps: bool,
+    /// Halo 2: where the system stands whose particle made it, which hands on
+    /// its effect's location (0x786590).
+    handed: Option<PartLocation>,
+    /// Halo 2: [`RunningLocation::sky`] of that system, which 0x786680 hands on
+    /// before it goes through the children.
+    handed_sky: bool,
 }
 
 impl RunningSystem {
@@ -619,6 +805,8 @@ impl RunningSystem {
             now: None,
             through_walls: false,
             outside_bsps: false,
+            handed: None,
+            handed_sky: false,
             definition: Arc::clone(definition),
         }
     }
@@ -634,6 +822,14 @@ impl RunningSystem {
             PartLocation::Outside => self.outside_bsps,
             PartLocation::Unknown | PartLocation::Cluster(_) => self.through_walls,
         }
+    }
+
+    /// Whether the PVS leaves the system at `location` to the views:
+    /// `effect_update_visibility` marks an effect invisible in no view's PVS
+    /// (Halo 3 0x1404FB1C0, Reach 0x1405C49D0), and `c_particle_system::submit`
+    /// passes over it.
+    fn shown_at(&self, location: PartLocation, active: Option<&ActiveClusters>) -> bool {
+        self.passes_walls(location) || active.is_none_or(|active| active.admits_location(location))
     }
 
     /// `add_particle_location`: a location draws its byte from the system's
@@ -711,29 +907,44 @@ impl RunningSystem {
 
     /// What its step leaves for the views: its reach, its clusters, and for the
     /// next step what of it they see.
-    fn finish(&mut self, states: Option<&ObjectStates>, around: &dyn Surroundings, views: &[ParticleEye], stepped: bool) {
+    fn finish(
+        &mut self,
+        world: Option<(&ObjectStates, &StartedEffects)>,
+        frame: &FrameNow<'_>,
+        (eyes, walks): (&[ParticleEye], Option<&[VisibilityRegion]>),
+        stepped: bool,
+    ) {
+        let around = frame.around;
         // H3 Sapien 0x1404FC300 prefers the attached object's probe, even
         // for an offset emitter, unless the effect requests its own.
         let placed_light = if let Source::Event { object: Some(id), force_own_lightprobe: false, .. } = &self.source
-            && let Some(states) = states
+            && let Some((states, _)) = world
             && let ObjectLight::Halo3(light) = &states.row(*id).light
         {
             Some(light.for_particles())
         } else {
             None
         };
-        let known = match (&self.source, states) {
-            (Source::Event { object: Some(object), .. }, Some(states)) => Some(states.effect_location(*object)),
-            (Source::Event { cluster: Some(cluster), .. }, _) => Some(PartLocation::Cluster(*cluster)),
-            _ => None,
-        };
-        for location in &mut self.locations {
-            location.measure(&self.definition);
+        // `c_particle_system::submit` passes over a system without particles and
+        // one that is not rendered (Halo 3 0x1406DFEF0, ODST 0x14076F7C0, Reach
+        // 0x14092DA30, Halo 4 0x1409BAC80), and over one whose effect the PVS
+        // hides ([`Self::shown_at`]): no view fails it, so it pulses on.
+        let submitted = self.count() > 0 && !self.definition.hidden;
+        for at in 0..self.locations.len() {
+            let stands = self.handed.unwrap_or_else(|| self.source.location(&self.locations[at], world, around));
+            let submitted = submitted && self.shown_at(stands, frame.active);
+            let location = &mut self.locations[at];
+            // Before the look: Halo 2 asks the views for this cluster.
+            location.cluster = Some(stands);
+            location.sky |= self.handed_sky || owns_sky(frame.skies, stands);
+            // One that dropped its particles was measured with them.
+            if !location.drops_unseen(&self.definition) {
+                location.measure(&self.definition);
+            }
             if stepped || !self.definition.rules.halo2_layout {
-                location.look(&self.definition, views);
+                location.look(&self.definition, (frame.eyes, eyes, walks), frame.distance_scale, submitted);
             }
             let place = place_of(&location.world);
-            location.cluster = known.or(location.cluster).or_else(|| Some(PartLocation::found(around.cluster(place))));
             let look = &self.definition.look;
             // Lighting and spawn tint are separate options. The jungle's
             // water rings use directional lighting without either tint flag.
@@ -789,7 +1000,12 @@ fn follow(systems: &mut [RunningSystem], depth: u8) {
                 let world = framed(axes_along(track.velocity), track.place);
                 locations.iter_mut().for_each(|location| location.stand(definition, world));
             }
-            (None, Source::Particle { follows, .. }) => *follows = None,
+            (None, Source::Particle { follows, lifetime, .. }) => {
+                *follows = None;
+                // Halo 2 pulses a carried system only while it finds the
+                // particle (0x786F60), also one that was released with others.
+                *lifetime = lifetime.map(|_| 0.0);
+            }
             (None, Source::Event { .. }) => {}
         }
     }
@@ -1020,9 +1236,13 @@ pub struct ParticleWorld {
     /// Only the owners whose functions the parts can draw with, as of the last step.
     functions: HashMap<ObjectIndex, ObjectFunctionSnapshot>,
     eyes: Vec<ParticleEye>,
+    /// Halo 2: what each view of a step reaches in the level. `None` for an
+    /// object preview and with every cluster shown.
+    walks: Option<Vec<VisibilityRegion>>,
     /// The last step's time and throttle, for the views that are drawn after it.
     time: f64,
     distance_scale: f32,
+    none_offscreen: bool,
 }
 
 impl Default for ParticleWorld {
@@ -1035,8 +1255,10 @@ impl Default for ParticleWorld {
             next: 0,
             functions: HashMap::new(),
             eyes: Vec::new(),
+            walks: None,
             time: 0.0,
             distance_scale: 1.0,
+            none_offscreen: false,
         }
     }
 }
@@ -1075,6 +1297,7 @@ impl ParticleWorld {
                     began: 0.0,
                     ended: None,
                     gone: false,
+                    asleep: false,
                     object: None,
                     cluster: None,
                     values: [FunctionValue::ON; 2],
@@ -1128,6 +1351,8 @@ impl ParticleWorld {
             none_offscreen: set.flags.disable_particles_continue_offscreen,
             pool: self.pool,
             gravity: self.gravity,
+            active: Some(cx.started.active_clusters()),
+            skies: Some(cx.started.owned_skies()),
         };
         let (fresh, steps) = self.steps_to(cx.moment.time);
         if fresh {
@@ -1135,9 +1360,30 @@ impl ParticleWorld {
             self.time = f64::NEG_INFINITY;
         }
         self.update_eyes(frame.eyes);
-        self.settle(cx);
-        self.run(&frame, cx.heap, &steps, Some(cx.states));
+        self.settle(cx, fresh.then_some(frame.distance_scale));
+        self.run(&frame, cx.heap, &steps, Some((cx.states, cx.started)));
         self.capture_functions(cx.states);
+    }
+
+    /// Halo 2: what the views of the next steps reach, one region a view.
+    pub fn set_walks(&mut self, walks: Option<Vec<VisibilityRegion>>) {
+        self.walks = walks;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn walks(&self) -> Option<&[VisibilityRegion]> {
+        self.walks.as_deref()
+    }
+
+    /// The views turn while time stands still: what they see now counts for the
+    /// next step with what those of the last step saw.
+    pub fn look_again(&mut self, views: &[View]) {
+        self.update_eyes(views);
+        for RunningSystem { definition, locations, .. } in &mut self.systems {
+            for location in locations {
+                location.look_again(definition, (views, &self.eyes), self.distance_scale);
+            }
+        }
     }
 
     fn capture_functions(&mut self, states: &ObjectStates) {
@@ -1166,10 +1412,12 @@ impl ParticleWorld {
     }
 
     /// Puts the effects' systems where they are now, and makes those whose event
-    /// has begun since.
-    fn settle(&mut self, cx: &WorldStep<'_>) {
+    /// has begun since. `pre_roll`: the distance scale, where steps no view sees
+    /// come first.
+    fn settle(&mut self, cx: &WorldStep<'_>, pre_roll: Option<f32>) {
         for system in &mut self.systems {
-            let Source::Event { run: Some(run), ended, gone, .. } = &mut system.source else { continue };
+            let Source::Event { run: Some(run), ended, gone, asleep, .. } = &mut system.source else { continue };
+            *asleep = cx.started.is_asleep(*run);
             match cx.started.get(*run) {
                 Some(effect) => *ended = effect.ended,
                 None => (*ended, *gone) = (Some(f64::NEG_INFINITY), true),
@@ -1182,7 +1430,7 @@ impl ParticleWorld {
             let EffectPartKind::Particles(definition) = &part.part.kind else { continue };
             let known = found(&self.systems, part.key);
             // What ended before was taken out with its object.
-            if known.is_none() && part.run.ended.is_some_and(|ended| ended <= self.time) {
+            if known.is_none() && (part.run.ended.is_some_and(|ended| ended <= self.time) || cx.started.is_asleep(part.run.id)) {
                 continue;
             }
             let now = cx.started.now(&part, cx.states);
@@ -1212,6 +1460,7 @@ impl ParticleWorld {
                     began: *began,
                     ended: *ended,
                     gone: false,
+                    asleep: false,
                     object: now.object,
                     cluster: match host {
                         EffectHost::World { cluster, .. } => *cluster,
@@ -1230,14 +1479,27 @@ impl ParticleWorld {
                 system.add_location(Place::Effect, now.frame);
                 if let Some(location) = system.locations.last_mut() {
                     location.change_color = now.change_color;
+                    let marker = part.run.definition.locations.get(usize::from(part.part.location)).map(|place| place.marker.as_str());
+                    location.jetwash = now.object.zip(marker).and_then(|(object, marker)| Jetwash::find(cx.states.objects(), object, marker));
                 }
             }
         }
         if joined.is_empty() {
             return;
         }
-        for RunningSystem { definition, locations, .. } in &mut joined {
-            locations.iter_mut().for_each(|location| location.look(definition, &self.eyes));
+        // No view has failed a new location: its first pulse is on the screen. The
+        // pre-roll, which no game has, goes by the views of its end.
+        if let Some(distance_scale) = pre_roll {
+            for system in &mut joined {
+                for at in 0..system.locations.len() {
+                    let stands = system.source.location(&system.locations[at], Some((cx.states, cx.started)), cx.around);
+                    let submitted = system.shown_at(stands, Some(cx.started.active_clusters()));
+                    let location = &mut system.locations[at];
+                    (location.unseen, location.cluster) = (Some(1), Some(stands));
+                    location.sky = owns_sky(Some(cx.started.owned_skies()), stands);
+                    location.look(&system.definition, (cx.moment.eyes, &self.eyes, self.walks.as_deref()), distance_scale, submitted);
+                }
+            }
         }
         self.systems.append(&mut joined);
         self.systems.sort_by_key(|system| system.key);
@@ -1248,7 +1510,7 @@ impl ParticleWorld {
     /// [`Self::move_particles`] brings them back into its tile.
     pub fn step_weather(&mut self, view: &View, around: &dyn Surroundings, time: f64) {
         let eyes = std::slice::from_ref(view);
-        let frame = FrameNow { around, eyes, distance_scale: 1.0, none_offscreen: false, pool: self.pool, gravity: self.gravity };
+        let frame = FrameNow { around, eyes, distance_scale: 1.0, none_offscreen: false, pool: self.pool, gravity: self.gravity, active: None, skies: None };
         self.update_eyes(eyes);
         let (fresh, steps) = self.steps_to(time);
         if fresh {
@@ -1269,7 +1531,7 @@ impl ParticleWorld {
     }
 
     /// Goes through `steps`.
-    fn run(&mut self, frame: &FrameNow<'_>, heap: &ParticleHeap, steps: &[(f64, f32)], states: Option<&ObjectStates>) {
+    fn run(&mut self, frame: &FrameNow<'_>, heap: &ParticleHeap, steps: &[(f64, f32)], world: Option<(&ObjectStates, &StartedEffects)>) {
         for &(now, dt) in steps {
             heap.begin_step(frame.eyes);
             let room = room_left(&self.systems, &frame.pool, false);
@@ -1279,10 +1541,19 @@ impl ParticleWorld {
             self.systems.append(&mut started);
             self.systems.retain(|system| !system.is_spent());
         }
-        for system in &mut self.systems {
-            system.finish(states, frame.around, &self.eyes, !steps.is_empty());
+        for at in 0..self.systems.len() {
+            // By key a child stands after the system that started it.
+            if let Source::Particle { parent, .. } = self.systems[at].source
+                && self.systems[at].definition.rules.halo2_layout
+                && let Some((system, location)) = found(&self.systems, parent).filter(|&(system, _)| system < at)
+            {
+                let RunningLocation { cluster, sky, .. } = self.systems[system].locations[location];
+                self.systems[at].handed = cluster.or(self.systems[at].handed);
+                self.systems[at].handed_sky |= sky;
+            }
+            self.systems[at].finish(world, frame, (&self.eyes, self.walks.as_deref()), !steps.is_empty());
         }
-        self.distance_scale = frame.distance_scale;
+        (self.distance_scale, self.none_offscreen) = (frame.distance_scale, frame.none_offscreen);
         if let Some(&(now, _)) = steps.last() {
             self.time = now;
         }
@@ -1341,7 +1612,8 @@ impl ParticleWorld {
     /// one.
     pub(crate) fn emitters(&self, key: PartKey, view: &View) -> impl Iterator<Item = EmitterNow<'_>> {
         let drawn = self.find(key).filter(|(system, location)| {
-            !system.hidden && location.count() > 0 && system.lod_from(place_of(&location.world), view, self.distance_scale) > 0.0
+            !system.hidden && location.count() > 0
+                && (location.sky || system.lod_from(place_of(&location.world), view, self.distance_scale) > 0.0)
         });
         let time = self.time;
         let frustum = match drawn {
@@ -1349,7 +1621,7 @@ impl ParticleWorld {
             _ => ViewFrustum::default(),
         };
         let drawn = drawn.filter(|(system, location)| {
-            !system.rules.halo2_layout || sphere_test(frustum.planes(), &location.bounds) != SphereTest::Outside
+            !system.rules.halo2_layout || location.sky || sphere_test(frustum.planes(), &location.bounds) != SphereTest::Outside
         });
         drawn.into_iter().flat_map(|(system, location)| system.emitters.iter().zip(&location.emitters).map(move |own| (system, location, own))).filter_map(
             move |(system, location, (emitter, running))| {
@@ -1371,30 +1643,21 @@ impl ParticleWorld {
         )
     }
 
-    /// The triangles of part `key` as `draw`'s view sees them, put after what
-    /// `out` holds.
-    pub fn vertices(&self, key: PartKey, draw: &ParticleDraw<'_>, out: &mut Vec<ParticleCorner>) {
-        let Some((system, _)) = self.find(key) else { return };
-        for emitter in self.emitters(key, draw.view) {
-            system.emitter_vertices(&emitter, draw, out);
-        }
+    /// Halo 2: whether part `key` was drawn from the cluster that owns a visible
+    /// sky, or by a system that was. No view tests its sphere from then on
+    /// (bit 400h, 0x786680).
+    pub fn draws_with_sky(&self, key: PartKey) -> bool {
+        self.find(key).is_some_and(|(_, location)| location.sky)
     }
 
-    /// Free geometry also takes one sort place per Reach emitter. Scratch is
-    /// reused by the caller and is cleared before each emitter.
-    pub fn vertices_by_emitter(
-        &self,
-        key: PartKey,
-        draw: &ParticleDraw<'_>,
-        scratch: &mut Vec<ParticleCorner>,
-        mut emit: impl FnMut([f32; 3], bool, Option<[[f32; 4]; 10]>, &[ParticleCorner]),
-    ) {
+    /// Halo 2: the corners of part `key`'s particles as `view` sees them, an
+    /// emitter at a time. The caller lends `scratch` for them.
+    pub fn vertices_by_emitter(&self, key: PartKey, view: &View, scratch: &mut Vec<ParticleCorner>, mut emit: impl FnMut(&[ParticleCorner])) {
         let Some((system, _)) = self.find(key) else { return };
-        for emitter in self.emitters(key, draw.view) {
+        for emitter in self.emitters(key, view) {
             scratch.clear();
-            system.emitter_vertices(&emitter, draw, scratch);
-            let bucketed = system.reach_resolution.is_some_and(|resolution| resolution.bucketed(emitter.center, draw.view));
-            emit(emitter.center, bucketed, emitter.surroundings.map(|light| light.probe), scratch);
+            system.emitter_vertices(&emitter, view, scratch);
+            emit(scratch);
         }
     }
 
@@ -1487,7 +1750,7 @@ impl ParticleWorld {
     /// Runs [`Self::of_systems`]' to `time`, in open air over a far floor.
     pub(crate) fn step_alone(&mut self, eyes: &[View], time: f64, distance_scale: f32) {
         let around = crate::effects::surroundings::GridSurroundings { floor: -1.0e6 };
-        let frame = FrameNow { around: &around, eyes, distance_scale, none_offscreen: false, pool: self.pool, gravity: self.gravity };
+        let frame = FrameNow { around: &around, eyes, distance_scale, none_offscreen: false, pool: self.pool, gravity: self.gravity, active: None, skies: None };
         self.update_eyes(eyes);
         let (_, steps) = self.steps_to(time);
         self.run(&frame, &ParticleHeap::default(), &steps, None);
@@ -1543,6 +1806,8 @@ pub struct Particle {
     /// long ahead, below 0 nothing was found ahead that long ago
     /// (`collide_particle`).
     pub collision_wait: f32,
+    /// Reach's `particle simulation a` and `b` (`c_particle` +132, +136).
+    pub simulation: [f32; 2],
 }
 
 /// One emitter at one location: what it has in flight, and what it owes.
@@ -1556,21 +1821,26 @@ struct RunningEmitter {
     /// [`Self::made`] when the step began.
     made_before: u64,
     accumulator: f32,
+    /// The location's `ever_pulsed`: the starting count is behind it.
     started: bool,
-    /// Where it was a step ago, for what it spawns on the way.
+    /// Where it was at its last pulse, for what it spawns on the way.
     previous: Option<[f32; 3]>,
     /// What `initialize_particle` draws from the local generator (shapes,
     /// mirrors, axes).
     random: Random,
-    /// Its place and axes in the world at the last step. `None` until it has
+    /// Its place and axes in the world at the last pulse. `None` until it has
     /// stood somewhere.
     frame: Option<Frame>,
-    /// Whether a view saw it after the last step.
+    /// Whether a view saw it after the last step, or none was asked.
     seen: bool,
     /// How far a particle of it can reach past its place, and how much more for
     /// each unit a second it is fast.
     reach: f32,
     stretch: f32,
+    /// Halo 2: what its next pulse multiplies the place in its shape by where a
+    /// particle is made, but neither its speed nor its size (the last argument
+    /// of 0x7EE7C0). 1 but for [`RunningLocation::sky`].
+    spread: f32,
 }
 
 /// A place and unit axes in the world.
@@ -1624,14 +1894,16 @@ impl Emitter {
         } else {
             emit(self.shape, radius, angle, self.volume_random, draws)
         };
-        (
-            std::array::from_fn(|axis| position[axis] * self.axis_scale[axis]),
-            velocity,
-        )
+        (self.stretched(position), velocity)
+    }
+
+    fn stretched(&self, place: [f32; 3]) -> [f32; 3] {
+        std::array::from_fn(|axis| place[axis] * self.axis_scale[axis])
     }
 
     /// `c_particle_emitter::pulse` and `spawn_particle`. `index`: its place in
-    /// the system; `room`: how many the level's pool still takes.
+    /// the system; `room`: how many the level's pool still takes; the jetwash is
+    /// what its location blows with, and on what.
     #[allow(clippy::too_many_arguments, reason = "one pulse of one emitter")]
     fn pulse(
         &self,
@@ -1640,7 +1912,7 @@ impl Emitter {
         state: ParticleState,
         (running, stream): (&mut RunningEmitter, &mut Random),
         dt: f32,
-        (offset, turned): Frame,
+        ((offset, turned), jetwash): (Frame, Option<(&Jetwash, &dyn Surroundings)>),
         room: usize,
         births: &mut Vec<ParticleEvent>,
     ) {
@@ -1648,18 +1920,23 @@ impl Emitter {
         let (rules, world) = (system.rules, system.world);
         // `c_particle_emitter::pulse`: spread through the step, not bunched at its end.
         running.accumulator = running.accumulator.fract();
-        if !running.started {
-            running.started = true;
-            running.accumulator += self.starting.scalar(&state);
-        }
-        if !self.one_at_a_time || running.particles.is_empty() {
-            running.accumulator += self.rate.scalar(&state) * dt;
-        }
-        let most = self.most.scalar(&state);
-        if most > 0.0 {
-            running.accumulator = running
-                .accumulator
-                .min(most - running.particles.len() as f32);
+        let first = !std::mem::replace(&mut running.started, true);
+        let washes = self.shape == EmissionShape::Jetwash;
+        // From Reach on the pulse skips all of this where a jetwash blows on nothing;
+        // the starting count is then lost, as by a pulse that was skipped.
+        if !washes || jetwash.is_some_and(|(jetwash, around)| jetwash.blows(around, (offset, turned))) {
+            if first {
+                running.accumulator += self.starting.scalar(&state);
+            }
+            if !self.one_at_a_time || running.particles.is_empty() {
+                running.accumulator += self.rate.scalar(&state) * dt;
+            }
+            let most = self.most.scalar(&state);
+            if most > 0.0 {
+                running.accumulator = running
+                    .accumulator
+                    .min(most - running.particles.len() as f32);
+            }
         }
         let previous = running.previous.unwrap_or(offset);
         running.previous = Some(offset);
@@ -1679,6 +1956,14 @@ impl Emitter {
             } else {
                 birth as f32 * between
             };
+            // Its two numbers come before the particle's seeds (0x1409678D0).
+            let washed = if washes {
+                let birth = jetwash.and_then(|(jetwash, around)| jetwash.birth(around, (offset, turned), stream));
+                let Some(birth) = birth else { continue };
+                Some(birth)
+            } else {
+                None
+            };
             let random = &mut running.random;
             let streamed = !matches!(system.seeding, SystemSeeding::Indexed);
             // A particle's eight seeds: from the system's stream where the
@@ -1692,16 +1977,21 @@ impl Emitter {
             let particle_state = ParticleState {
                 seeds,
                 emission_time: state.system_age,
+                simulation: washed.map_or([0.0; 2], |birth| birth.simulation),
                 ..state
             };
-            let (radius, angle) = (
-                self.radius.scalar(&particle_state),
-                self.angle.scalar(&particle_state),
-            );
-            let (position, heading) = self.emitted(radius, angle, ShapeDraws::of(streamed, &mut *stream, &mut *random));
+            let (position, heading) = if let Some(JetwashBirth { place, heading, .. }) = washed {
+                (self.stretched(place), heading)
+            } else {
+                let (radius, angle) = (
+                    self.radius.scalar(&particle_state),
+                    self.angle.scalar(&particle_state),
+                );
+                self.emitted(radius, angle, ShapeDraws::of(streamed, &mut *stream, &mut *random))
+            };
             // Halo 4's `spawn_particle` scales the place (not the velocity)
             // by the system's size scale ([`EmitterTerms::spawn_scale`]).
-            let position = scaled(position, self.update_terms.as_ref().map_or(1.0, EmitterTerms::spawn_scale));
+            let position = scaled(position, self.update_terms.as_ref().map_or(running.spread, EmitterTerms::spawn_scale));
             let speed = self.speed.scalar(&particle_state);
             let speed = if speed == 0.0 && look.still_moves {
                 0.001
@@ -1782,6 +2072,7 @@ impl Emitter {
                 emission_time: state.system_age,
                 flip,
                 sequence,
+                simulation: particle_state.simulation,
                 ..Particle::default()
             });
         }
@@ -1964,6 +2255,7 @@ impl Particle {
             emission_time: self.emission_time,
             rotation: self.rotation,
             velocity: 0.1 * length(self.velocity),
+            simulation: self.simulation,
             ..base
         }
     }
@@ -2159,7 +2451,8 @@ pub fn emit<'a>(
             system.next();
             ([0.0; 3], spread(turn, angle))
         }
-        EmissionShape::Breakable | EmissionShape::CustomPoints => ([0.0; 3], [0.0; 3]),
+        // A jetwash places its particles itself ([`Jetwash::birth`]).
+        EmissionShape::Breakable | EmissionShape::CustomPoints | EmissionShape::Jetwash => ([0.0; 3], [0.0; 3]),
         // Halo 4 `initialize_particle` (X 0x82BD7A28) case 18: a turn from
         // the local seed, the place `(0, r·sin, r·cos)`, the heading
         // `(0, cos, −sin)` along the circle.
@@ -2201,7 +2494,6 @@ mod tests {
     use super::*;
     use blam_tags_definitions::runtime::TagReference;
     use crate::animations::clip_poses::ObjectClips;
-    use crate::effects::effects::started::StartedEffects;
     use crate::effects::particles::property::ParticleProperty;
     use crate::effects::particles::rules::ParticleRules;
     use crate::effects::surroundings::GridSurroundings;
@@ -2218,6 +2510,39 @@ mod tests {
         let constant = |value: f32| ParticleProperty::fixed(value).expect("a constant");
         let emitter = Emitter { rate: constant(rate), lifespan: constant(lifespan), ..Emitter::for_test() };
         ParticleSystemDefinition::for_test(&ParticleRules::HALO3, vec![emitter])
+    }
+
+    /// Halo 2 0x701230: a sleeping effect pulses no system, and one that wakes
+    /// within its event goes on with it. An event that began meanwhile is a new
+    /// start.
+    #[test]
+    fn a_sleeping_effects_system_emits_nothing_until_it_wakes() {
+        let play = ChildPlay::LASTING;
+        let times = EffectTimes::of(&EffectDefinition {
+            tag: TagReference { group: Some(u32::from_be_bytes(*b"effe")), path: "sleeper".into() },
+            game: GameId::Halo2,
+            flags: Default::default(),
+            death_delay: [0.0; 2],
+            loop_start: None,
+            always_visible_distance: 0.0,
+            size_scale: 1.0,
+            locations: Vec::new(),
+            events: vec![crate::effects::effects::definition::EffectEvent {
+                delay: [0.0; 2], duration: [10.0; 2], skip_fraction: 0.0, parts: Vec::new(), ce_particles: Vec::new(),
+            }],
+        }, 0);
+        let mut source = Source::Event {
+            run: Some(RunId(0)), times, event: 0, loop_start: 0.0, began: 0.0, ended: None, gone: false, asleep: true,
+            object: None, force_own_lightprobe: false, cluster: None, values: [FunctionValue::ON; 2], pass: None,
+        };
+        let now = source.at(1.0, 0.1, &play);
+        assert_eq!((now.running, now.again, now.over), (None, false, false));
+        if let Source::Event { asleep, .. } = &mut source {
+            *asleep = false;
+        }
+        let now = source.at(1.1, 0.1, &play);
+        assert!(now.running.is_some() && now.again && !now.over);
+        assert!(!source.at(1.2, 0.1, &play).again);
     }
 
     #[test]
@@ -2249,7 +2574,7 @@ mod tests {
             events: Vec::new(),
         }, 0);
         world.systems[0].source = Source::Event {
-            run: Some(RunId(0)), times, event: 0, loop_start: 0.0, began: -1.0, ended: None, gone: false,
+            run: Some(RunId(0)), times, event: 0, loop_start: 0.0, began: -1.0, ended: None, gone: false, asleep: false,
             object: Some(owner), force_own_lightprobe: false, cluster: None, values: [FunctionValue::ON; 2], pass: None,
         };
         let moment = ObjectMoment { time: 0.0, dt: 0.0, step: WorldClock::new(30.0).advance_ticks(0), eyes: &[] };
@@ -2313,7 +2638,7 @@ mod tests {
 
     #[test]
     fn lit_particles_sample_the_scene_without_a_spawn_tint() {
-        for mode in [ParticleLighting::None, ParticleLighting::Ambient, ParticleLighting::Directional] {
+        for mode in [ParticleLighting::None, ParticleLighting::PerVertex, ParticleLighting::PerPixel] {
             let mut system = steady(60.0, 1.0);
             let look = Arc::make_mut(&mut system.look);
             look.tint_from_lightmap = false;
@@ -2407,7 +2732,6 @@ mod ported_tests {
     use crate::animations::clip_poses::ObjectClips;
     use crate::bitmaps::bitmap_images::TexelReader;
     use crate::effects::effects::definition::EffectEvent;
-    use crate::effects::effects::started::StartedEffects;
     use crate::effects::particles::movement::ParticleTurbulence;
     use crate::effects::particles::property::ParticleProperty;
     use crate::effects::particles::rules::ParticleRules;
@@ -2417,7 +2741,6 @@ mod ported_tests {
     use crate::math::random_math::lcg_step;
     use crate::objects::object_placement::LevelObjects;
     use crate::objects::object_states::ObjectMoment;
-    use crate::render::camera_fx_settings::ExposureStops;
     use crate::render::rasterizer_performance_throttles::{LevelThrottles, ThrottleSet};
     use crate::render::render_view::{look_along, reversed_projection};
     use crate::tag_files::test_kits::{documents, kit};
@@ -2444,6 +2767,7 @@ mod ported_tests {
             seen: true,
             reach: 0.0,
             stretch: 0.0,
+            spread: 1.0,
         }
     }
 
@@ -2509,8 +2833,13 @@ mod ported_tests {
     /// [`ParticleWorld::step_alone`] with the throttle's `disable particles
     /// continue offscreen` given.
     fn run_to(world: &mut ParticleWorld, eyes: &[View], time: f64, none_offscreen: bool) {
+        run_in(world, eyes, time, none_offscreen, None);
+    }
+
+    /// [`run_to`] with the PVS of the views.
+    fn run_in(world: &mut ParticleWorld, eyes: &[View], time: f64, none_offscreen: bool, active: Option<&ActiveClusters>) {
         let around = GridSurroundings { floor: -1.0e6 };
-        let frame = FrameNow { around: &around, eyes, distance_scale: 1.0, none_offscreen, pool: world.pool, gravity: world.gravity };
+        let frame = FrameNow { around: &around, eyes, distance_scale: 1.0, none_offscreen, pool: world.pool, gravity: world.gravity, active, skies: None };
         world.update_eyes(eyes);
         let (_, steps) = world.steps_to(time);
         world.run(&frame, &ParticleHeap::default(), &steps, None);
@@ -2627,7 +2956,7 @@ mod ported_tests {
         assert_eq!(EmissionShape::named("cube"), Some(EmissionShape::Cube));
         assert_eq!(EmissionShape::named("unweighted line"), Some(EmissionShape::UnweightedLine));
         assert_eq!(EmissionShape::named("boat hull surface"), None);
-        assert_eq!(EmissionShape::named("jetwash"), None);
+        assert_eq!(EmissionShape::named("jetwash"), Some(EmissionShape::Jetwash));
         let mut random = Random(11);
         for _ in 0..50 {
             let (place, heading) = emit(EmissionShape::Cube, 2.0, 0.0, false, &mut random);
@@ -2738,7 +3067,7 @@ mod ported_tests {
         let event = EffectEvent { delay: [0.0; 2], duration: [100.0; 2], skip_fraction: 0.0, parts: Vec::new(), ce_particles: Vec::new() };
         world.systems[0].source = Source::Event {
             run: Some(RunId(0)), times: EffectTimes::of(&effect_of(vec![event]), 0), event: 0, loop_start: 0.0, began: -10.0, ended: None,
-            gone: false, object: None, force_own_lightprobe: false, cluster: None,
+            gone: false, asleep: false, object: None, force_own_lightprobe: false, cluster: None,
             values: [FunctionValue::OFF, FunctionValue { value: 0.5, on: true }], pass: None,
         };
         let eye = View { position: [-5.0, 0.0, 0.0], forward: [1.0, 0.0, 0.0], observer_scale: 1.0, ..View::default() };
@@ -2930,7 +3259,7 @@ mod ported_tests {
             // No run: it plays over and over by itself.
             world.systems[0].source = Source::Event {
                 run: None, times: EffectTimes::of(&effect_of(vec![event]), 0), event: 0, loop_start: 0.0, began: 0.0, ended: None,
-                gone: false, object: None, force_own_lightprobe: false, cluster: None, values: [FunctionValue::ON; 2], pass: None,
+                gone: false, asleep: false, object: None, force_own_lightprobe: false, cluster: None, values: [FunctionValue::ON; 2], pass: None,
             };
             world.step_alone(&[], time, 1.0);
             world.count(FIRST)
@@ -2958,12 +3287,15 @@ mod ported_tests {
         let mut world = ParticleWorld::of_systems(ParticlePool::BY_EMITTER, vec![(ParticleSystemDefinition::clone(&definition), [0.0; 3])]);
         world.step_alone(&[eye], 3.0, 1.0);
         assert!(world.count(FIRST) > 0, "the steam is in flight");
-        let draw = ParticleDraw { view: &eye, lighting: &[[0.0; 4]; 10], exposure: ExposureStops::default(), fade: 1.0 };
-        let mut corners = Vec::new();
-        world.vertices(FIRST, &draw, &mut corners);
-        assert!(!corners.is_empty(), "the steam is drawn");
-        assert!(corners.iter().all(|corner| corner.place.iter().chain(&corner.color).all(|value| value.is_finite())), "every corner is finite");
-        assert!(corners.iter().any(|corner| corner.color[3] > 0.0), "some steam shows");
+        let mut live = Vec::new();
+        world.live(FIRST, &eye, &mut live);
+        let drawn: Vec<_> = live.iter().flat_map(|emitter| &emitter.particles).collect();
+        assert!(!drawn.is_empty(), "the steam is drawn");
+        assert!(
+            drawn.iter().all(|one| one.position.iter().chain(&one.velocity).chain(&one.color).chain([&one.size]).all(|value| value.is_finite())),
+            "every particle is finite"
+        );
+        assert!(drawn.iter().any(|one| one.color[3] > 0.0), "some steam shows");
     }
 
     /// Halo 3's and ODST's mirrors read bit 0 of `256 ·` the particle's first
@@ -3031,6 +3363,254 @@ mod ported_tests {
         assert!(left > made, "control: seen whole, it runs on");
     }
 
+    /// `c_particle_location::pulse` goes by the location: one emitter in view
+    /// keeps the others of its location emitting (Halo 3 0x1406E4860).
+    #[test]
+    fn one_emitter_in_view_keeps_its_whole_location_running() {
+        let emitter = |along: f32| Emitter {
+            rate: constant(30.0),
+            lifespan: constant(100.0),
+            offset: ParticleProperty { ends: [[along, 0.0, 0.0]; 2], ..constant(0.0) },
+            ..Emitter::for_test()
+        };
+        let system = ParticleSystemDefinition::for_test(&ParticleRules::HALO3, vec![emitter(0.0), emitter(-30.0)]);
+        let mut world = ParticleWorld::of_systems(ParticlePool::BY_EMITTER, vec![(system, [10.0, 0.0, 0.0])]);
+        let eye = eye_along([1.0, 0.0, 0.0]);
+        let mut before = [0; 2];
+        for time in [0.0, 0.5, 1.0, 1.5] {
+            run_to(&mut world, &[eye], time, false);
+            let emitters = &world.systems[0].locations[0].emitters;
+            assert_eq!([emitters[0].seen, emitters[1].seen], [true, false], "one before the eye, one behind it");
+            let now = [emitters[0].particles.len(), emitters[1].particles.len()];
+            assert!(now[0] > before[0] && now[1] > before[1], "at {time}: {before:?} then {now:?}");
+            before = now;
+        }
+    }
+
+    /// An effect that the PVS hides is submitted to no view, so none fails it:
+    /// behind the camera it pulses on, and is whole when the camera comes to
+    /// where its cluster shows (Reach 0x1405C49D0, 0x1409336C0). The controls,
+    /// tested by the view behind it, are released: one in the PVS, one whose
+    /// effect shows outside every BSP, and any where there is no mask.
+    #[test]
+    fn a_system_the_pvs_hides_pulses_on_out_of_view() {
+        const HOME: ClusterReference = ClusterReference { bsp: 0, cluster: 0 };
+        const AWAY: ClusterReference = ClusterReference { bsp: 0, cluster: 1 };
+        let run = |rules: &'static ParticleRules, stands: PartLocation, mask: Option<ClusterReference>, outside_bsps: bool| {
+            let emitter = Emitter { rate: constant(30.0), lifespan: constant(100.0), ..Emitter::for_test() };
+            let system = ParticleSystemDefinition::for_test(rules, vec![emitter]);
+            let mut world = ParticleWorld::of_systems(ParticlePool::BY_EMITTER, vec![(system, [-10.0, 0.0, 0.0])]);
+            world.systems[0].outside_bsps = outside_bsps;
+            world.systems[0].locations[0].cluster = Some(stands);
+            let mut active = ActiveClusters::default();
+            if let Some(cluster) = mask {
+                active.set(&[cluster]);
+            }
+            let away = eye_along([1.0, 0.0, 0.0]);
+            run_in(&mut world, &[away], 0.0, false, Some(&active));
+            let made = world.count(FIRST);
+            run_in(&mut world, &[away], 0.5, false, Some(&active));
+            assert!(made > 0);
+            world.count(FIRST) > made
+        };
+        for rules in [&ParticleRules::HALO3, &ParticleRules::REACH] {
+            assert!(run(rules, PartLocation::Cluster(HOME), Some(AWAY), false), "hidden by the PVS");
+            assert!(run(rules, PartLocation::Outside, Some(HOME), false), "outside every BSP");
+            assert!(!run(rules, PartLocation::Cluster(HOME), Some(HOME), false), "control: in the PVS");
+            assert!(!run(rules, PartLocation::Outside, Some(HOME), true), "control: shown outside");
+            assert!(!run(rules, PartLocation::Cluster(HOME), None, false), "control: no mask");
+        }
+    }
+
+    /// The starting count is the first pulse's alone (Halo 3 0x1407A15A0): off
+    /// the screen its particles are released, and back in view it does not come
+    /// again. The control, an emitter with a rate, emits again; released, it has
+    /// not failed the view and pulses while still off the screen (0x1406DFEF0).
+    #[test]
+    fn a_starting_burst_does_not_come_again_with_the_view() {
+        let counts = |rate: f32| {
+            let emitter = Emitter { starting: constant(10.0), rate: constant(rate), lifespan: constant(100.0), ..Emitter::for_test() };
+            let system = ParticleSystemDefinition::for_test(&ParticleRules::HALO3, vec![emitter]);
+            let mut world = ParticleWorld::of_systems(ParticlePool::BY_EMITTER, vec![(system, [-10.0, 0.0, 0.0])]);
+            let [toward, away] = [[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]].map(eye_along);
+            [(toward, 0.0), (away, 0.1), (away, 0.2), (away, 0.3), (toward, 0.4), (toward, 0.5)].map(|(eye, time)| {
+                run_to(&mut world, &[eye], time, false);
+                world.count(FIRST)
+            })
+        };
+        assert_eq!(counts(0.0), [10, 10, 0, 0, 0, 0]);
+        let [_, _, released, pulsed, _, back] = counts(30.0);
+        assert_eq!(released, 0);
+        assert!(pulsed > 0, "nothing of it was submitted, so nothing failed");
+        assert!(back > 0, "control: the rate goes on");
+    }
+
+    /// Time stands still and the camera turns to a system and away again: a
+    /// view saw it since its last step, and it runs on (Halo 3 0x1407A2020 sets
+    /// the bit, 0x1406E45D0 clears it).
+    #[test]
+    fn a_view_between_two_steps_counts() {
+        let count = |glances: &[[f32; 3]]| {
+            let emitter = Emitter { rate: constant(30.0), lifespan: constant(100.0), ..Emitter::for_test() };
+            let system = ParticleSystemDefinition::for_test(&ParticleRules::HALO3, vec![emitter]);
+            let mut world = ParticleWorld::of_systems(ParticlePool::BY_EMITTER, vec![(system, [-10.0, 0.0, 0.0])]);
+            let away = eye_along([1.0, 0.0, 0.0]);
+            run_to(&mut world, &[away], 0.0, false);
+            for &glance in glances {
+                world.look_again(&[eye_along(glance)]);
+            }
+            run_to(&mut world, &[away], 0.1, false);
+            world.count(FIRST)
+        };
+        assert!(count(&[[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]) > 0);
+        assert_eq!(count(&[[1.0, 0.0, 0.0]]), 0, "control: never seen, it is released");
+    }
+
+    /// Halo 2 emits and steps whether or not a view sees it (0x7EFFA0,
+    /// 0x7F04B0), and drops what it has at the end of a step once unseen for more
+    /// than a frame, unless the system is `cinematics`.
+    #[test]
+    fn halo_2_emits_unseen_and_drops_its_particles_after_a_frame() {
+        let run = |cinematics: bool| {
+            let emitter = Emitter { rate: constant(30.0), lifespan: constant(100.0), speed: constant(0.0), ..Emitter::for_test() };
+            let mut system = ParticleSystemDefinition::for_test(&ParticleRules::HALO2, vec![emitter]);
+            system.offscreen.continues = cinematics;
+            let mut world = ParticleWorld::of_systems(ParticlePool::BY_EMITTER, vec![(system, [-10.0, 0.0, 0.0])]);
+            let [toward, away] = [[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]].map(eye_along);
+            [(away, 0.0), (away, 0.1), (away, 0.2), (away, 0.3), (toward, 0.4), (toward, 0.5)].map(|(eye, time)| {
+                run_to(&mut world, &[eye], time, false);
+                (world.count(FIRST), world.systems[0].locations[0].emitters[0].made)
+            })
+        };
+        let dropped = run(false);
+        assert!(dropped[0].0 > 0 && dropped[1].0 > dropped[0].0, "kept for a frame: {dropped:?}");
+        assert_eq!([dropped[2].0, dropped[3].0, dropped[4].0], [0; 3], "then dropped, step by step");
+        assert!(dropped.windows(2).all(|pair| pair[1].1 > pair[0].1), "it emits all along: {dropped:?}");
+        assert!(dropped[5].0 > 0, "seen again, it keeps them");
+        let kept = run(true);
+        assert!(kept.windows(2).all(|pair| pair[1].0 > pair[0].0), "control: cinematics keeps them: {kept:?}");
+    }
+
+    /// Halo 2 deletes what a system has in a cluster that no view reached in
+    /// the last frame (0x786F60), though its sphere is in front of the eye and
+    /// it asks for `expensive visibility`; `cinematics` keeps it. One outside
+    /// the map is never seen (0x786D30), and goes as one behind the eye does.
+    #[test]
+    fn halo_2_drops_what_stands_in_a_cluster_no_view_reached() {
+        let cluster = PartLocation::Cluster(ClusterReference { bsp: 0, cluster: 3 });
+        let run = |at: PartLocation, walked: bool, expensive_visibility: bool, cinematics: bool| {
+            let emitter = Emitter { rate: constant(30.0), lifespan: constant(100.0), speed: constant(0.0), ..Emitter::for_test() };
+            let mut system = ParticleSystemDefinition::for_test(&ParticleRules::HALO2, vec![emitter]);
+            (system.offscreen.continues, system.expensive_visibility) = (cinematics, expensive_visibility);
+            let mut world = ParticleWorld::of_systems(ParticlePool::BY_EMITTER, vec![(system, [-10.0, 0.0, 0.0])]);
+            world.systems[0].handed = Some(at);
+            // A region that reached nothing.
+            world.set_walks(walked.then(|| vec![VisibilityRegion::default()]));
+            [0.0, 0.1, 0.2, 0.3].map(|time| {
+                run_to(&mut world, &[eye_along([-1.0, 0.0, 0.0])], time, false);
+                world.count(FIRST)
+            })
+        };
+        for expensive in [false, true] {
+            let hidden = run(cluster, true, expensive, false);
+            assert!(hidden[0] > 0, "no frame has failed it yet: {hidden:?}");
+            assert_eq!(hidden[1..], [0; 3], "expensive {expensive}");
+        }
+        let grows = |counts: [usize; 4]| counts.windows(2).all(|pair| pair[1] > pair[0]);
+        assert!(grows(run(cluster, true, false, true)), "cinematics keeps them");
+        assert!(grows(run(cluster, false, false, false)), "control: no walk, only the view");
+        let outside = run(PartLocation::Outside, true, true, false);
+        assert!(outside[1] > 0 && outside[2..] == [0; 2], "{outside:?}");
+    }
+
+    /// Halo 2 0x786680: a system in the cluster that owns the visible sky is seen
+    /// behind the eye and out of its level of detail, and stays so when no view
+    /// sees that sky any more. From its next pulse on its marker's scale spreads
+    /// the emitter's place and the places in its shape, and not the speed
+    /// (0x7EE1A0, 0x7EE7C0).
+    #[test]
+    fn a_halo_2_system_of_the_sky_is_seen_and_spread() {
+        use crate::scenario::scenario_fog_halo2::{Halo2FogLevel, Halo2Sky};
+        let at = |cluster: u16| ClusterReference { bsp: 0, cluster };
+        let level = Halo2FogLevel::owning(Halo2Sky { render_model_scale: 30.0, ..Halo2Sky::default() });
+        let skies = OwnedSkies::seen_by(&level, [([0.0; 3], Some(at(0)))]);
+        let around = GridSurroundings { floor: -1.0e6 };
+        let eyes = [eye_along([-1.0, 0.0, 0.0])];
+        let emitter = Emitter { rate: constant(60.0), lifespan: constant(100.0), speed: constant(0.0), ..Emitter::for_test() };
+        let system = ParticleSystemDefinition::for_test(&ParticleRules::HALO2, vec![emitter]);
+        let mut world = ParticleWorld::of_systems(ParticlePool::BY_EMITTER, vec![(system, [2.0, 0.0, 0.0])]);
+        world.systems[0].handed = Some(PartLocation::Cluster(at(1)));
+        let bare = ParticleSystemDefinition::for_test(&ParticleRules::HALO2, Vec::new());
+        let mut stand = framed(IDENTITY3.map(|axis| scaled(axis, 3.0)), [2.0, 0.0, 0.0]);
+        world.systems[0].locations[0].stand(&bare, stand);
+        let step = |world: &mut ParticleWorld, time: f64, skies: Option<&OwnedSkies>| {
+            let frame = FrameNow {
+                around: &around, eyes: &eyes, distance_scale: 1.0, none_offscreen: false, pool: world.pool, gravity: world.gravity, active: None, skies,
+            };
+            world.update_eyes(&eyes);
+            let (_, steps) = world.steps_to(time);
+            world.run(&frame, &ParticleHeap::default(), &steps, None);
+        };
+        step(&mut world, 0.0, Some(&skies));
+        let emitted_at = |world: &ParticleWorld| world.systems[0].locations[0].emitters[0].frame.expect("it has pulsed").0;
+        assert_eq!(emitted_at(&world), [2.0, 0.0, 0.0], "no draw has marked it before its first pulse");
+        assert!(world.draws_with_sky(FIRST));
+        step(&mut world, 0.1, Some(&skies));
+        assert_eq!(emitted_at(&world), [6.0, 0.0, 0.0]);
+        stand[9] = 4.0;
+        world.systems[0].locations[0].stand(&bare, stand);
+        step(&mut world, 0.2, None);
+        assert_eq!(emitted_at(&world), [12.0, 0.0, 0.0], "the mark stays");
+        let location = &world.systems[0].locations[0];
+        assert!(location.unseen == Some(0) && location.lod >= 1.0 && location.emitters[0].spread == 3.0);
+    }
+
+    /// What a particle starts stands in the cluster its system was found in,
+    /// wherever the particle itself flew (0x786590 hands its effect's location
+    /// on), and its own children after it.
+    #[test]
+    fn a_halo_2_child_stands_where_its_parent_does() {
+        let cluster = PartLocation::Cluster(ClusterReference { bsp: 0, cluster: 3 });
+        let system = || ParticleSystemDefinition::for_test(&ParticleRules::HALO2, vec![Emitter::for_test()]);
+        let mut world = ParticleWorld::of_systems(ParticlePool::BY_EMITTER, vec![(system(), [0.0; 3])]);
+        world.systems[0].handed = Some(cluster);
+        for generation in 0..2 {
+            let parent = world.systems.last().expect("the parent").key;
+            let key = PartKey { run: CHILDREN | generation, slot: 0 };
+            let source = Source::Particle { parent, child: 0, follows: None, began: 0.0, lifetime: None, effect_a: 1.0 };
+            let mut child = RunningSystem::new(key, &Arc::new(system()), source, (1, 1, 1));
+            child.add_location(Place::Particle, framed(IDENTITY3, [50.0, 0.0, 0.0]));
+            world.systems.push(child);
+        }
+        run_to(&mut world, &[], 0.0, false);
+        let stands: Vec<_> = world.systems.iter().map(|system| system.locations[0].cluster).collect();
+        assert_eq!(stands, [Some(cluster); 3]);
+        assert!(world.systems.iter().all(|system| !system.locations[0].sky));
+        world.systems[0].locations[0].sky = true;
+        run_to(&mut world, &[], 0.0, false);
+        assert!(world.systems.iter().all(|system| system.locations[0].sky), "the sky's mark goes with it (0x786680)");
+    }
+
+    /// Halo 2 pulses a carried system no more once its particle is gone, also
+    /// when that was released with others before its time (0x786F60).
+    #[test]
+    fn a_carried_system_ends_with_its_particle() {
+        let parent = ParticleSystemDefinition::for_test(&ParticleRules::HALO2, vec![Emitter::for_test()]);
+        let mut world = ParticleWorld::of_systems(ParticlePool::BY_EMITTER, vec![(parent, [0.0; 3])]);
+        let child = |lifetime| {
+            let definition = ParticleSystemDefinition::for_test(&ParticleRules::HALO2, vec![Emitter::for_test()]);
+            let source = Source::Particle { parent: FIRST, child: 0, follows: Some(99), began: 0.0, lifetime, effect_a: 1.0 };
+            RunningSystem::new(PartKey { run: 0, slot: 8 }, &Arc::new(definition), source, (1, 1, 1))
+        };
+        for (before, after) in [(Some(100.0), Some(0.0)), (None, None)] {
+            world.systems.truncate(1);
+            world.systems.push(child(before));
+            follow(&mut world.systems, 1);
+            let Source::Particle { follows, lifetime, .. } = world.systems[1].source else { panic!("a particle made it") };
+            assert_eq!((follows, lifetime), (None, after));
+        }
+    }
+
     /// `x_distance_lod_scale` = 1 / max(0.001, `effect lod distance scale`)
     /// (Ares `particle_system.cpp:578`): no throttle leaves distances alone;
     /// the control, a throttle of 0.5, doubles them; 0 is held at 0.001.
@@ -3054,5 +3634,83 @@ mod ported_tests {
         assert_eq!(scale(Some(1.0)), 1.0);
         assert_eq!(scale(Some(0.5)), 2.0, "the control: a throttled entry");
         assert!((scale(Some(0.0)) - 1000.0).abs() < 1e-2, "held at 0.001: 1/0.001 in f32");
+    }
+
+    /// A world of one jetwash that looks down from 2 units up, on an
+    /// object whose blast reaches 4.
+    fn washing(starting: f32, rate: f32) -> ParticleWorld {
+        let emitter = Emitter {
+            shape: EmissionShape::Jetwash,
+            direction: ParticleProperty { ends: [[0.0, 0.0, -1.0]; 2], ..constant(0.0) },
+            starting: constant(starting),
+            rate: constant(rate),
+            lifespan: constant(100.0),
+            ..Emitter::for_test()
+        };
+        let rules = &ParticleRules::REACH;
+        let mut world = ParticleWorld::of_systems(rules.pool, vec![(ParticleSystemDefinition::for_test(rules, vec![emitter]), [0.0, 0.0, 2.0])]);
+        world.systems[0].locations[0].jetwash = Some(Jetwash::for_test());
+        world
+    }
+
+    fn run_over(world: &mut ParticleWorld, floor: f32, time: f64) {
+        let around = GridSurroundings { floor };
+        let frame = FrameNow { around: &around, eyes: &[], distance_scale: 1.0, none_offscreen: false, pool: world.pool, gravity: world.gravity, active: None, skies: None };
+        let (_, steps) = world.steps_to(time);
+        world.run(&frame, &ParticleHeap::default(), &steps, None);
+    }
+
+    /// Particles lie just over the floor and run along it. With no floor within
+    /// reach, or no `jetwash` element for its marker, there are none, and
+    /// nothing is drawn or owed.
+    #[test]
+    fn a_jetwash_throws_up_particles_only_from_what_it_reaches() {
+        let mut near = washing(0.0, 30.0);
+        run_over(&mut near, 0.0, 0.0);
+        let particles = &near.systems[0].locations[0].emitters[0].particles;
+        assert!(!particles.is_empty());
+        for particle in particles {
+            assert!((particle.position[2] - 0.2).abs() < 1e-4, "a tenth of the reach short: {:?}", particle.position);
+            assert!(particle.velocity[2].abs() < 1e-5 && (length(particle.velocity) - 1.0).abs() < 1e-4, "{:?}", particle.velocity);
+            assert!(particle.simulation[0] > 0.5, "over 2 of 4 units away");
+        }
+
+        let mut far = washing(0.0, 30.0);
+        let mut unnamed = washing(0.0, 30.0);
+        unnamed.systems[0].locations[0].jetwash = None;
+        for (world, floor) in [(&mut far, -10.0), (&mut unnamed, 0.0)] {
+            let before = world.systems[0].stream;
+            run_over(world, floor, 0.0);
+            assert_eq!(world.systems[0].count(), 0);
+            assert_eq!(world.systems[0].stream, before);
+            assert_eq!(world.systems[0].locations[0].emitters[0].accumulator, 0.0);
+        }
+    }
+
+    /// What starts out of reach has lost its starting count when it comes into
+    /// reach (Reach 0x140967510).
+    #[test]
+    fn a_jetwash_that_starts_out_of_reach_loses_its_starting_count() {
+        let mut near = washing(8.0, 0.0);
+        run_over(&mut near, 0.0, 0.0);
+        assert_eq!(near.systems[0].count(), 8);
+        let mut late = washing(8.0, 0.0);
+        run_over(&mut late, -10.0, 0.0);
+        run_over(&mut late, 0.0, 0.5);
+        assert_eq!(late.systems[0].count(), 0);
+    }
+
+    /// The jetwash's two numbers are the system's stream's next, and the
+    /// particle's eight seeds the ones after (Reach 0x1409678D0).
+    #[test]
+    fn a_jetwash_draws_before_its_particles_seeds() {
+        let mut world = washing(1.0, 0.0);
+        let mut expected = world.systems[0].stream;
+        run_over(&mut world, 0.0, 0.0);
+        let (first, _) = (expected.next(), expected.next());
+        let particle = &world.systems[0].locations[0].emitters[0].particles[0];
+        assert_eq!(particle.simulation[1], first);
+        let seeds: [f32; SEEDS] = std::array::from_fn(|_| expected.next());
+        assert_eq!(particle.seeds, seeds);
     }
 }

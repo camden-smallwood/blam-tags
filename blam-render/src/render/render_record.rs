@@ -155,7 +155,7 @@ fn color_of([r, g, b, a]: [f64; 4]) -> wgpu::Color {
 /// What the open pass has set, so that nothing is set twice. A new pass starts
 /// from wgpu's defaults.
 struct Bound<'p> {
-    viewport: [u32; 4],
+    viewport: [f32; 4],
     scissor: [u32; 4],
     stencil: u32,
     // wgpu requires an explicit command even for an all-zero constant.
@@ -172,7 +172,7 @@ impl<'p> Bound<'p> {
     fn new([width, height]: [u32; 2]) -> Self {
         let whole = [0, 0, width, height];
         Self {
-            viewport: whole,
+            viewport: whole.map(|side| side as f32),
             scissor: whole,
             stencil: 0,
             blend: None,
@@ -191,9 +191,9 @@ impl<'p> Bound<'p> {
         self.offsets = &[];
     }
 
-    fn view(&mut self, pass: &mut wgpu::RenderPass<'_>, viewport: [u32; 4]) {
+    fn view(&mut self, pass: &mut wgpu::RenderPass<'_>, viewport: [f32; 4]) {
         if self.viewport != viewport {
-            let [x, y, w, h] = viewport.map(|side| side as f32);
+            let [x, y, w, h] = viewport;
             pass.set_viewport(x, y, w, h, 0.0, 1.0);
             self.viewport = viewport;
         }
@@ -245,6 +245,12 @@ impl<'p> Bound<'p> {
         // earlier one set, which `vertices` then no longer names: they are set
         // again when needed.
         self.vertices = vertices;
+        if let Some(counts) = &draw.indirect {
+            pass.draw_indirect(counts, 0);
+            stats.draws += 1;
+            stats.instances += 1;
+            return;
+        }
         if self.indices != Some(&draw.indices) {
             let (buffer, format, range) = &draw.indices;
             pass.set_index_buffer(buffer.slice(range.clone()), *format);
@@ -380,6 +386,10 @@ impl Recording<'_> {
                 (Some(source), Some(copied)) if source.format == copied.format && source.size == copied.size => {
                     self.screens.copy_color(to.encoders.open(), source, copied);
                 }
+                (Some(source), Some(copied)) if source.format == copied.format => {
+                    let gpu = to.encoders.gpu;
+                    self.screens.copy_color_scaled(gpu, to.encoders.open(), source, copied);
+                }
                 _ => to.stats.error(format!("stage {} copies between targets that differ or are missing", stage.id.name())),
             }
         }
@@ -472,7 +482,8 @@ impl Recording<'_> {
             return;
         }
         let blend = desc.blend_constant.unwrap_or([0.0; 4]);
-        bound.view(pass, viewport_of(desc).unwrap_or([0, 0, size[0], size[1]]));
+        let viewport = || viewport_of(desc).unwrap_or([0, 0, size[0], size[1]]).map(|side| side as f32);
+        bound.view(pass, desc.corners.unwrap_or_else(viewport));
         #[cfg(debug_assertions)]
         let full = rect == [0, 0, size[0], size[1]];
         if let Some(Some(screen)) = self.prepared_screens.get(stage) {

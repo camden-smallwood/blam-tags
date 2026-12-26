@@ -20,9 +20,13 @@
 //!   always`. It is Reach's rule.
 //! - **Parts:** a material has no word on shields, so all but the decals take
 //!   one ([`draws_shield`]).
-//! - **Pass:** the explicit shader 61, or 119 (`_procedural_uv`) for a tag that
-//!   asks for it, technique 0. Technique 1 adds the blob of a hit, and none
-//!   lands here.
+//! - **Pass:** the explicit shader 61 over the model while its byte is not 0
+//!   (Halo 4 Sapien `0x140C6EC30`, Halo 2 Anniversary Sapien `0x140C6D2F0`).
+//!   Where it is 0 and the imposter's is 255, 119
+//!   (`shield_impact_procedural_uv`) over the imposter's mesh of each region
+//!   (`0x140C7C4D0`, `0x140C7AB40`); between the two no shield is drawn. No
+//!   flag of the tag asks for 119, as one does in Reach. Technique 0 of each:
+//!   technique 1 adds the blob of a hit, and none lands here.
 //! - **State:** added to the picture, both faces, tested against the depth and
 //!   not written.
 //!
@@ -31,7 +35,7 @@
 //! the Storm hologram. Equipment makes both at run time, and a scenario may
 //! still place them.
 
-use blam_shade::shader_library::engine_shaders::{HALO4_SHIELD_IMPACT, HALO4_SHIELD_IMPACT_PROCEDURAL_UV};
+use blam_shade::shader_library::engine_shaders::{EngineShaderId, HALO4_SHIELD_IMPACT, HALO4_SHIELD_IMPACT_IMPOSTER};
 use blam_sim::effects::sort_bias::SortBias;
 use blam_sim::render::render_shield_reach::{ShieldImpactDefinition, draws_shield};
 use blam_sim::render_methods::surface_shader::SurfaceShader;
@@ -49,18 +53,65 @@ impl ShieldDrawRules for Halo4ShieldRules {
         if !draws_shield(false, false, under.decal().is_some()) {
             return None;
         }
-        let pass = ShieldPass {
-            plain: HALO4_SHIELD_IMPACT,
-            procedural: Some(HALO4_SHIELD_IMPACT_PROCEDURAL_UV),
-            renamed: &[],
-            fixed: Vec::new(),
-            sort: MaterialSort { layer: SortLayer::NORMAL, offset: self.bias().offset() },
-            two_sided: true,
-        };
-        pass.build(cx, impact)
+        self.pass(HALO4_SHIELD_IMPACT).build(cx, impact)
+    }
+
+    fn over_imposter(&self, cx: &MaterialBuild<'_>, impact: &ShieldImpactDefinition, rigid: bool) -> Option<MaterialEntry> {
+        self.pass(HALO4_SHIELD_IMPACT_IMPOSTER).build_over_imposter(cx, impact, rigid)
     }
 
     fn bias(&self) -> SortBias {
         SortBias::default()
+    }
+}
+
+impl Halo4ShieldRules {
+    /// Both shaders draw with the same state.
+    fn pass(self, shader: EngineShaderId) -> ShieldPass {
+        ShieldPass {
+            plain: shader,
+            procedural: None,
+            renamed: &[],
+            fixed: Vec::new(),
+            sort: MaterialSort { layer: SortLayer::NORMAL, offset: self.bias().offset() },
+            two_sided: true,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use blam_shade::shader_library::{PassRequest, ShaderLibrary, ShaderLibraryConfig};
+    use blam_sim::render::render_shield_reach::ShieldValues;
+    use blam_sim::render_methods::shader_files::TagShaderFiles;
+    use blam_sim::tag_files::test_kits;
+    use blam_tags::game::GameId;
+
+    use super::*;
+    use crate::render::render_object_imposters::ImposterPacking;
+
+    /// Both kits' shaders translate and name every value a frame writes, but
+    /// Reach's `depth_constants`, which they declare and do not read. The
+    /// one over an imposter reads only what an imposter's vertex has, and
+    /// whether it is rigid.
+    #[test]
+    fn the_kits_shields_cover_models_and_imposters() {
+        let shaders = ShaderLibrary::new(ShaderLibraryConfig::default());
+        for game in [GameId::Halo4, GameId::Halo2Amp] {
+            let Some(kit) = test_kits::kit(game) else { continue };
+            let tags = kit.tags();
+            let session = shaders.session(TagShaderFiles::new(&tags));
+            for (shader, imposter) in [(HALO4_SHIELD_IMPACT, false), (HALO4_SHIELD_IMPACT_IMPOSTER, true)] {
+                let pass = session.pass(&PassRequest::Engine { shader, case: 0 }).unwrap_or_else(|fault| panic!("{game:?} imposter {imposter}: {fault:?}"));
+                let has = |name: &str| pass.interface.members().any(|(_, member)| member.name == name);
+                for name in ShieldValues::NAMES.into_iter().filter(|name| *name != "depth_constants") {
+                    assert!(has(name), "{game:?} imposter {imposter}: {name}");
+                }
+                assert_eq!(has("vs_render_rigid_imposter"), imposter, "{game:?}");
+                let layout = ImposterPacking::of(game).layout();
+                let fed = pass.interface.attributes.iter().all(|read| layout.attributes.iter().any(|given| given.location == read.location));
+                assert_eq!(fed, imposter, "{game:?}");
+            }
+        }
     }
 }

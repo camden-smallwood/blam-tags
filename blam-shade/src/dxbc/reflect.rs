@@ -62,7 +62,43 @@ pub struct Binding {
     pub count: u32,
 }
 
-/// One variable of a constant buffer.
+/// What a number of a variable is (`D3D_SHADER_VARIABLE_TYPE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BaseType {
+    Bool,
+    Int,
+    Float,
+    UInt,
+    /// A struct, whose members have their own, is 0.
+    Other(u16),
+}
+
+impl BaseType {
+    fn from_raw(raw: u16) -> Self {
+        match raw {
+            1 => BaseType::Bool,
+            2 => BaseType::Int,
+            3 => BaseType::Float,
+            19 => BaseType::UInt,
+            other => BaseType::Other(other),
+        }
+    }
+}
+
+/// One member of a struct variable; those of a struct in it are not read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Member {
+    pub name: String,
+    /// Byte offset in the struct.
+    pub offset: u32,
+    pub base: BaseType,
+    /// As [`Variable::class`].
+    pub class: u16,
+    pub rows: u16,
+    pub columns: u16,
+}
+
+/// One variable of a constant buffer, or the element of a structured one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Variable {
     pub name: String,
@@ -72,12 +108,15 @@ pub struct Variable {
     pub size: u32,
     /// Array length, 0 when not an array.
     pub elements: u16,
-    /// `D3D_SHADER_VARIABLE_CLASS`: 0 scalar, 1 vector, 2/3 matrix.
+    pub base: BaseType,
+    /// `D3D_SHADER_VARIABLE_CLASS`: 0 scalar, 1 vector, 2/3 matrix, 5 struct.
     pub class: u16,
     pub rows: u16,
     pub columns: u16,
     /// Whether the compiled code reads it (`D3D_SVF_USED`).
     pub used: bool,
+    /// Of a struct; empty for any other.
+    pub members: Vec<Member>,
 }
 
 /// One constant buffer (`$Globals` in all of Halo 2's).
@@ -170,6 +209,29 @@ impl Reflection {
     }
 }
 
+/// The members of the type at `type_offset`.
+fn members(d: &[u8], type_offset: usize) -> Result<Vec<Member>, Error> {
+    let count = usize::from(half(d, type_offset + 10, "member count")?);
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let table = word(d, type_offset + 12, "member table")? as usize;
+    (0..count)
+        .map(|index| {
+            let o = table + 12 * index;
+            let of = word(d, o + 4, "member type")? as usize;
+            Ok(Member {
+                name: c_string(d, word(d, o, "member name")? as usize)?,
+                offset: word(d, o + 8, "member offset")?,
+                base: BaseType::from_raw(half(d, of + 2, "member base type")?),
+                class: half(d, of, "member class")?,
+                rows: half(d, of + 4, "member rows")?,
+                columns: half(d, of + 6, "member columns")?,
+            })
+        })
+        .collect()
+}
+
 /// Parse an `RDEF` chunk.
 pub fn parse_rdef(d: &[u8]) -> Result<Reflection, Error> {
     let cb_count = word(d, 0, "constant buffer count")? as usize;
@@ -224,10 +286,12 @@ pub fn parse_rdef(d: &[u8]) -> Result<Reflection, Error> {
                 offset: word(d, v + 4, "variable offset")?,
                 size: word(d, v + 8, "variable size")?,
                 used: word(d, v + 12, "variable flags")? & 2 != 0,
+                base: BaseType::from_raw(half(d, type_offset + 2, "base type")?),
                 class: half(d, type_offset, "type class")?,
                 rows: half(d, type_offset + 4, "type rows")?,
                 columns: half(d, type_offset + 6, "type columns")?,
                 elements: half(d, type_offset + 8, "type elements")?,
+                members: members(d, type_offset)?,
             });
         }
         constant_buffers.push(ConstantBuffer {
@@ -283,10 +347,12 @@ mod tests {
             offset,
             size,
             elements,
+            base: BaseType::Float,
             class: 1,
             rows: 1,
             columns,
             used: true,
+            members: Vec::new(),
         };
         ConstantBuffer {
             name: "$Globals".to_owned(),

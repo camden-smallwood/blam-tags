@@ -118,12 +118,6 @@ pub fn light_cone_mesh(material: MaterialId) -> MeshDesc {
     volume_mesh(&corners, &triangles, material)
 }
 
-/// One triangle over the screen for a material that is drawn as a mesh. The
-/// positions are clip positions already: x and y from -1 to 3, z 0.
-pub fn screen_mesh(material: MaterialId) -> MeshDesc {
-    position_mesh(&[[-1.0, -1.0, 0.0], [3.0, -1.0, 0.0], [-1.0, 3.0, 0.0]], vec![0, 1, 2], material)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

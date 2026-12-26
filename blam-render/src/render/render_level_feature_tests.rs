@@ -404,7 +404,7 @@ fn valhalla_water_views(shot: &WorldShot) -> Vec<View> {
 }
 
 /// z11_valhalla's river draws after the static lighting: the scene copy, the
-/// water, its depth, then the transparents, with the copy's own target.
+/// split of its triangles, the water, its depth, then the transparents, with the copy's own target.
 /// `ca_warhouse`, without water, has none of it.
 #[test]
 fn valhalla_dresses_its_water() {
@@ -418,7 +418,7 @@ fn valhalla_dresses_its_water() {
             continue;
         }
         let at = |id: StageId| frame.stages.stages.iter().position(|stage| stage.id == id).unwrap_or_else(|| panic!("no {} stage", id.name()));
-        let order = [StageId::StaticLighting, StageId::WaterCopy, StageId::Water, StageId::WaterDepth, StageId::Transparents].map(at);
+        let order = [StageId::StaticLighting, StageId::WaterCopy, StageId::WaterTessellation, StageId::Water, StageId::WaterDepth, StageId::Transparents].map(at);
         assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "the water's stages are out of order: {order:?}");
         assert!(frame.stages.targets.iter().any(|target| target.id == TargetId::Behind), "the scene copy has no target");
         dressed = true;

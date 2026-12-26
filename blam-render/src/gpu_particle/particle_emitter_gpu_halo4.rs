@@ -1,10 +1,13 @@
-//! Binding and submission shared by Halo 4 and H2A's native effect passes.
+//! Binding and submission of the effects that draw through the kit's own vertex
+//! stage, which reads their records from a buffer: Halo 4's and H2A's, and the
+//! light volumes, beams and contrails of Halo 3, ODST and Reach.
 
 use std::ops::Range;
 use std::sync::{Arc, LazyLock};
 
 use blam_shade::engine_constants::PassScope;
 use blam_shade::interface::{BlockLifetime, TextureKind, UniformBlock, UniformMember, ValueType};
+use blam_shade::shader_library::{PARTICLE_MODEL, STRIP_VERTICES, VertexType};
 use blam_sim::effects::effect_world::RunningPart;
 use blam_sim::effects::particles::shader::SpriteShader;
 use blam_sim::objects::object_placement::ObjectIndex;
@@ -15,9 +18,10 @@ use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 use blam_tags::math::real_math::Aabb;
 use blam_tags::render_method::GlobalSortLayer;
 
-use crate::effects::effect_feed::{EffectStage, EffectStageDraw, stage_with_effects};
+use crate::effects::effect_feed::{EffectStage, EffectStageDraw, EffectViewTerms, stage_with_effects};
 use crate::main::preview_load::LoadCx;
 use crate::rasterizer::rasterizer_dynamic_buffer::BindingWriter;
+use crate::rasterizer::rasterizer_states::{CullKey, PassState};
 use crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout;
 use crate::render::render_distortions::DISTORTION_ENTRY;
 use crate::render::render_frame_ids::StageId;
@@ -39,7 +43,7 @@ use crate::render_methods::gen3_material::Gen3Material;
 use crate::render_methods::material_build::{MaterialBuild, SurfaceInputs, guarded_result};
 use crate::render_methods::render_method_submit::{
     DrawContext, EntryFacts, EntryName, MaterialEntry, MaterialPasses, MaterialSort, MaterialTexture,
-    PassRef, Sharing, SortLayer, StorageData, VertexKind, next_revision,
+    Pass, PassRef, Sharing, SortLayer, StorageData, VertexKind, next_revision,
 };
 
 pub(crate) const PARTICLE_STATE: &str = "vs_particle_state_buffer";
@@ -59,15 +63,40 @@ pub(crate) enum NativeEffect {
     Particle { model: bool },
     Volume,
     Tracer,
+    /// Halo 3's, ODST's and Reach's, templates of their render methods.
+    LightVolume,
+    Beam,
+    Contrail,
 }
 
 impl NativeEffect {
     fn vertex(self) -> &'static str {
         match self {
             Self::Particle { model: false } => "particle",
-            Self::Particle { model: true } => "particle_model",
+            Self::Particle { model: true } => PARTICLE_MODEL,
             Self::Volume => "light_volume",
             Self::Tracer => "tracer",
+            Self::LightVolume => "light volume",
+            Self::Beam => "beam",
+            Self::Contrail => "contrail",
+        }
+    }
+
+    fn shader(self) -> ShaderEntry {
+        let method = |vertex| ShaderEntry::Effect { entry: "default", vertex };
+        match self {
+            Self::Particle { .. } | Self::Volume | Self::Tracer => ShaderEntry::Technique { name: "_default", vertex_from: Some(self.vertex()) },
+            Self::LightVolume => method(VertexType::LightVolume),
+            Self::Beam => method(VertexType::Beam),
+            Self::Contrail => method(VertexType::Contrail),
+        }
+    }
+
+    fn scope(self) -> PassScope {
+        match self {
+            Self::Particle { model: true } => PassScope::ParticleModel,
+            Self::Particle { model: false } | Self::Volume | Self::Tracer => PassScope::Surface,
+            Self::LightVolume | Self::Beam | Self::Contrail => PassScope::Screen,
         }
     }
 
@@ -76,6 +105,9 @@ impl NativeEffect {
             Self::Particle { .. } => PARTICLE_STATE,
             Self::Volume => VOLUME_STATE,
             Self::Tracer => TRACER_STATE,
+            Self::LightVolume => "vs_light_volume_profile_state_buffer",
+            Self::Beam => "vs_beam_profile_state_buffer",
+            Self::Contrail => "vs_contrail_profile_state_buffer",
         }
     }
 
@@ -85,6 +117,9 @@ impl NativeEffect {
             Self::Particle { model: true } => 1,
             Self::Volume => 2,
             Self::Tracer => 3,
+            Self::LightVolume => 4,
+            Self::Beam => 5,
+            Self::Contrail => 6,
         }
     }
 }
@@ -114,17 +149,26 @@ impl EffectRoute {
     }
 }
 
-static ENTRIES: LazyLock<[[[EntrySpec; 1]; 3]; 4]> = LazyLock::new(|| {
-    [NativeEffect::Particle { model: false }, NativeEffect::Particle { model: true }, NativeEffect::Volume, NativeEffect::Tracer].map(|effect| {
+static ENTRIES: LazyLock<[[[EntrySpec; 1]; 3]; 7]> = LazyLock::new(|| {
+    [
+        NativeEffect::Particle { model: false },
+        NativeEffect::Particle { model: true },
+        NativeEffect::Volume,
+        NativeEffect::Tracer,
+        NativeEffect::LightVolume,
+        NativeEffect::Beam,
+        NativeEffect::Contrail,
+    ]
+    .map(|effect| {
         [EffectRoute::Sorted, EffectRoute::Solid, EffectRoute::Distortion].map(|route| {
             [EntrySpec {
                 entry: route.entry(),
-                shader: ShaderEntry::Technique { name: "_default", vertex_from: Some(effect.vertex()) },
+                shader: effect.shader(),
                 vertex: VertexKind::World,
                 layout: placeholder_layout().id(),
                 when: |_| true,
                 state: StateRule::Effect,
-                scope: PassScope::Surface,
+                scope: effect.scope(),
             }]
         })
     })
@@ -220,19 +264,22 @@ fn write_rows(bytes: &mut [u8], member: &UniformMember, rows: &[[f32; 4]]) {
 
 /// The same shader material works for every running copy. The submitted
 /// owner, records and ranges come from the immutable packet for this view.
-struct NativeMaterial {
+pub(crate) struct NativeMaterial {
     revision: u64,
-    inner: Arc<Gen3Material>,
+    inner: Arc<dyn MaterialPasses>,
+    /// The inner material's pass in the state its draws have.
+    own: Option<PassRef>,
     binding: u32,
     constants: Option<DrawRows>,
 }
 
 impl NativeMaterial {
-    fn load(cx: &MaterialBuild<'_>, shader: &SpriteShader, kind: NativeEffect, route: EffectRoute, mut constants: NativeConstants, inputs: SurfaceInputs) -> Result<Self, String> {
+    fn load(cx: &MaterialBuild<'_>, shader: &SpriteShader, kind: NativeEffect, route: EffectRoute, mut constants: NativeConstants, inputs: SurfaceInputs, cull: CullKey) -> Result<Self, String> {
         let specs = &ENTRIES[kind.index()][route.index()];
         let inner = Gen3Material::new(cx, &shader.material, specs, LightKind::None, PrtKind::None, inputs)?;
-        let interface = inner.entry(route.entry(), VertexKind::World)
-            .and_then(|entry| entry.pass.interface.as_deref())
+        let base = inner.entry(route.entry(), VertexKind::World).map(|entry| entry.pass.clone())
+            .ok_or_else(|| format!("{} has no pass", kind.vertex()))?;
+        let interface = base.interface.as_deref()
             .ok_or_else(|| format!("{} has no shader interface", kind.vertex()))?;
         let binding = interface.buffers.iter().find(|buffer| buffer.name == kind.buffer())
             .ok_or_else(|| format!("{} does not read {}", kind.vertex(), kind.buffer()))?.binding;
@@ -240,15 +287,45 @@ impl NativeMaterial {
         constants.value("vs_alpha_blend_mode", blend);
         constants.value("ps_alpha_blend_mode", blend);
         constants.value("vs_hiddenFromCompilerNaN", [f32::NAN, 0.0, 0.0, f32::NAN]);
+        let own = match kind {
+            // They draw among the transparents, which hold the depth read only.
+            NativeEffect::LightVolume | NativeEffect::Beam | NativeEffect::Contrail => Some(Arc::new(Pass {
+                vertex: base.vertex.clone(),
+                fragment: base.fragment.clone(),
+                layout: base.layout,
+                interface: base.interface.clone(),
+                state: PassState { cull, depth_write: false, ..base.state.clone() },
+                rows: base.rows,
+            })),
+            NativeEffect::Particle { .. } | NativeEffect::Volume | NativeEffect::Tracer => None,
+        };
         let constants = interface.block(BlockLifetime::Draw).map(|block| DrawRows::of(block, constants));
-        Ok(Self { revision: next_revision(), inner, binding, constants })
+        Ok(Self { revision: next_revision(), inner, own, binding, constants })
+    }
+
+    /// `inner` drawn by `own`, whose vertex stage reads the frame's records at
+    /// `binding`.
+    pub fn over(cx: &MaterialBuild<'_>, inner: Arc<dyn MaterialPasses>, own: PassRef, binding: u32, constants: NativeConstants) -> Self {
+        cx.sink.stage(&own.vertex);
+        let block = own.interface.as_deref().and_then(|interface| interface.block(BlockLifetime::Draw));
+        let constants = block.map(|block| DrawRows::of(block, constants));
+        Self { revision: next_revision(), inner, own: Some(own), binding, constants }
+    }
+
+    /// The members its draws' rows go to.
+    #[cfg(test)]
+    pub fn row_names(&self) -> Vec<&str> {
+        self.constants.iter().flat_map(|rows| rows.draw.iter()).map(|(member, _)| member.name.as_str()).collect()
     }
 }
 
 impl MaterialPasses for NativeMaterial {
     fn revision(&self) -> u64 { self.revision }
 
-    fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> { self.inner.pass(entry, vertex) }
+    fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
+        let pass = self.inner.pass(entry, vertex)?;
+        Some(self.own.clone().unwrap_or(pass))
+    }
 
     fn facts(&self, entry: EntryName) -> EntryFacts {
         EntryFacts { sharing: Sharing::Draw, ..self.inner.facts(entry) }
@@ -276,15 +353,30 @@ impl MaterialPasses for NativeMaterial {
 
     fn images(&self, visit: &mut dyn FnMut(&MaterialTexture, TextureKind)) { self.inner.images(visit); }
 
-    fn passes(&self, visit: &mut dyn FnMut(EntryName, VertexKind, &PassRef)) { self.inner.passes(visit); }
+    fn passes(&self, visit: &mut dyn FnMut(EntryName, VertexKind, &PassRef)) {
+        self.inner.passes(&mut |entry, vertex, pass| visit(entry, vertex, self.own.as_ref().unwrap_or(pass)));
+    }
 }
 
 pub(crate) fn native_instance(
     cx: &LoadCx<'_>, sink: &mut SceneSink, shader: &SpriteShader, kind: NativeEffect,
     route: EffectRoute, constants: NativeConstants, inputs: SurfaceInputs,
 ) -> Result<u32, String> {
+    // Every pass of these games' effects shows both faces.
+    instance_of(cx, sink, |build| NativeMaterial::load(build, shader, kind, route, constants, inputs, CullKey::NONE))
+}
+
+/// A light volume, a beam or a contrail of Halo 3, ODST or Reach. They sort
+/// among the transparents and never distort.
+pub(crate) fn method_instance(
+    cx: &LoadCx<'_>, sink: &mut SceneSink, shader: &SpriteShader, kind: NativeEffect, cull: CullKey, constants: NativeConstants,
+) -> Result<u32, String> {
+    instance_of(cx, sink, |build| NativeMaterial::load(build, shader, kind, EffectRoute::Sorted, constants, SurfaceInputs::default(), cull))
+}
+
+pub(crate) fn instance_of(cx: &LoadCx<'_>, sink: &mut SceneSink, make: impl FnOnce(&MaterialBuild<'_>) -> Result<NativeMaterial, String>) -> Result<u32, String> {
     let build = cx.materials().map_err(|error| error.to_string())?;
-    let material = guarded_result(build.tags, None, || NativeMaterial::load(build, shader, kind, route, constants, inputs))?;
+    let material = guarded_result(build.tags, None, || make(build))?;
     let material = sink.material(MaterialEntry { passes: Arc::new(material), origin: None, wants_scope_camera: false });
     // Its real indices arrive with the frame, and only the kit's storage
     // fetch supplies the vertex. The scene's ordinary lists skip this slot.
@@ -306,14 +398,13 @@ pub(crate) fn sort_key(view: &View, layer: GlobalSortLayer, offset: f32, center:
     SortKey::new(view, &MaterialSort { layer, offset }, 0, center)
 }
 
-/// A carried strip fades with its object (H2A-A4); the model's two weights
-/// cross over during its LOD change. A hidden or absent owner emits nothing.
-pub(crate) fn owner_fade(cx: &FrameContext<'_>, owner: Option<ObjectIndex>) -> f32 {
-    let Some(owner) = owner else { return 1.0 };
-    if owner.at() >= cx.world.objects.len() || !cx.world.objects.row(owner).shown {
-        return 0.0;
-    }
-    cx.game.halo4().and_then(|view| view.objects.choice.get(owner.at())).map_or(1.0, |lod| (lod.near + lod.far).clamp(0.0, 1.0))
+/// Whether the object an effect part hangs on is there to carry it. How far
+/// away the object is does not matter: the games draw no part fainter for its
+/// object's level of detail, and drop none with it (Halo 4 Sapien 0x1409C4FE0,
+/// 0x1409BF380 and 0x1409BAC80; Halo 2 Anniversary 0x1409C3420, 0x1409BD920
+/// and 0x1409B9260).
+pub(crate) fn owner_shown(cx: &FrameContext<'_>, owner: Option<ObjectIndex>) -> bool {
+    owner.is_none_or(|owner| owner.at() < cx.world.objects.len() && cx.world.objects.row(owner).shown)
 }
 
 /// Whether its carrier shows and the view's PVS keeps it. The view's planes are
@@ -352,21 +443,36 @@ impl EffectBatch {
         }
     }
 
+    /// The point the last draw's key was made of, for a sort that splits by planes.
+    pub fn center_last(&mut self, center: [f32; 3]) {
+        if let Some(draw) = self.draws.last_mut() {
+            draw.particle.center = Some(center);
+        }
+    }
+
     pub fn stage(self, cx: &FrameContext<'_>, storage: StorageData) -> Option<Arc<EffectStage>> {
         if self.draws.is_empty() {
             return None;
         }
-        let terms = Arc::new(Halo4Game::effect_terms(cx));
-        Some(Arc::new(EffectStage::new(self.draws, self.indices, storage, terms, &cx.input.view)))
+        self.stage_with(storage, Arc::new(Halo4Game::effect_terms(cx)))
+    }
+
+    pub fn stage_with(self, storage: StorageData, terms: Arc<EffectViewTerms>) -> Option<Arc<EffectStage>> {
+        (!self.draws.is_empty()).then(|| Arc::new(EffectStage::new(self.draws, self.indices, storage, terms)))
     }
 
     /// Warm plans prepare draws without recording them. Every material can
     /// share one degenerate triangle and buffer; no live simulation is needed.
     pub fn warm_stage(cx: &FrameContext<'_>, instances: impl Iterator<Item = u32>) -> Option<Arc<EffectStage>> {
+        let (batch, storage) = Self::warm(instances);
+        batch.stage(cx, storage)
+    }
+
+    pub fn warm(instances: impl Iterator<Item = u32>) -> (Self, StorageData) {
         static STORAGE: LazyLock<StorageData> = LazyLock::new(|| storage_of(&[0u32; 32]));
         let mut draws: Vec<_> = instances.map(|instance| EffectStageDraw::new(instance, 0..3, None)).collect();
         draws.sort_unstable_by_key(|draw| draw.instance);
-        Self { draws, indices: vec![0; 3] }.stage(cx, STORAGE.clone())
+        (Self { draws, indices: vec![0; 3] }, STORAGE.clone())
     }
 
     pub fn push(self, cx: &FrameContext<'_>, out: &mut StageList<Halo4Game>, route: EffectRoute, storage: StorageData) {
@@ -405,13 +511,113 @@ pub(crate) fn model_indices(strips: u32, vertices: u32) -> impl Iterator<Item = 
     (0..strips).flat_map(move |strip| (0..triangles).flat_map(move |corner| [corner, corner + 1, corner + 2].map(|index| strip * vertices + index)))
 }
 
+/// Strips of which one side may be culled: every triangle winds as the first
+/// one of its strip does. A strip starts at a multiple of [`STRIP_VERTICES`].
+pub(crate) fn strip_indices(strips: u32, profiles: u32) -> impl Iterator<Item = u32> {
+    let triangles = (2 * profiles).saturating_sub(2);
+    (0..strips).flat_map(move |strip| {
+        (0..triangles).flat_map(move |at| {
+            let turned = at % 2;
+            [at + turned, at + 1 - turned, at + 2].map(|index| strip * STRIP_VERTICES + index)
+        })
+    })
+}
+
 pub(crate) fn storage_of<T: bytemuck::Pod>(records: &[T]) -> StorageData {
     StorageData::new(Arc::from(bytemuck::cast_slice(records)))
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use blam_shade::shader_library::{ShaderLibrary, ShaderLibraryConfig};
+    use blam_sim::effects::light_volumes::LightVolumeDefinition;
+    use blam_sim::effects::trail_world::TrailDefinition;
+    use blam_sim::tag_files::{Tags, test_kits::kit};
+    use blam_tags::game::GameId;
+
+    use crate::cache::texture_table::TextureTable;
+    use crate::gpu_particle::contrail_gpu::strip_constants;
+    use crate::gpu_particle::light_volume_gpu::volume_constants;
+    use crate::main::load_pool::RequestSink;
+    use crate::render::render_world::MaterialStores;
+    use crate::render_methods::material_build::PassStore;
+
+    /// A kit with the stores a load has.
+    pub(crate) struct Bench {
+        game: GameId,
+        pub tags: Tags,
+        stores: MaterialStores,
+    }
+
+    impl Bench {
+        pub fn of(game: GameId) -> Option<Self> {
+            let kit = kit(game)?;
+            let tags = kit.tags();
+            let stores = MaterialStores {
+                shaders: ShaderLibrary::new(ShaderLibraryConfig::default()),
+                passes: PassStore::default(),
+                textures: TextureTable::new(kit),
+                anisotropy_level: 1.0,
+                sink: RequestSink::none(),
+            };
+            Some(Self { game, tags, stores })
+        }
+
+        pub fn with<T>(&self, make: impl FnOnce(&MaterialBuild<'_>) -> T) -> T {
+            let session = self.stores.session(&self.tags);
+            make(&self.stores.build(self.game, &self.tags, &session))
+        }
+
+        fn strip(&self, group: [u8; 4], path: &str, kind: NativeEffect) -> NativeMaterial {
+            let trail = self.tags.runtime::<TrailDefinition>((&group, path), &()).unwrap_or_else(|error| panic!("{path}: {error}"));
+            let TrailDefinition::Strip(strip) = &*trail else { panic!("{path}: a strip") };
+            self.method(&strip.look.shader, kind, CullKey::BACK, strip_constants())
+        }
+
+        fn volume(&self, path: &str) -> NativeMaterial {
+            let volume = self.tags.runtime::<LightVolumeDefinition>((b"ltvl", path), &()).unwrap_or_else(|error| panic!("{path}: {error}"));
+            let LightVolumeDefinition::Later(volume) = &*volume else { panic!("{path}: a later volume") };
+            self.method(&volume.shader, NativeEffect::LightVolume, CullKey::NONE, volume_constants())
+        }
+
+        fn method(&self, shader: &SpriteShader, kind: NativeEffect, cull: CullKey, constants: NativeConstants) -> NativeMaterial {
+            self.with(|build| NativeMaterial::load(build, shader, kind, EffectRoute::Sorted, constants, SurfaceInputs::default(), cull))
+                .unwrap_or_else(|why| panic!("{}: {why}", kind.vertex()))
+        }
+    }
+
+    fn numbered(material: &NativeMaterial, names: &[&str]) {
+        let pass = material.pass(TRANSPARENT_ENTRY, VertexKind::World).expect("the sorted pass");
+        assert!(!pass.state.depth_write);
+        assert!(!pass.vertex.source().text().contains("gl_InstanceIndex"));
+        let rows = material.row_names();
+        for name in names {
+            assert!(rows.contains(name), "{name} is not among {rows:?}");
+        }
+    }
+
+    /// With `BLAM_TEST_H3EK` and `BLAM_TEST_HREK`: a beam, a contrail and a light
+    /// volume draw through their own render methods, which read the profiles'
+    /// rows and the state by the names we give them.
+    #[test]
+    fn kit_strips_and_volumes_draw_through_their_render_methods() {
+        if let Some(bench) = Bench::of(GameId::Halo3) {
+            let beam = bench.strip(*b"beam", r"objects\equipment\autoturret\fx\projectile", NativeEffect::Beam);
+            numbered(&beam, &["g_strip.m_row", "g_all_state.m_profile_type", "g_all_state.m_direction", "g_all_state.m_capped_length"]);
+            let volume = bench.volume(r"objects\characters\masterchief\fx\flashlight");
+            numbered(&volume, &["g_strip.m_row", "g_all_state.m_direction", "g_all_state.m_profile_distance", "g_all_state.m_num_profiles"]);
+        }
+        if let Some(bench) = Bench::of(GameId::HaloReach) {
+            let beam = bench.strip(*b"beam", r"objects\weapons\rifle\focus_rifle\fx\projectile_3p", NativeEffect::Beam);
+            numbered(&beam, &["g_strip.m_row", "g_all_state.m_direction", "g_all_state.m_floats.m__profile_type__ngon_sides__appearance_flags__offset"]);
+            let contrail = bench.strip(*b"cntl", r"cinematics\050lb_reunited\fx\missile_trail", NativeEffect::Contrail);
+            numbered(&contrail, &["g_strip.m_row", "g_all_state.m_profile_type", "g_all_state.m_num_profiles"]);
+            // `headlights` fades by the scene's depth.
+            let volume = bench.volume(r"objects\vehicles\human\civilian\cargo_truck\fx\headlights");
+            numbered(&volume, &["g_strip.m_row", "g_all_state.m_origin", "g_all_state.m_profile_distance", "depth_constants"]);
+        }
+    }
 
     #[test]
     fn the_native_patch_preserves_baked_uniforms_and_respects_row_stride() {
@@ -434,7 +640,7 @@ mod tests {
         use crate::effects::effect_feed::EffectViewTerms;
         use crate::render::render_stages::StageKind;
         let stages = |route: EffectRoute| {
-            let batch = EffectStage::new(Vec::new(), Vec::new(), storage_of(&[0u32; 4]), Arc::new(EffectViewTerms::default()), &View::default());
+            let batch = EffectStage::new(Vec::new(), Vec::new(), storage_of(&[0u32; 4]), Arc::new(EffectViewTerms::default()));
             let mut list = StageList::<Halo4Game>::new();
             route.push(&mut list, Arc::new(batch));
             list.finish()
@@ -452,6 +658,14 @@ mod tests {
         assert_eq!((solid[0].id, draw.order, draw.entry), (StageId::SolidParticles, DrawOrder::FrontToBack, SOLID));
         assert!(solid[0].depth_read_only);
         assert!(stages(EffectRoute::Distortion).is_empty());
+    }
+
+    #[test]
+    fn a_strips_triangles_share_its_winding() {
+        let indices: Vec<_> = strip_indices(2, 2).collect();
+        assert_eq!(indices, [0, 1, 2, 2, 1, 3, 256, 257, 258, 258, 257, 259]);
+        assert_eq!(strip_indices(1, 128).max(), Some(STRIP_VERTICES - 1));
+        assert_eq!(strip_indices(3, 0).count(), 0);
     }
 
     #[test]

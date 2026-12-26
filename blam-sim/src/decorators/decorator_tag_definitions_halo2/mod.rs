@@ -107,6 +107,8 @@ pub struct Permutation {
     /// Into the set's `shaders`.
     pub shader: Option<usize>,
     pub align_to_normal: bool,
+    /// A floating decal stands its sprite up its wall.
+    pub upright: bool,
     /// A model's index into the set's `models`; a quad's or decal's sequence
     /// of its base map.
     pub index: usize,

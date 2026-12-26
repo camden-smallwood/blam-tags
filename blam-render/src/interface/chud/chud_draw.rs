@@ -1,6 +1,7 @@
 //! A laid-out HUD turned into what the GPU draws: one quad per widget, with
 //! the shader, bitmap and colour and scalar inputs the game would give it.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -15,14 +16,17 @@ use blam_sim::interface::chud::hud_interfaces_halo1::CeLook;
 use blam_sim::interface::chud::new_hud_definitions_halo2::SpecialHudType;
 use blam_sim::render::render_blend_dx9::Dx9Blend;
 use blam_sim::render_methods::render_method_definitions_halo2::H2HudValues;
+use blam_shade::interface::TextureKind;
 use blam_tags::math::matrix_math::RealAffine2d;
 use blam_tags::math::{RealPoint2d, RealVector2d};
 use blam_tags::render_method::AlphaBlendMode;
 
 use super::chud_load::HudArt;
 use super::chud_shader_definitions::HudPass;
-use super::chud_shaders_halo1::{ce_blend, ce_constants, ce_shader_file};
+use super::chud_shaders_halo1::{PICTURE_SLOTS, ce_blend, ce_draw, ce_pass};
 use super::chud_shaders_halo2::{H2HudState, ShaderMap, h2_custom_colors};
+use crate::cache::texture_table::TextureTable;
+use crate::rasterizer::SamplerState;
 use crate::render_methods::render_method_submit::MaterialTexture;
 
 /// How a HUD draws its widgets.
@@ -31,13 +35,15 @@ pub enum Look {
     /// Through the kit's own HUD shaders, coloured and bent as in game.
     #[default]
     Game,
-    /// Each widget's bitmap as it is, flat, as Foundation shows them.
+    /// Each widget's bitmap as it is, flat, as Foundation shows them. No game
+    /// draws this, so its pass is ours
+    /// ([`BITMAPS_PASS`](super::chud_shader_definitions::BITMAPS_PASS)).
     Bitmaps,
 }
 
 /// How a quad blends over what is under it: a Reach, Halo 3 or ODST
 /// widget's `render_blend_mode` (the engine's [`AlphaBlendMode`]), or a
-/// Halo 2 pass's D3D9 blend, kept whole (equation, factors and constant).
+/// Halo 2 or CE pass's D3D9 blend, kept whole (equation, factors and constant).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Blend {
     Opaque,
@@ -62,7 +68,7 @@ impl std::hash::Hash for Blend {
 }
 
 impl Blend {
-    /// Laid over by its alpha: the Bitmaps look, CE's tints.
+    /// Laid over by its alpha: the Bitmaps look.
     pub const ALPHA: Self = Self::Gen3(AlphaBlendMode::AlphaBlend);
 
     /// A Halo 2 pass's `alpha-blend`, `None` where it draws opaque.
@@ -105,7 +111,11 @@ pub struct HudQuad {
     pub blend: Blend,
     /// A Halo 2 or CE pass's constants, by register.
     pub constants: Vec<(u32, [f32; 4])>,
-    /// A Halo 2 shader's own bitmaps, on the slots they sample from.
+    /// The rows of a CE pass's vertex registers that are the widget's own.
+    pub vertex_constants: Vec<(u32, [f32; 4])>,
+    /// The color a placed pass's vertices have: CE's tints, else white.
+    pub vertex_color: [f32; 4],
+    /// A Halo 2 or CE shader's own bitmaps, on the slots they sample from.
     pub maps: Option<Arc<[ShaderMap]>>,
     /// `no curvature (and on top)`: drawn flat.
     pub flat: bool,
@@ -437,6 +447,14 @@ impl HiddenLayers {
     }
 }
 
+/// The picture behind the HUD, which a scope's mask filters: the scene's one
+/// background color.
+fn picture_maps(background: [f32; 3]) -> Arc<[ShaderMap]> {
+    let [red, green, blue] = background.map(|channel| (channel.clamp(0.0, 1.0) * 255.0).round() as u8);
+    let picture = TextureTable::constant(TextureKind::D2, [red, green, blue, 255], SamplerState::LINEAR_CLAMP);
+    PICTURE_SLOTS.into_iter().map(|slot| ShaderMap { slot, texture: picture.clone(), address: None }).collect()
+}
+
 /// The scene `settings` ask for.
 pub fn build_scene(sources: &HudSources<'_>, settings: &SceneSettings<'_>) -> HudScene {
     let HudSources { hud, globals, art } = *sources;
@@ -487,7 +505,7 @@ pub fn build_scene(sources: &HudSources<'_>, settings: &SceneSettings<'_>) -> Hu
     let mut quads = Vec::with_capacity(laid_out.len());
     let no_render = Render::default();
     let h2_state = H2HudState::preview(elite, values);
-    for quad in laid_out {
+    for mut quad in laid_out {
         let key = (quad.collection, quad.widget);
         let widget = &hud.collections[quad.collection].widgets[quad.widget];
         let render = widget.base.render.as_ref().unwrap_or(&no_render);
@@ -496,13 +514,30 @@ pub fn build_scene(sources: &HudSources<'_>, settings: &SceneSettings<'_>) -> Hu
         let shader = match h2 {
             Some(shading) => Some((shading.key.clone(), shading.pass.clone())),
             None => ce
-                .map(ce_shader_file)
-                .or_else(|| globals.shader_file(render))
-                .and_then(|file| Some((file.to_owned(), art.passes.get(file)?.draw.as_ref().ok()?.clone()))),
+                .map(|look| ce_pass(look, values, states))
+                .or_else(|| globals.shader_file(render).map(Cow::Borrowed))
+                .and_then(|file| {
+                    let pass = art.passes.get(&*file)?.draw.as_ref().ok()?.clone();
+                    Some((file.into_owned(), pass))
+                }),
         };
-        // Halo 2 and CE can show the widget's bitmap when a shader is absent.
-        let unshaded = globals.shader_files.is_empty();
-        if look == Look::Game && ((shader.is_none() && !unshaded) || art.h2_screen_readers.contains(&key)) {
+        // CE's overlays blend bitmaps of their own over a sprite that is a
+        // widget already, so the bare look has nothing to add for them.
+        let ce_maps = match ce {
+            Some(CeLook::Multitexture(overlay)) => match art.ce_maps.get(&key) {
+                Some(maps) if look == Look::Game => {
+                    quad.transform.position = quad.transform.position + overlay.quad_offset(values, states);
+                    Some(Arc::clone(maps))
+                }
+                _ => continue,
+            },
+            Some(CeLook::ScopeMask(_)) if look == Look::Game => Some(picture_maps(background)),
+            _ => None,
+        };
+        // Nothing draws without its shader. Halo 2 leaves out a widget that
+        // names none too (Sapien `0x86637E` for bitmaps, `0x867014` for text);
+        // one that can't be made is in [`HudArt::problems`].
+        if look == Look::Game && (shader.is_none() || art.h2_screen_readers.contains(&key)) {
             continue;
         }
         let art_image = image_of(&key);
@@ -525,25 +560,22 @@ pub fn build_scene(sources: &HudSources<'_>, settings: &SceneSettings<'_>) -> Hu
         let layers = if shield_meter { h2_state.shield_layers().count() as u8 } else { 1 };
         let blend = match (h2, ce) {
             (Some(shading), _) if look == Look::Game => Blend::of_h2(shading.blend),
-            (None, Some(ce)) if look == Look::Game && shader.is_some() => ce_blend(ce),
-            _ if look == Look::Bitmaps || unshaded => Blend::ALPHA,
+            (None, Some(ce)) if look == Look::Game => ce_blend(ce),
+            _ if look == Look::Bitmaps => Blend::ALPHA,
             _ => Blend::of(&render.blend),
         };
         for layer in 0..layers {
             let inputs = if shield_meter { h2_state.shield_inputs(layer) } else { values.of(&widget.base) };
-            let constants = match (h2, ce) {
+            let (constants, vertex_constants, vertex_color) = match (h2, ce) {
                 (Some(shading), _) if look == Look::Game => {
                     let hud = H2HudValues { fade: quad.alpha, colors: h2_custom_colors(special, layer, &h2_state) };
-                    shading.constants(shader_seconds, &hud, inputs, values)
+                    (shading.constants(shader_seconds, &hud, inputs, values), Vec::new(), [1.0; 4])
                 }
                 (None, Some(ce)) if look == Look::Game => {
-                    let value = match ce {
-                        CeLook::Meter { input, .. } => values.get(input),
-                        CeLook::Tint(_) => 0.0,
-                    };
-                    ce_constants(ce, value, quad.alpha)
+                    let draw = ce_draw(ce, values, states, quad.alpha);
+                    (draw.constants, draw.vertex_constants, draw.vertex_color)
                 }
-                _ => Vec::new(),
+                _ => (Vec::new(), Vec::new(), [1.0; 4]),
             };
             quads.push(HudQuad {
                 collection: quad.collection,
@@ -563,7 +595,9 @@ pub fn build_scene(sources: &HudSources<'_>, settings: &SceneSettings<'_>) -> Hu
                 ),
                 blend,
                 constants,
-                maps: h2.filter(|shading| !shading.maps.is_empty()).map(|shading| Arc::clone(&shading.maps)),
+                vertex_constants,
+                vertex_color,
+                maps: h2.filter(|shading| !shading.maps.is_empty()).map(|shading| Arc::clone(&shading.maps)).or_else(|| ce_maps.clone()),
                 flat: widget.base.flat || !curved,
                 wraps: quad.texture.is_some(),
                 extend: quad.extend,

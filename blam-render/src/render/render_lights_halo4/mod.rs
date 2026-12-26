@@ -21,12 +21,14 @@ use blam_sim::effects::effect_world::{EffectWorld, PartKey};
 use blam_sim::effects::effects::started::RunId;
 use blam_sim::objects::light_definitions::{LightDefinition, LitLight};
 use blam_sim::objects::light_locations::{LightListing, LightPartition};
+use blam_sim::objects::light_priority::LightPriority;
 use blam_sim::objects::light_world::{LightWorld, RunningLight};
 use blam_sim::objects::object_lights_halo4::H4LightDefinition;
 use blam_sim::objects::object_placement::ObjectIndex;
-use blam_sim::render::rasterizer_performance_throttles::{BudgetRules, BudgetState, DistanceRange};
+use blam_sim::render::rasterizer_performance_throttles::{BudgetRules, BudgetState, DistanceRange, LevelThrottles};
 use blam_sim::render::render_lights::LightChoiceRules;
 use blam_sim::render::render_lights_halo4::{H4LevelLight, attached_light, gobo_aspect};
+use blam_sim::render::render_view::View;
 use blam_sim::render_methods::render_method_forms::DefaultImage;
 use blam_sim::structures::cluster_partitions::engine_point;
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
@@ -52,8 +54,35 @@ pub mod light_programs;
 pub mod screen;
 pub mod shadows;
 
-/// The list walked by `0x140C5E6A0` holds at most this many lights.
-const DRAW_LIST_LIMIT: usize = 500;
+/// How many lights a view draws, each after its fade. The game's list
+/// (`0x140C5E6A0`) has room for 500 (`0x140C5E240`).
+const DRAW_LIST_LIMIT: usize = 1024;
+
+/// The level's throttle of one kind of light.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LightLimit {
+    count: usize,
+    /// `... light fade distance scale`: 1 where the tag's is not above 0
+    /// (`0x140C5BCB0`).
+    fade_scale: f32,
+}
+
+impl LightLimit {
+    fn screen(throttles: Option<&LevelThrottles>) -> Self {
+        throttles.map_or(Self::PREVIEW, |throttles| Self::new(throttles.screen_lights, throttles.set.screen_light_fade_scale))
+    }
+
+    fn forward(throttles: Option<&LevelThrottles>) -> Self {
+        throttles.map_or(Self::PREVIEW, |throttles| Self::new(throttles.forward_lights, throttles.set.forward_light_fade_scale))
+    }
+
+    /// Of an object by itself.
+    const PREVIEW: Self = Self { count: 20, fade_scale: 1.0 };
+
+    fn new(count: usize, fade_scale: Option<f32>) -> Self {
+        Self { count, fade_scale: fade_scale.filter(|scale| *scale > 0.0).unwrap_or(1.0) }
+    }
+}
 
 // ------------------------------------------------------------- the gobos
 
@@ -134,7 +163,7 @@ struct LightList {
 /// events that have not started yet (H4 `0x14064E970`, H2A `0x14064C850`).
 struct EffectLightCap {
     limit: Option<usize>,
-    /// Effect lights submitted in the last frame with a view.
+    /// Effect lights submitted by the last view drawn ([`counting_eye`]).
     submitted: usize,
     blocked: BTreeMap<RunId, bool>,
 }
@@ -154,6 +183,13 @@ impl EffectLightCap {
     fn blocks(&self, run: RunId) -> bool {
         self.blocked.get(&run).copied().unwrap_or(false)
     }
+}
+
+/// The view whose effect lights an effect made next is judged by. Every view
+/// starts the count over before it submits (H4 `0x140C70BDC`, H2A
+/// `0x140C6F29C`), so the last one drawn leaves its own.
+fn counting_eye(views: &[View]) -> Option<[f32; 3]> {
+    views.last().map(|view| view.position)
 }
 
 /// A light of the level's lighting infos.
@@ -180,9 +216,10 @@ struct AttachedRow {
 struct Shining {
     volume: LightVolume,
     owner: Option<ObjectIndex>,
-    level_fade: Option<DistanceRange>,
     fade: DistanceRange,
     cheap: Option<PartKey>,
+    /// Its priority and sphere, where a view leaves it out for being small.
+    size: Option<(LightPriority, BoundingSphere)>,
 }
 
 /// A light as it is now.
@@ -262,10 +299,10 @@ impl LightList {
 
     /// The lights as they are at `seconds`. `take` keeps one that gives light
     /// under the next place, 0 the first, and answers with what it reaches.
-    fn step(&mut self, seconds: f64, eye: Option<[f32; 3]>, effects: &EffectWorld, take: &mut dyn FnMut(LightNow<'_>) -> Option<LightVolume>) {
+    fn step(&mut self, seconds: f64, views: &[View], effects: &EffectWorld, take: &mut dyn FnMut(LightNow<'_>) -> Option<LightVolume>) {
         self.relist(effects);
         self.effect_light_cap.admit_new_runs(effects.started.iter().map(|run| run.id));
-        let count_eye = self.effect_light_cap.limit.and(eye);
+        let count_eye = self.effect_light_cap.limit.and(counting_eye(views));
         let mut submitted = 0;
         self.places.clear();
         self.unlisted.clear();
@@ -277,9 +314,9 @@ impl LightList {
                 self.shining.push(Shining {
                     volume,
                     owner: None,
-                    level_fade: Some(DistanceRange { start: row.light.fade_start, end: row.light.cut }),
                     fade: camera_fade(light.definition.camera_fade),
                     cheap: None,
+                    size: None,
                 });
                 self.shining.len() as u32 - 1
             });
@@ -307,9 +344,9 @@ impl LightList {
                 self.shining.push(Shining {
                     volume,
                     owner: running.object,
-                    level_fade: None,
                     fade: row.fade,
                     cheap: running.cheap.then_some(row.key),
+                    size: size_of(running).filter(|_| !row.unlisted),
                 });
                 Some(self.shining.len() as u32 - 1)
             });
@@ -325,7 +362,7 @@ impl LightList {
 
     /// The places of the lights that a view collects: those of the clusters it
     /// sees, in the order the walk comes to them, then those in none.
-    fn collect(&self, visible: Option<&VisibleLevel>) -> Vec<u32> {
+    fn collect(&self, visible: Option<&VisibleLevel>, view: &View) -> Vec<u32> {
         if !self.in_level {
             return (0..self.shining.len() as u32).take(DRAW_LIST_LIMIT).collect();
         }
@@ -339,12 +376,13 @@ impl LightList {
             None => self.partition.collect(&visible.clusters, &|_, _| true, &mut numbers),
         }
         let listed = numbers.into_iter().filter_map(|number| self.places.get(number as usize).copied().flatten());
-        listed.chain(self.unlisted.iter().copied()).take(DRAW_LIST_LIMIT).collect()
+        let large = |place: &u32| self.shining.get(*place as usize).is_some_and(|light| is_large_enough(light.size.as_ref(), view));
+        listed.filter(large).chain(self.unlisted.iter().copied()).collect()
     }
 
     /// What a view draws of the lights: place, brightness and pixels, in the
     /// list's order. `limit`: the level's throttle.
-    fn choose(&self, cx: &ViewContext<'_>, limit: usize, scale: &mut BudgetState, draws: impl Fn(u32) -> bool) -> Vec<(u32, f32, LightBounds)> {
+    fn choose(&self, cx: &ViewContext<'_>, limit: LightLimit, scale: &mut BudgetState, draws: impl Fn(u32) -> bool) -> Vec<(u32, f32, LightBounds)> {
         if cx.input.studio.as_ref().is_some_and(|studio| !studio.switches.lights) {
             return Vec::new();
         }
@@ -355,18 +393,15 @@ impl LightList {
             let light = self.shining.get(place as usize)?;
             Some(LightCandidate { light: place, volume: light.volume, fade: light.fade, priority: 0.0, owner: light.owner, near_fade: if light.cheap.is_some() { SMALLEST_NEAR_FADE } else { 0.0 } })
         };
-        let candidates: Vec<LightCandidate> = self.collect(cx.visible).into_iter().filter_map(candidate).collect();
-        // Each light of the level has a cut of its own.
-        let rules = LightChoiceRules { budget: self.rules.budget.map(|budget| BudgetRules { limit, ..budget }), cut: None, ..self.rules };
-        choose_lights_with(&candidates, cx, &rules, scale, |place, distance| {
-            let light = &self.shining[place as usize];
-            if let Some(key) = light.cheap {
-                return cx.sim.effects.lights.camera_fade(key, distance);
-            }
-            // Only structure lighting instances take the tag's fade pair
-            // (`0x1412FBEB0`, Halo 2 Anniversary `0x1412FAA30`).
-            light.level_fade.map_or(1.0, |fade| placed_fade(fade, distance))
-        })
+        let candidates: Vec<LightCandidate> = self.collect(cx.visible, &cx.input.view).into_iter().filter_map(candidate).collect();
+        // No light of the level is cut by its distance (Sapien `0x1412FBEB0`).
+        let budget = self.rules.budget.map(|budget| BudgetRules { limit: limit.count, ..budget });
+        let rules = LightChoiceRules { budget, cut: None, fade_scale: limit.fade_scale, ..self.rules };
+        let mut chosen = choose_lights_with(&candidates, cx, &rules, scale, |place, distance| {
+            self.shining[place as usize].cheap.map_or(1.0, |key| cx.sim.effects.lights.camera_fade(key, distance))
+        });
+        chosen.truncate(DRAW_LIST_LIMIT);
+        chosen
     }
 
     /// After an edit: the objects' lights may be others under the same numbers.
@@ -374,6 +409,19 @@ impl LightList {
         self.revision = None;
         self.attached.clear();
     }
+}
+
+fn size_of(light: &RunningLight) -> Option<(LightPriority, BoundingSphere)> {
+    let priority = light.policy.priority.filter(|_| !light.policy.never_priority_cull)?;
+    Some((priority, light.search.bounds))
+}
+
+/// A light datum of a `light` tag is not collected once the share of the view
+/// that it fills leaves it no weight, unless its tag says `never priority cull`
+/// (Halo 4 Sapien `0x1412FA0B0`, asked by `0x140B46A20`; Halo 2 Anniversary
+/// `0x1412F8C30`, `0x140B4B120`).
+fn is_large_enough(size: Option<&(LightPriority, BoundingSphere)>, view: &View) -> bool {
+    size.is_none_or(|(priority, sphere)| priority.weight(distance(view.position, sphere.center) * view.fov_scale, sphere.radius) > 0.0)
 }
 
 /// Both games skip the `gldf` attachment group only (H4 `0x140C9B000`,
@@ -402,10 +450,6 @@ fn camera_fade((start, end): (f32, f32)) -> DistanceRange {
     if end > 0.0 { DistanceRange { start: start.min(end), end } } else { DistanceRange::default() }
 }
 
-fn placed_fade(fade: DistanceRange, distance: f32) -> f32 {
-    if distance < fade.end { fade.alpha(distance) } else { 0.0 }
-}
-
 fn halo4_light(definition: &LightDefinition) -> Option<&H4LightDefinition> {
     match definition {
         LightDefinition::Halo4(light) => Some(light),
@@ -424,11 +468,19 @@ fn definition_of<'a>(light: &RunningLight, lights: &'a LightWorld) -> Option<&'a
     halo4_light(lights.definition(light.key)?)
 }
 
-/// `light` as it shines now; `None` while it is dark, and for one that only the
-/// eyes of the unit it is on would see.
+/// `light` as it shines now; `None` while it is dark, for one that only the
+/// eyes of the unit it is on would see, and for one of a cinematic
+/// (`0x140C5C520` skips a `Cinema Only` datum while none plays; what an effect
+/// makes never comes there).
 fn attached_now(light: &RunningLight, lights: &LightWorld) -> Option<Halo4DynamicLight> {
     let Some(LitLight::Halo4(lit)) = &light.lit else { return None };
-    (!light.policy.first_person_only).then(|| attached_light(lit, definition_of(light, lights)))
+    let definition = definition_of(light, lights);
+    let cinema_only = definition.is_some_and(|definition| definition.cinema_only);
+    (!light.policy.first_person_only && !waits_for_a_cinematic(cinema_only, light.made_by_effect)).then(|| attached_light(lit, definition))
+}
+
+fn waits_for_a_cinematic(cinema_only: bool, made_by_effect: bool) -> bool {
+    cinema_only && !made_by_effect
 }
 
 /// Whether one of the volumes through which the `at`th cluster of the walk is
@@ -467,6 +519,8 @@ fn view_exposure(cx: &FrameContext<'_>, view: &Halo4View) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    use blam_tags::game::GameId;
+
     use super::*;
 
     #[test]
@@ -501,6 +555,13 @@ mod tests {
     }
 
     #[test]
+    fn the_last_view_drawn_leaves_its_count_of_effect_lights() {
+        let at = |x: f32| View { position: [x, 0.0, 0.0], ..View::default() };
+        assert_eq!(counting_eye(&[at(1.0), at(2.0)]), Some([2.0, 0.0, 0.0]));
+        assert_eq!(counting_eye(&[]), None, "nothing drawn: the count stays");
+    }
+
+    #[test]
     fn missing_or_nonpositive_effect_cap_does_not_block_new_runs() {
         for limit in [None, Some(0), Some(-1)] {
             let mut cap = EffectLightCap::new(limit);
@@ -510,12 +571,39 @@ mod tests {
         }
     }
 
+    /// Radius 1 has weight up to 8 1/3 units away; a tag that says `never
+    /// priority cull`, a level's light and an effect's have no size to go by.
     #[test]
-    fn the_placed_light_fade_starts_at_200_and_cuts_at_255() {
-        let default = DistanceRange { start: 200.0, end: 255.0 };
-        assert_eq!([199.0, 200.0, 227.5, 255.0, 260.0].map(|distance| placed_fade(default, distance)), [1.0, 1.0, 0.5, 0.0, 0.0]);
-        let hard = DistanceRange { start: 40.0, end: 40.0 };
-        assert_eq!(placed_fade(hard, 40.0), 0.0);
+    fn a_small_attached_light_is_not_collected() {
+        let size = (LightPriority::of(GameId::Halo4, "", "", ""), BoundingSphere { center: [0.0; 3], radius: 1.0 });
+        let at = |x: f32, fov_scale: f32| View { position: [x, 0.0, 0.0], fov_scale, ..View::default() };
+        assert!(is_large_enough(Some(&size), &at(8.0, 1.0)));
+        assert!(!is_large_enough(Some(&size), &at(8.5, 1.0)));
+        assert!(is_large_enough(Some(&size), &at(8.5, 0.785)), "the view's scale counts");
+        assert!(is_large_enough(None, &at(1000.0, 1.0)));
+    }
+
+    #[test]
+    fn a_light_of_a_cinematic_is_left_out_unless_an_effect_made_it() {
+        assert!(waits_for_a_cinematic(true, false));
+        assert!(!waits_for_a_cinematic(true, true));
+        assert!(!waits_for_a_cinematic(false, false));
+    }
+
+    /// A full collection refuses the lights in clusters alone; an effect's light
+    /// is on the draw list all the same.
+    #[test]
+    fn a_throttle_without_a_fade_scale_scales_by_one() {
+        let mut throttles = LevelThrottles { screen_lights: 7, forward_lights: 3, ..LevelThrottles::default() };
+        assert_eq!(LightLimit::screen(Some(&throttles)), LightLimit { count: 7, fade_scale: 1.0 });
+        throttles.set.screen_light_fade_scale = Some(0.0);
+        throttles.set.forward_light_fade_scale = Some(0.5);
+        assert_eq!(LightLimit::screen(Some(&throttles)).fade_scale, 1.0);
+        assert_eq!(LightLimit::forward(Some(&throttles)), LightLimit { count: 3, fade_scale: 0.5 });
+    }
+
+    #[test]
+    fn an_end_of_0_never_fades() {
         assert_eq!(camera_fade((0.0, 0.0)).alpha(260.0), 1.0);
     }
 

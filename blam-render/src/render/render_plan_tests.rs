@@ -650,6 +650,27 @@ fn a_draw_that_tests_its_fade_takes_its_level_and_skips_byte_zero() {
     assert_eq!(drawn(PassState::opaque(), false), [0, 1, 2, 3, 4].map(|slot| (slot, None)), "no other draw is dropped by its fade");
 }
 
+/// What a scope shows in green has a bit more in the stencil, whole or fading,
+/// but only where the stage marks objects at all.
+#[test]
+fn a_scope_target_marks_its_pixels() {
+    let target = DrawableTags::OBJECT.union(DrawableTags::SCOPE_TARGET);
+    let drawn = |game, mode: StencilMode, reference| {
+        let rows = vec![tagged(DrawableTags::OBJECT, 0, 4.0), tagged(target, 0, 4.0)];
+        let state = PassState { stencil: mode.key(), ..PassState::opaque() };
+        let level = Level::new(game, [material(state)], vec![mesh(0, PartKind::Opaque)], rows);
+        let stage = StageDesc { stencil_reference: reference, ..described(stage(DrawOrder::StateSorted)) };
+        let plan = level.plan(vec![stage], visible([(0, 1.0), (1, 1.0)]));
+        // `None` is the stage's own.
+        references(&plan, 0).into_iter().map(|(slot, own)| (slot, own.unwrap_or(reference))).collect::<Vec<_>>()
+    };
+    assert_eq!(drawn(GameId::Halo3, StencilMode::Halo3, 0x20), [(0, 0x3F), (1, 0x7F)]);
+    assert_eq!(drawn(GameId::Halo3, StencilMode::Halo3, 0), [(0, 0x1F), (1, 0x1F)], "the stage marks nothing");
+    let odst = StencilMode::Odst(OdstStencilMode::ObjectNoStipple);
+    assert_eq!(drawn(GameId::Halo3Odst, odst, 0x20), [(0, 0x20), (1, 0x60)]);
+    assert_eq!(drawn(GameId::HaloReach, StencilMode::Reach(16), 0xA4), [(0, 0xA4), (1, 0xE4)], "the single pass");
+}
+
 /// A Halo 4 or H2AMP object dissolves in every pass that draws it in mode 16; a
 /// placed instance beside it draws whole unless the stage lists its byte.
 #[test]
@@ -936,7 +957,6 @@ fn two_live_effect_ranges_on_one_instance_sort_independently_of_the_mesh() {
         vec![10, 11, 12, 20, 21, 22],
         StorageData::new(Arc::from([0u8; 4])),
         Arc::default(),
-        &view,
     );
     let original = effect.indices.as_ptr();
     let stage = described(DrawStage { effects: vec![Arc::new(effect)], ..stage(DrawOrder::BackToFront) });
@@ -1080,7 +1100,7 @@ fn a_kept_stage_asks_its_particles_as_the_stage_it_copies() {
     let particle = material_of(vec![(TRANSPARENT_ENTRY, pass(PassState::blended(multiply), "particle"))]);
     let effect = Instance { parts: PartChoice::None, ..place(1, 1.0) };
     let level = Level::new(GameId::Halo3, [glass(), particle], vec![mesh(0, PartKind::Transparent), mesh(1, PartKind::Transparent)], vec![place(0, 4.0), effect]);
-    let batch = EffectStage::new(vec![EffectStageDraw::new(1, 0..3, None)], vec![0, 1, 2], StorageData::new(Arc::from([0u8; 4])), Arc::default(), &ahead());
+    let batch = EffectStage::new(vec![EffectStageDraw::new(1, 0..3, None)], vec![0, 1, 2], StorageData::new(Arc::from([0u8; 4])), Arc::default());
     let sorted = described(DrawStage { effects: vec![Arc::new(batch)], ..stage(DrawOrder::BackToFront) });
     let kept = StageDesc {
         id: StageId::BackdropKept,

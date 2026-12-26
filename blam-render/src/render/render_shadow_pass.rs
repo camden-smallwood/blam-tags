@@ -10,27 +10,20 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use blam_shade::engine_constants::DRAW_WGSL;
-use blam_shade::interface::TextureKind;
-use blam_shade::stage::ShaderStage;
-use blam_shade::uniform_writer::UniformValue;
-use blam_sim::animations::animation_pose::WeightRule;
 use blam_sim::objects::object_placement::ObjectIndex;
 use blam_sim::objects::object_states::{ObjectLight, ObjectStates};
 use blam_sim::render::render_lightmap_shadows::{ShadowBox, caster_box_for};
-use blam_sim::render::render_view::{Mat4, View, invert};
+use blam_sim::render::render_view::{Mat4, View};
 use blam_tags::game::GameId;
 use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 use blam_tags::math::real_math::{Aabb, BoundingSphere, SphereTest, sphere_test};
 
 use crate::main::preview_load::LoadCx;
-use crate::rasterizer::rasterizer_states::{BlendKey, CullKey, DepthBiasKey, PassState, VertexLayoutId};
-use crate::rasterizer::rasterizer_vertex_definitions::{location, position_layout};
-use crate::rasterizer::rasterizer_wgsl::{TO_CLIP_WGSL, WORLD_AT_WGSL};
+use crate::rasterizer::rasterizer_states::{BlendKey, CompareKey, CullKey, DepthBiasKey, PassState, VertexLayoutId};
+use crate::rasterizer::rasterizer_vertex_definitions::location;
 use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_game_frame::{FrameContext, StageList};
 use crate::render::render_instance::{DrawableTags, Instance, InstanceLighting, InstanceTable, PartChoice, PickId};
@@ -40,20 +33,19 @@ use crate::render::render_picking::Picked;
 use crate::render::render_scene_patch::EditReport;
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_stages::{
-    ClearValues, DrawOverrides, DrawStage, OverrideValue, PassFilter, Select, StageDesc, StageParts, StageView, TargetRef, TargetSet,
+    ClearValues, DrawOverrides, DrawStage, PassFilter, Select, StageDesc, StageParts, StageView, TargetRef, TargetSet,
 };
 use crate::render::render_studio::studio_light_direction;
-use crate::render::render_view_features::{FeatureGame, view_exposures};
+use crate::render::render_view_features::FeatureGame;
 use crate::render::render_visibility::VisibleSet;
 use crate::render::render_volume_meshes::prism_mesh;
 use crate::render::render_world::{WorldKind, WorldRef};
 use crate::render::views::render_view_frame::ViewInput;
 use crate::render_methods::engine_rows::{LitBy, lit_by};
-use crate::render_methods::render_method_submit::{DrawContext, EntryName, MaterialEntry, MaterialId};
+use crate::render_methods::render_method_submit::{EntryName, MaterialEntry, MaterialId};
 use crate::render_methods::shader_pass::ShaderPass;
 
-/// A caster's depth: its material's own pass for a part with holes, else the
-/// one all solid casters share.
+/// A caster's depth ([`CasterShape`]).
 pub const SHADOW_GENERATE: EntryName = EntryName("halo3_shadow_generate");
 /// A map laid over the picture.
 pub const SHADOW_APPLY: EntryName = EntryName("halo3_shadow_apply");
@@ -85,11 +77,21 @@ pub struct CasterSet {
 /// Which parts of an instance cast, and how.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CasterShape {
-    /// By its place alone: all solid parts share one pass.
+    /// By its place alone: Halo 2's solid parts, which share the kit's
+    /// `shadow_generate` ([`CasterSet::load_with_solids`]).
     Solid,
-    /// By the material's own [`SHADOW_GENERATE`]: its alpha test, its sway, its
-    /// skinning.
+    /// By the material's own [`SHADOW_GENERATE`]: its vertex stage, and its
+    /// alpha test if it has holes.
     Cutout,
+}
+
+/// Whether `material` has a caster's pass of its own. The later games draw each
+/// part into a map with its shader's `shadow_generate` and leave out one whose
+/// shader has none (ODST Sapien `0x1408A6D29`).
+pub(crate) fn casts_itself(material: &MaterialEntry) -> bool {
+    let mut own = false;
+    material.passes.passes(&mut |entry, _, _| own |= entry == SHADOW_GENERATE);
+    own
 }
 
 /// The game's answer for one part. `layer`: the tags of the instance. `None`: it
@@ -150,20 +152,26 @@ impl CasterSet {
     ///
     /// A second call for the same world takes over the stand-ins of the first.
     pub fn load(cx: &LoadCx<'_>, sink: &mut SceneSink, rules: &dyn CasterRules, structure: bool) -> Self {
-        Self::load_with_solids(cx, sink, rules, structure, |desc| {
-            solid_caster_pass(cx.game, desc.layout_id(), is_posed(desc)).build()
-        })
+        Self::load_with(cx, sink, rules, structure, None)
     }
 
+    /// [`Self::load`] for rules that say [`CasterShape::Solid`]: `solid` makes
+    /// the pass of those parts for a mesh.
     pub(crate) fn load_with_solids(
         cx: &LoadCx<'_>, sink: &mut SceneSink, rules: &dyn CasterRules, structure: bool,
         mut solid: impl FnMut(&MeshDesc) -> Result<Arc<ShaderPass>, String>,
+    ) -> Self {
+        Self::load_with(cx, sink, rules, structure, Some(&mut solid))
+    }
+
+    fn load_with<'a>(
+        cx: &LoadCx<'_>, sink: &mut SceneSink, rules: &'a dyn CasterRules, structure: bool, solid: Option<&'a mut SolidPass<'a>>,
     ) -> Self {
         let instances = &sink.scene.instances;
         let there: HashMap<u32, u32> =
             (0..).zip(instances).map(|(slot, row)| (source_of(row, slot), slot)).filter(|(source, slot)| source != slot).collect();
         let sources = instances.len() as u32;
-        let mut made = StandIns::new(rules, &mut solid, None);
+        let mut made = StandIns::new(rules, solid, None);
         let mut set = Self { by_object: vec![Vec::new(); cx.states.len()], families: vec![Vec::new(); cx.states.len()], cells: Vec::new() };
         let mut grid: BTreeMap<[i32; 3], Vec<(u32, BoundingSphere)>> = BTreeMap::new();
         for source in 0..sources {
@@ -326,11 +334,15 @@ impl Cell {
     }
 }
 
+/// Makes the pass of the solid casters of a mesh.
+type SolidPass<'a> = dyn FnMut(&MeshDesc) -> Result<Arc<ShaderPass>, String> + 'a;
+
 /// What makes stand-ins: over the load, or over the rows an edit adds
 /// ([`EditStandIns`]).
 struct StandIns<'a> {
     rules: &'a dyn CasterRules,
-    solid: &'a mut dyn FnMut(&MeshDesc) -> Result<Arc<ShaderPass>, String>,
+    /// `None`: the rules know no solid casters.
+    solid: Option<&'a mut SolidPass<'a>>,
     /// The world's meshes and materials, below the sink's numbers; `None` over
     /// the load, whose sink holds them all.
     existing: Option<(&'a [MeshEntry], &'a [MaterialEntry])>,
@@ -345,7 +357,7 @@ struct StandIns<'a> {
 
 impl<'a> StandIns<'a> {
     fn new(
-        rules: &'a dyn CasterRules, solid: &'a mut dyn FnMut(&MeshDesc) -> Result<Arc<ShaderPass>, String>,
+        rules: &'a dyn CasterRules, solid: Option<&'a mut SolidPass<'a>>,
         existing: Option<(&'a [MeshEntry], &'a [MaterialEntry])>,
     ) -> Self {
         Self { rules, solid, existing, meshes: HashMap::new(), solids: HashMap::new(), notes: Vec::new() }
@@ -418,7 +430,8 @@ impl<'a> StandIns<'a> {
         if let Some(known) = self.solids.get(&key) {
             return *known;
         }
-        let made = match (self.solid)(desc) {
+        let solid = self.solid.as_deref_mut()?;
+        let made = match solid(desc) {
             Ok(passes) => Some(sink.material(MaterialEntry { passes, origin: None, wants_scope_camera: false })),
             Err(why) => {
                 self.notes.push(format!("solid shadow casters: {why}"));
@@ -431,35 +444,25 @@ impl<'a> StandIns<'a> {
 }
 
 /// Stand-ins for the objects an edit makes, made as [`CasterSet::load`] makes
-/// them over the load: the same rules, the same shared solid pass. What the
-/// world already has is taken again, so an object of a model the level loaded
-/// adds no mesh and no pass; a new layout gets its one solid pass, as at the
-/// load. [`CasterSet::edited`] takes the stand-ins in place of their rows.
+/// them over the load: the same rules, for a game without solid casters. What
+/// the world already has is taken again, so an object of a model the level
+/// loaded adds no mesh. [`CasterSet::edited`] takes the stand-ins in place of
+/// their rows.
 pub(crate) struct EditStandIns<'a> {
     made: StandIns<'a>,
 }
 
 impl<'a> EditStandIns<'a> {
     /// Over the world `instances` and `assets` the edit is made from.
-    /// `solid`: the game's [`solid_caster_pass`], built.
     pub(crate) fn new(
-        rules: &'a dyn CasterRules, solid: &'a mut dyn FnMut(&MeshDesc) -> Result<Arc<ShaderPass>, String>,
-        instances: &InstanceTable, meshes: &'a [MeshEntry], materials: &'a [MaterialEntry],
+        rules: &'a dyn CasterRules, instances: &InstanceTable, meshes: &'a [MeshEntry], materials: &'a [MaterialEntry],
     ) -> Self {
-        let mut made = StandIns::new(rules, solid, Some((meshes, materials)));
+        let mut made = StandIns::new(rules, None, Some((meshes, materials)));
         for (_, row) in instances.iter().filter(|(_, row)| row.tags.intersects(SHADOW_CASTER)) {
             let Picked::Other(STAND_IN, source) = row.pick.decode() else { continue };
             // A retired source keeps the mesh and tags it was stood for with.
             let of = instances.get(source);
             made.meshes.insert((of.mesh, of.tags), Some(row.mesh));
-            // A part the stand-in draws with another material than its
-            // source's draws with the shared solid pass.
-            let (Some(stand_in), Some(own)) = (meshes.get(row.mesh.0 as usize), meshes.get(of.mesh.0 as usize)) else { continue };
-            let (stand_in, own) = (&stand_in.desc, &own.desc);
-            let solid = stand_in.parts.iter().zip(&own.parts).find(|(drawn, own)| drawn.index_count > 0 && drawn.material != own.material);
-            if let Some((drawn, _)) = solid {
-                made.solids.entry((stand_in.layout_id(), is_posed(stand_in))).or_insert(Some(drawn.material));
-            }
         }
         Self { made }
     }
@@ -472,11 +475,6 @@ impl<'a> EditStandIns<'a> {
             return None;
         }
         self.made.row_for(sink, slot, &row.clone())
-    }
-
-    /// Why a solid pass could not be built, since the last call.
-    pub(crate) fn take_notes(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.made.notes)
     }
 }
 
@@ -531,124 +529,6 @@ fn turn_too(desc: &mut MeshDesc, both: &[bool]) {
     desc.indices = indices.into();
 }
 
-// ----------------------------------------------------- the pass of solid casters
-
-/// The most nodes a mesh is posed by, as the games' own vertex shaders have it.
-const NODES: usize = 128;
-const NODE_ROWS: usize = 3 * NODES;
-
-/// What the map of a solid caster holds in the games whose maps are pictures
-/// (Halo CE `model_shadow.psh`, Halo 2 `shadow_generate_0.psh`). The others keep
-/// its depth and nothing else.
-fn solid_color(game: Option<GameId>) -> Option<&'static str> {
-    match game {
-        Some(GameId::HaloCe) => Some("1.0, 1.0, 1.0, 1.0"),
-        Some(GameId::Halo2) => Some("0.0, 0.0, 0.0, 1.0"),
-        Some(
-            GameId::Halo3
-            | GameId::Halo3Odst
-            | GameId::HaloReach
-            | GameId::Halo4
-            | GameId::Halo2Amp
-            | GameId::CampaignEvolved
-            | GameId::Halo5,
-        )
-        | None => None,
-    }
-}
-
-/// How a vertex shares itself among its nodes, `w` for each: [`WeightRule`] as a
-/// shader.
-fn weights_wgsl(rule: WeightRule) -> &'static str {
-    match rule {
-        WeightRule::AsStored => {
-            r"    let w = max(stored, vec4<f32>(0.0));
-    if (w.x + w.y + w.z + w.w <= 0.0001) { return position; }"
-        }
-        WeightRule::FirstIsRest => "    let w = vec4<f32>(1.0 - (stored.y + stored.z + stored.w), stored.yzw);",
-        WeightRule::Normalized => {
-            r"    let positive = max(stored, vec4<f32>(0.0));
-    let total = positive.x + positive.y + positive.z + positive.w;
-    if (total <= 0.0001) { return position; }
-    let w = positive / total;"
-        }
-    }
-}
-
-/// The caster's text: its place, posed by `rule` or as it is, and `color` where
-/// the map is a picture.
-fn solid_caster_wgsl(rule: Option<WeightRule>, color: Option<&str>) -> String {
-    let position = location("POSITION0");
-    let mut text = format!("{DRAW_WGSL}{TO_CLIP_WGSL}");
-    let (inputs, placed) = match rule {
-        None => (String::new(), "position"),
-        Some(rule) => {
-            let _ = write!(
-                text,
-                r"
-// Three rows a node.
-@group(3) @binding(3) var<uniform> caster_nodes: array<vec4<f32>, {NODE_ROWS}>;
-
-fn at_node(index: f32, p: vec4<f32>) -> vec3<f32> {{
-    let row = min(u32(max(index, 0.0) + 0.5), {last}u) * 3u;
-    return vec3<f32>(dot(caster_nodes[row], p), dot(caster_nodes[row + 1u], p), dot(caster_nodes[row + 2u], p));
-}}
-
-fn posed(position: vec3<f32>, nodes: vec4<f32>, stored: vec4<f32>) -> vec3<f32> {{
-{weights}
-    let p = vec4<f32>(position, 1.0);
-    return w.x * at_node(nodes.x, p) + w.y * at_node(nodes.y, p) + w.z * at_node(nodes.z, p) + w.w * at_node(nodes.w, p);
-}}
-",
-                last = NODES - 1,
-                weights = weights_wgsl(rule),
-            );
-            let inputs = format!("@location({}) nodes: vec4<f32>, @location({}) weights: vec4<f32>, ", location("BLENDINDICES0"), location("BLENDWEIGHT0"));
-            (inputs, "posed(position, nodes, weights)")
-        }
-    };
-    let _ = write!(
-        text,
-        r"
-@vertex fn vs_caster(@location({position}) position: vec3<f32>, {inputs}@builtin(instance_index) at: u32) -> @builtin(position) vec4<f32> {{
-    return to_clip(view.view_projection * vec4<f32>(world_position(instances[at], {placed}), 1.0));
-}}
-"
-    );
-    if let Some(color) = color {
-        let _ = writeln!(text, "@fragment fn fs_caster() -> @location(0) vec4<f32> {{ return vec4<f32>({color}); }}");
-    }
-    text
-}
-
-pub(crate) fn solid_caster_pass(game: Option<GameId>, layout: VertexLayoutId, posed: bool) -> ShaderPass {
-    let rule = posed.then(|| game.map_or(WeightRule::Normalized, WeightRule::of));
-    let color = solid_color(game);
-    let source: Arc<str> = solid_caster_wgsl(rule, color).into();
-    let stage = |entry| ShaderStage::wgsl("solid shadow caster", Arc::clone(&source), entry);
-    let state = PassState { write_mask: [if color.is_some() { wgpu::ColorWrites::ALL.bits() as u8 } else { 0 }, 0, 0, 0], ..PassState::depth_only() };
-    let pass = ShaderPass::wgsl(stage("vs_caster"), color.map(|_| stage("fs_caster")), &[]).entry(SHADOW_GENERATE).layout(layout).state(state);
-    if posed {
-        pass.draw_values(&["caster_nodes"], Arc::new(|draw, slots| slots.set(0, UniformValue::Rows(&node_rows(draw)))))
-    } else {
-        pass
-    }
-}
-
-/// The pose of a draw's object in the order of its mesh's nodes.
-fn node_rows(draw: &DrawContext<'_>) -> [[f32; 4]; NODE_ROWS] {
-    const REST: [[f32; 4]; 3] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
-    let mut rows = [[0.0; 4]; NODE_ROWS];
-    let pose = draw.world.object_of(draw.instance).and_then(|object| object.pose.as_deref());
-    let nodes = &draw.world.mesh(draw.mesh).desc.nodes;
-    for (slot, own) in rows.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-        let first = nodes.get(slot).filter(|node| **node != u16::MAX).map(|node| 3 * usize::from(*node));
-        let placed = first.and_then(|first| pose?.get(first..first + 3));
-        own.copy_from_slice(placed.unwrap_or(&REST));
-    }
-    rows
-}
-
 // ------------------------------------------------------------- the maps of a view
 
 /// One map and what it darkens.
@@ -674,11 +554,24 @@ pub enum ShadowMode {
     /// Depths compared (Halo 3, ODST, Reach; Halo 4's modes 0 to 3).
     Compare(ShadowFilter),
     /// Halo 4's and Halo 2 Anniversary's modes 7 to 10: the mean and spread of
-    /// depths, blurred. `blob`: one 3x3 blur.
-    Variance { blob: bool, bounds_test: bool },
+    /// depths. `bounds_test`: the shadow does not weaken where the surface
+    /// turns from the light (mode 9).
+    Variance { blur: VarianceBlur, bounds_test: bool },
     /// Halo CE and Halo 2: a picture of the casters, blurred, drawn over the
     /// receivers' own triangles.
     Projected,
+}
+
+/// How the two moments of a map are blurred (Halo 4 Sapien `0x140C3BA00`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VarianceBlur {
+    /// As they are (mode 7).
+    None,
+    /// Across, then down (modes 8 and 9), as wide as `share` says, the bits of
+    /// the object's `object_shadow_share`.
+    Twice { share: u32 },
+    /// A blob's one 3x3 blur (mode 10).
+    Blob,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -798,7 +691,12 @@ impl ShadowKeys {
 
 impl ShadowDraw {
     fn key(&self, world: WorldRef<'_>) -> u64 {
-        map_key(world, &self.view, self.side, self.mode, &self.casters)
+        // The blur reads the map; what it does is no part of it.
+        let mode = match self.mode {
+            ShadowMode::Variance { .. } => ShadowMode::Variance { blur: VarianceBlur::None, bounds_test: false },
+            mode => mode,
+        };
+        map_key(world, &self.view, self.side, mode, &self.casters)
     }
 }
 
@@ -982,6 +880,26 @@ impl CasterBias {
     pub(crate) fn camera(&self, view: View) -> View {
         View { projection: with_depth_moved(view.projection, -self.constant), ..view }
     }
+
+    /// [`Self::camera`] with its depth the games' way round, for a map their own
+    /// shaders read: 0 at the light's side of the box, 1 at its far end.
+    pub(crate) fn map_camera(&self, view: View) -> View {
+        let mut camera = self.camera(view);
+        turn_depth(&mut camera.projection);
+        camera
+    }
+
+    /// [`Self::state`] for [`Self::map_camera`].
+    pub(crate) fn map_state(&self) -> PassState {
+        PassState { depth_compare: CompareKey::new(wgpu::CompareFunction::LessEqual), bias: DepthBiasKey::new(0, self.slope), ..self.state() }
+    }
+}
+
+/// Turns the depth that `projection` gives round: `w - z`.
+pub(crate) fn turn_depth(projection: &mut Mat4) {
+    for column in projection {
+        column[2] = column[3] - column[2];
+    }
 }
 
 /// `projection` with `by` added to every depth it gives: `z + by * w`.
@@ -1002,150 +920,27 @@ impl ShadowApplyRules {
         };
         PassState { cull, write_mask, ..PassState::blended(blend) }
     }
-
-    /// The share of a shadow that the angle leaves, from `cosine`.
-    pub(crate) fn angle_wgsl(&self) -> &'static str {
-        match self.angle {
-            AngleFade::Contrast => "clamp(cosine, 0.0, 1.0)",
-            AngleFade::Ambient => "clamp(0.65 + 5.0 * cosine, 0.0, 1.0)",
-            AngleFade::None => "1.0",
-        }
-    }
 }
 
 // ------------------------------------------------------------ boxes in the world
 
-/// Rows of [`box_rows`]; a pass's own follow them.
-pub(crate) const BOX_ROWS: usize = 8;
-
-/// Reversed-depth comparison for the Gen3 box applies. The medium filter's
-/// offsets and weights are those of `shadow_apply_faster.hlsl`.
-pub(crate) fn closer_wgsl(texture: &str) -> String {
-    r"
-fn shadow_lit(p: vec2<f32>, depth: f32, side: f32) -> f32 {
-    let texel = vec2<i32>(clamp(floor(p), vec2<f32>(0.0), vec2<f32>(side - 1.0)));
-    return select(0.0, 1.0, textureLoad(SHADOW_TEXTURE, texel, 0).r <= depth);
-}
-
-fn percentage_closer(p: vec2<f32>, depth: f32, side: f32, filter_mode: u32) -> f32 {
-    switch filter_mode {
-        case 1u: {
-            let b = fract(p);
-            let x = array<f32, 3>(1.0 - b.x, 1.0, b.x);
-            let y = array<f32, 3>(1.0 - b.y, 1.0, b.y);
-            var sum = 0.0;
-            for (var row = 0u; row < 3u; row++) {
-                for (var col = 0u; col < 3u; col++) {
-                    sum += x[col] * y[row] * shadow_lit(p + vec2<f32>(f32(col), f32(row)) - vec2<f32>(1.0), depth, side);
-                }
-            }
-            return sum * 0.25;
-        }
-        case 2u: {
-            let b = fract(p + vec2<f32>(0.5));
-            let top = mix(shadow_lit(p + vec2<f32>(-0.5, -0.5), depth, side), shadow_lit(p + vec2<f32>(0.5, -0.5), depth, side), b.x);
-            let bottom = mix(shadow_lit(p + vec2<f32>(-0.5, 0.5), depth, side), shadow_lit(p + vec2<f32>(0.5, 0.5), depth, side), b.x);
-            return mix(top, bottom, b.y);
-        }
-        case 3u: {
-            let b = fract(p + vec2<f32>(0.5));
-            let x = array<f32, 4>(1.0 - b.x, 1.0, 1.0, b.x);
-            let y = array<f32, 4>(1.0 - b.y, 1.0, 1.0, b.y);
-            var sum = 0.0;
-            for (var row = 0u; row < 4u; row++) {
-                for (var col = 0u; col < 4u; col++) {
-                    sum += x[col] * y[row] * shadow_lit(p + vec2<f32>(f32(col), f32(row)) - vec2<f32>(1.5), depth, side);
-                }
-            }
-            return sum / 9.0;
-        }
-        default: {
-            return shadow_lit(p, depth, side);
-        }
-    }
-}
-".replace("SHADOW_TEXTURE", texture)
-}
-
-/// The box as a stage's shader reads it.
-///
-/// `box_rows` 0 to 3: the inverse of the view's `view_projection`, a column a
-/// row; 4: the center, w the texels the map uses each way; 5, 6, 7: forward,
-/// left and up, w half the box's length along each.
-pub(crate) fn box_rows(view: &View, bounds: &ShadowBox, side: u32) -> Vec<[f32; 4]> {
-    let with = |v: [f32; 3], w: f32| [v[0], v[1], v[2], w];
-    let inverse = invert(&view.view_projection()).unwrap_or_default();
-    let axes = [with(bounds.forward, bounds.extents[0]), with(bounds.left, bounds.extents[1]), with(bounds.up, bounds.extents[2])];
-    inverse.into_iter().chain([with(bounds.center, side as f32)]).chain(axes).collect()
-}
-
-/// The text before a box's own fragment stage, `fs_box`. `shadow` is 16 bytes of
-/// exposure at 0 and then `rows` rows at 16.
-fn box_wgsl(rows: usize, fragment: &str) -> String {
-    format!(
-        r"{DRAW_WGSL}{TO_CLIP_WGSL}{WORLD_AT_WGSL}
-struct Shadow {{
-    exposure: vec4<f32>,
-    box_rows: array<vec4<f32>, {rows}>,
-}};
-@group(3) @binding(3) var<uniform> shadow: Shadow;
-
-@vertex fn vs_box(@location(0) corner: vec3<f32>) -> @builtin(position) vec4<f32> {{
-    let forward = shadow.box_rows[5];
-    let left = shadow.box_rows[6];
-    let up = shadow.box_rows[7];
-    let place = shadow.box_rows[4].xyz + forward.xyz * (corner.x * forward.w) + left.xyz * (corner.y * left.w) + up.xyz * (corner.z * up.w);
-    return to_clip(view.view_projection * vec4<f32>(place, 1.0));
-}}
-
-// The place in the world of the pixel at `frag`, where the scene has `depth`.
-fn seen_at(frag: vec2<f32>, depth: f32) -> vec3<f32> {{
-    let inverse = mat4x4<f32>(shadow.box_rows[0], shadow.box_rows[1], shadow.box_rows[2], shadow.box_rows[3]);
-    return world_at(inverse, frag, depth);
-}}
-
-// A place in the box's own space: -1 to 1 along forward, left and up.
-fn in_box(world: vec3<f32>) -> vec3<f32> {{
-    let from_center = world - shadow.box_rows[4].xyz;
-    let forward = shadow.box_rows[5];
-    let left = shadow.box_rows[6];
-    let up = shadow.box_rows[7];
-    return vec3<f32>(dot(from_center, forward.xyz) / forward.w, dot(from_center, left.xyz) / left.w, dot(from_center, up.xyz) / up.w);
-}}
-{fragment}"
-    )
-}
-
-/// One way to draw a box, as a pass whose own textures and entry the caller
-/// adds. `fragment`: the text of its `fs_box`, `None` for a pass that only
-/// marks. `rows`: how many rows a draw gives it.
-pub(crate) fn box_pass(label: &'static str, fragment: Option<&str>, rows: usize, textures: &'static [TextureKind]) -> ShaderPass {
-    let source: Arc<str> = box_wgsl(rows, fragment.unwrap_or_default()).into();
-    let vertex = ShaderStage::wgsl(label, Arc::clone(&source), "vs_box");
-    let pixel = fragment.map(|_| ShaderStage::wgsl(label, Arc::clone(&source), "fs_box"));
-    ShaderPass::wgsl(vertex, pixel, textures).layout(position_layout().id()).draw_values(
-        &["exposure", "box_rows"],
-        Arc::new(|draw, slots| {
-            slots.set(0, UniformValue::Vec4(view_exposures(draw.frame).exposure));
-            let given = draw.overrides.into_iter().flat_map(|overrides| &overrides.values).find(|(_, name, _)| *name == "box_rows");
-            if let Some((_, _, rows)) = given {
-                slots.set(1, rows.as_uniform());
-            }
-        }),
-    )
-}
-
-/// The one mesh all boxes of a world are drawn with, once for each: a prism that
-/// its shader puts in place. It has a part for each way to draw it.
+/// The one mesh all boxes of a world are drawn with, once for each: a volume of
+/// -1 to 1 along the box's forward, left and up, which each draw's own values
+/// put in place. It has a part for each way to draw it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ShadowBoxes {
     slot: u32,
 }
 
 impl ShadowBoxes {
-    /// `ways`: part `n` is drawn with `ways[n]`.
+    /// The octagon prism of Halo 3, ODST and Reach. `ways`: part `n` is drawn
+    /// with `ways[n]`.
     pub(crate) fn load(sink: &mut SceneSink, ways: Vec<Arc<ShaderPass>>) -> Self {
-        let mut mesh = prism_mesh(MaterialId(0));
+        Self::on(sink, prism_mesh(MaterialId(0)), ways)
+    }
+
+    /// [`Self::load`] on another volume: `mesh`, of one part.
+    pub(crate) fn on(sink: &mut SceneSink, mut mesh: MeshDesc, ways: Vec<Arc<ShaderPass>>) -> Self {
         let whole = mesh.parts.pop();
         for passes in ways {
             let material = sink.material(MaterialEntry { passes, origin: None, wants_scope_camera: false });
@@ -1174,9 +969,9 @@ impl ShadowBoxes {
         Arc::new(StageView { view: *view, visible: Some(visible), viewport: None })
     }
 
-    /// The box of `rows` ([`box_rows`] and the pass's own) drawn `ways`,
-    /// ascending; the caller gives its targets and says what it reads.
-    pub(crate) fn stage(self, view: &Arc<StageView>, ways: &[u16], rows: Vec<[f32; 4]>) -> StageDesc {
+    /// The box that `values` put in place drawn `ways`, ascending; the caller
+    /// gives its targets and says what it reads.
+    pub(crate) fn stage(self, view: &Arc<StageView>, ways: &[u16], values: &Arc<DrawOverrides>) -> StageDesc {
         StageDesc {
             view: Some(Arc::clone(view)),
             ..StageDesc::draw(
@@ -1185,7 +980,7 @@ impl ShadowBoxes {
                     select: Select { tags: SHADOW_VOLUME, pass: PassFilter::All },
                     entry: SHADOW_APPLY,
                     parts: Some(Arc::new(StageParts(vec![(self.slot, ways.into())]))),
-                    overrides: Some(Arc::new(DrawOverrides { values: vec![(None, "box_rows", OverrideValue::Rows(rows.into()))], ..DrawOverrides::default() })),
+                    overrides: Some(Arc::clone(values)),
                     ..DrawStage::default()
                 },
             )
@@ -1203,16 +998,14 @@ pub(crate) mod tests {
 
     use blam_sim::render::render_view::mat_vec;
 
+    use crate::rasterizer::rasterizer_vertex_definitions::position_layout;
+
     /// A text only meets a compiler when a pass is made.
     pub(crate) fn assert_valid(source: &str) {
         let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|error| panic!("{}", error.emit_to_string(source)));
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
             .validate(&module)
             .unwrap_or_else(|error| panic!("{error:?}\n{source}"));
-    }
-
-    pub(crate) fn assert_valid_box(rows: usize, fragment: &str) {
-        assert_valid(&box_wgsl(rows, fragment));
     }
 
     /// On an object page the object has no light of its own: its self shadow
@@ -1241,16 +1034,6 @@ pub(crate) mod tests {
                 assert!(falls[0] * toward[0] + falls[1] * toward[1] < 0.0, "{game:?}: {falls:?} away from {toward:?}");
             }
         }
-    }
-
-    #[test]
-    fn every_solid_caster_is_a_valid_shader() {
-        for rule in [None, Some(WeightRule::AsStored), Some(WeightRule::FirstIsRest), Some(WeightRule::Normalized)] {
-            for color in [None, solid_color(Some(GameId::Halo2))] {
-                assert_valid(&solid_caster_wgsl(rule, color));
-            }
-        }
-        assert_valid_box(BOX_ROWS, "");
     }
 
     /// A map that still holds keeps its place whoever else comes and goes; a

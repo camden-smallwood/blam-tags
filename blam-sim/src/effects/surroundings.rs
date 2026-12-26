@@ -6,26 +6,28 @@
 //! [`LevelSurroundings`], which knows which of these questions each game asks of
 //! what; an object opened alone stands on a [`GridSurroundings`].
 
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::collections::HashSet;
+use std::sync::{Arc, LazyLock};
 
 use blam_tags::game::GameId;
-use blam_tags::math::real_math::{Aabb, length};
+use blam_tags::math::real_math::length;
 use blam_tags::math::{RealPoint3d, RealVector3d};
 
 use crate::objects::light_locations::{LightListing, LightSearch};
-use crate::objects::object_placement::{ObjectIndex, ObjectKinds};
+use crate::objects::object_placement::{ObjectIndex, ObjectKinds, ObjectType};
 use crate::objects::object_states::ObjectLight;
 use crate::physics::collision_bsp::CollisionTestFlags;
-use crate::physics::collisions::{LeafLocator, LevelCollision, LevelHit, ObjectColliders, ObjectHit, level_unobstructed_point};
+use crate::physics::collisions::{LeafLocator, LevelCollision, LevelHit, ObjectColliders, ObjectHit, PastFamily, level_unobstructed_point};
 use crate::physics::havok_environment_halo4::LAYER_PARTICLE;
 use crate::physics::point_physics::Medium;
 use crate::physics::water_physics::WaterVolumes;
 use crate::render::render_objects_static_lighting::studio_light;
+use crate::render_methods::render_method_forms::{FinishedRenderMethod, MethodPlace};
 use crate::scenario::scenario_constants::{BspIndex, BspMask};
 use crate::scenario::scenario_zone_state::Level;
-use crate::sky_atm::weather_shelter::WeatherShelter;
 use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::tag_files::Tags;
+use blam_tags_definitions::runtime::TagReference;
 
 /// The world around a point, world space, for everything that is simulated. Implemented by [`LevelSurroundings`] (level, all games) and
 /// [`GridSurroundings`] (object preview: a floor at the lower of 0 and the model's lowest point). No `None` anywhere: a preview has air, no wind.
@@ -44,6 +46,19 @@ pub trait Surroundings: Send + Sync + std::fmt::Debug {
             two_sided: false,
         };
         self.first_hit(from, step, &test).map(|hit| hit.normal)
+    }
+    /// What a jetwash of object `carrier` blows on; it passes through that and
+    /// all that hangs on it. A preview only has its floor.
+    fn jetwash_hit(&self, from: [f32; 3], step: [f32; 3], carrier: ObjectIndex) -> Option<SurfaceHit> {
+        let test = SurfaceTest {
+            structure: true,
+            media: false,
+            objects: ObjectKinds::NONE,
+            layer: None,
+            ignore: Some(carrier),
+            two_sided: false,
+        };
+        self.first_hit(from, step, &test)
     }
     /// Move the center of a sphere clear of nearby level geometry.
     fn unobstructed_point(&self, point: [f32; 3], _radius: f32) -> [f32; 3] {
@@ -66,8 +81,8 @@ pub trait Surroundings: Send + Sync + std::fmt::Debug {
     fn air_light(&self, at: [f32; 3]) -> SurroundingLight {
         self.light(at)
     }
-    /// Roof between `at` and the sky along the weather direction.
-    fn sheltered(&self, at: [f32; 3]) -> bool;
+    /// Whether a roof no higher than `top` lies over `at`.
+    fn sheltered(&self, at: [f32; 3], top: f32) -> bool;
     /// Where a light is listed: its cluster by the game's rule and every cluster its bounds reach from there. `None`: nowhere (never drawn), and in a preview, which has no clusters.
     fn light_listing(&self, search: &LightSearch) -> Option<LightListing>;
     /// Whether `at` is under water: what a part that is only made in air, or
@@ -206,20 +221,35 @@ struct CastRules {
     /// Water is a plane of the cluster's fog and one cast with the structure:
     /// the nearest counts. Else it is asked where no structure was met.
     fog_water: bool,
+    jetwash: JetwashCast,
+}
+
+/// What a jetwash's ray meets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JetwashCast {
+    /// Reach's `collision_test_vector` with 0x10000: the structure before all
+    /// else (0x140454BA0), then an instance or an object in front.
+    StructureFirst,
+    /// Halo 4's and Halo 2 Anniversary's `PhysicsRayCast` (0x1404FF2C0,
+    /// 0x1404FD450) in the particles' layer: the nearest thing of the structure
+    /// and of the objects with a fixed body.
+    Nearest,
 }
 
 impl CastRules {
+    const LATER: Self =
+        Self { flags: CollisionTestFlags::FRONT_FACING | CollisionTestFlags::IGNORE_INVISIBLE, fog_water: false, jetwash: JetwashCast::StructureFirst };
+
     fn of(game: Option<GameId>) -> Self {
         match game {
             // Halo CE `point_physics_update` (0x5A59D0): `0x21`, front faces and
             // structure; invisible surfaces are met. Halo 2's collider
             // (0x53DF20) hands 0x503440 the same.
-            Some(GameId::HaloCe | GameId::Halo2) => Self { flags: CollisionTestFlags::FRONT_FACING, fog_water: true },
+            Some(GameId::HaloCe | GameId::Halo2) => Self { flags: CollisionTestFlags::FRONT_FACING, fog_water: true, jetwash: JetwashCast::StructureFirst },
             // `0x4809` (`collision_test_flags_build`): front faces, invisible
             // surfaces skipped; `water_physics_test_vector` after it.
-            Some(GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5) | None => {
-                Self { flags: CollisionTestFlags::FRONT_FACING | CollisionTestFlags::IGNORE_INVISIBLE, fog_water: false }
-            }
+            Some(GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::CampaignEvolved | GameId::Halo5) | None => Self::LATER,
+            Some(GameId::Halo4 | GameId::Halo2Amp) => Self { jetwash: JetwashCast::Nearest, ..Self::LATER },
         }
     }
 }
@@ -272,9 +302,8 @@ pub struct LevelSurroundings {
     water: Arc<WaterVolumes>,
     objects: Arc<dyn ObjectColliders>,
     light: Arc<dyn PointLightSampler>,
-    /// Built by whoever asks first: most levels have no weather, and in most of
-    /// the others nobody asks on the CPU.
-    shelter: Arc<OnceLock<WeatherShelter>>,
+    /// Of [`open_materials`].
+    open: Arc<HashSet<(BspIndex, u16)>>,
 }
 
 impl std::fmt::Debug for LevelSurroundings {
@@ -283,19 +312,47 @@ impl std::fmt::Debug for LevelSurroundings {
     }
 }
 
-/// Cells a side of the map of roofs at most, and at least; between them a cell
-/// is one world unit.
-const SHELTER_CELLS: (f32, f32) = (32.0, 512.0);
+/// How far under a roof something is before it is out of the rain: a drop at
+/// rest lies on the ground the game's map holds.
+const COVERING_DISTANCE: f32 = 0.1;
+
+/// How far under a surface the ray to the next one starts.
+const PAST_A_SURFACE: f32 = 0.001;
+
+/// Surfaces that hide nothing one ray goes through before it is given up.
+const OPEN_SURFACES: usize = 32;
+
+/// The collision materials that are not in Halo 3's and ODST's map of roofs,
+/// which draws the structure's opaque parts (ODST Sapien 0x14087F570): those
+/// without a render method (0x1408BA090), as the seams where two BSPs meet are,
+/// and those that blend (0x14087FE70). The other games ask no such map.
+fn open_materials(level: &Level, tags: &Tags) -> HashSet<(BspIndex, u16)> {
+    if !matches!(tags.game(), Some(GameId::Halo3 | GameId::Halo3Odst)) {
+        return HashSet::new();
+    }
+    let open = |shader: Option<&TagReference>| {
+        let Some(shader) = shader else { return true };
+        let method = tags.runtime::<FinishedRenderMethod>(shader, &MethodPlace::Tag);
+        method.is_ok_and(|method| method.option("blend_mode").is_some_and(|mode| mode != "opaque"))
+    };
+    let materials = level.bsps.iter().flat_map(|bsp| bsp.structure.collision_materials.iter().zip(0..).map(|(material, index)| (bsp.index, index, material)));
+    materials.filter(|(_, _, material)| open(material.render_method.as_ref())).map(|(bsp, index, _)| (bsp, index)).collect()
+}
 
 impl LevelSurroundings {
     /// `light`: the game's sampler, `ObjectLighter::points`. The BSPs are those of the level's zone set.
     pub fn new(level: &Level, collision: Arc<LevelCollision>, water: Arc<WaterVolumes>, objects: Arc<dyn ObjectColliders>, light: Arc<dyn PointLightSampler>, tags: &Tags) -> Self {
-        Self { level: Arc::new(level.clone()), casts: CastRules::of(tags.game()), collision, water, objects, light, shelter: Arc::default() }
+        let open = Arc::new(open_materials(level, tags));
+        Self { level: Arc::new(level.clone()), casts: CastRules::of(tags.game()), collision, water, objects, light, open }
     }
 
     /// The same level with its objects somewhere else, after an edit.
     pub fn with_objects(&self, objects: Arc<dyn ObjectColliders>) -> Self {
         Self { objects, ..self.clone() }
+    }
+
+    fn ground(&self) -> StructureGround<'_> {
+        StructureGround { collision: &self.collision, active: self.level.active, casts: self.casts }
     }
 
     /// Structure and water, whichever the game lets count. `distance` is the
@@ -318,8 +375,7 @@ impl LevelSurroundings {
     }
 
     fn structure_hit(&self, from: [f32; 3], step: [f32; 3], test: &SurfaceTest) -> Option<SurfaceHit> {
-        let ground = StructureGround { collision: &self.collision, active: self.level.active, casts: self.casts };
-        let hit = ground.cast(from, step, test.layer, test.two_sided)?;
+        let hit = self.ground().cast(from, step, test.layer, test.two_sided)?;
         let found = SurfaceHit::from(&hit);
         Some(SurfaceHit { material: found.material.or_else(|| self.material_of(&hit)), ..found })
     }
@@ -357,18 +413,6 @@ impl LevelSurroundings {
         let point = std::array::from_fn(|axis| from[axis] + step[axis] * t);
         Some(SurfaceHit { media: true, ..SurfaceHit::plain(point, normal, t) })
     }
-
-    fn shelter(&self) -> &WeatherShelter {
-        self.shelter.get_or_init(|| {
-            let bounds = self.level.bsps.iter().fold(Aabb::EMPTY, |all, bsp| {
-                let [min, max] = bsp.structure.world_bounds;
-                all.union(Aabb { min, max })
-            });
-            let longest = (bounds.max[0] - bounds.min[0]).max(bounds.max[1] - bounds.min[1]);
-            let cells = longest.ceil().clamp(SHELTER_CELLS.0, SHELTER_CELLS.1);
-            WeatherShelter::build(&self.collision, bounds, cells as u32)
-        })
-    }
 }
 
 /// The nearer of what a cast met in the level and among the objects; the level
@@ -381,11 +425,57 @@ fn nearer(level: Option<SurfaceHit>, object: Option<SurfaceHit>) -> Option<Surfa
     }
 }
 
+/// The objects a Reach jetwash blows on: 0x2985, a bit for each type past the
+/// first, which lets objects count at all (Sapien 0x140013B00, 0x140454BA0).
+const JETWASH_OBJECTS: ObjectKinds = ObjectKinds::VEHICLES.union(FIXED_JETWASH_OBJECTS);
+
+/// Those of Halo 4 and Halo 2 Anniversary: 0x5185, the same types (0x1400272C0,
+/// 0x140027220), but no vehicle, whose body is never in the structure's layer
+/// (0x1405BA220).
+const FIXED_JETWASH_OBJECTS: ObjectKinds = ObjectKinds::SCENERY
+    .union(ObjectKinds::of(ObjectType::Machine))
+    .union(ObjectKinds::of(ObjectType::Crate))
+    .union(ObjectKinds::of(ObjectType::Giant));
+
+/// The surfaces a Reach jetwash blows on (0x16809, Sapien 0x140013C10,
+/// 0x1400136A0): front faces, neither two-sided nor invisible ones.
+const JETWASH_SURFACES: u32 = CollisionTestFlags::FRONT_FACING | CollisionTestFlags::IGNORE_TWO_SIDED | CollisionTestFlags::IGNORE_INVISIBLE;
+
+/// What a jetwash of `carrier` blows on; `distance` is the fraction of the step.
+///
+/// All three games pass through what hangs on `carrier` at any depth (Reach
+/// 0x140457E50, Halo 4 0x1404FEE80, Halo 2 Anniversary 0x1404FD010). Riders of
+/// certain seats and what hangs on some equipment, which they do meet, are not
+/// told apart.
+fn jetwash_cast(ground: &StructureGround<'_>, objects: &dyn ObjectColliders, (from, step): ([f32; 3], [f32; 3]), carrier: ObjectIndex) -> Option<SurfaceHit> {
+    let past = |kinds, fixed_only| objects.test_vector_past(from, step, PastFamily { kinds, head: carrier, fixed_only });
+    let (level, object) = match ground.casts.jetwash {
+        // Of an instance and an object Reach takes the first in its lists, and
+        // this the nearest.
+        JetwashCast::StructureFirst => {
+            let start = RealPoint3d { x: from[0], y: from[1], z: from[2] };
+            let along = RealVector3d { i: step[0], j: step[1], k: step[2] };
+            let flags = CollisionTestFlags::new(JETWASH_SURFACES);
+            if let Some(structure) = ground.collision.structure_hit(ground.active, start, along, flags) {
+                return Some(SurfaceHit::from(&structure));
+            }
+            (ground.collision.instance_hit(ground.active, start, along, flags), past(JETWASH_OBJECTS, false))
+        }
+        JetwashCast::Nearest => (ground.cast(from, step, Some(LAYER_PARTICLE), false), past(FIXED_JETWASH_OBJECTS, true)),
+    };
+    nearer(level.as_ref().map(SurfaceHit::from), object.as_ref().map(SurfaceHit::from))
+}
+
 impl Surroundings for LevelSurroundings {
     fn first_hit(&self, from: [f32; 3], step: [f32; 3], test: &SurfaceTest) -> Option<SurfaceHit> {
         let level = if test.structure || test.media { self.level_hit(from, step, test) } else { None };
         let object = if test.objects.is_empty() { None } else { self.objects.test_vector_ignoring(from, step, test.objects, test.ignore) };
         let hit = nearer(level, object.as_ref().map(SurfaceHit::from))?;
+        Some(SurfaceHit { distance: hit.distance * length(step), ..hit })
+    }
+
+    fn jetwash_hit(&self, from: [f32; 3], step: [f32; 3], carrier: ObjectIndex) -> Option<SurfaceHit> {
+        let hit = jetwash_cast(&self.ground(), &*self.objects, (from, step), carrier)?;
         Some(SurfaceHit { distance: hit.distance * length(step), ..hit })
     }
 
@@ -427,8 +517,26 @@ impl Surroundings for LevelSurroundings {
         self.light.air_at(at)
     }
 
-    fn sheltered(&self, at: [f32; 3]) -> bool {
-        self.shelter().covered(at)
+    fn sheltered(&self, at: [f32; 3], top: f32) -> bool {
+        // The game draws the structure from `top` down, both faces of it, and
+        // what lies below the first surface is dry (ODST Sapien 0x1408CA950).
+        // The ray is that map at the drop's own place.
+        let [x, y, bottom] = [at[0], at[1], at[2] + COVERING_DISTANCE];
+        let faces = CollisionTestFlags::FRONT_FACING | CollisionTestFlags::BACK_FACING | CollisionTestFlags::IGNORE_INVISIBLE;
+        let mut from = top;
+        for _ in 0..OPEN_SURFACES {
+            let down = RealVector3d { i: 0.0, j: 0.0, k: bottom - from };
+            if down.k >= 0.0 {
+                return false;
+            }
+            let hit = self.collision.test_vector(self.level.active, RealPoint3d { x, y, z: from }, down, CollisionTestFlags::new(faces));
+            let Some(hit) = hit else { return false };
+            if self.material_of(&hit).is_some_and(|material| !self.open.contains(&(hit.bsp, material))) {
+                return true;
+            }
+            from = hit.point.z.min(from) - PAST_A_SURFACE;
+        }
+        false
     }
 
     fn light_listing(&self, search: &LightSearch) -> Option<LightListing> {
@@ -490,7 +598,7 @@ impl Surroundings for GridSurroundings {
         SurroundingLight { diffuse: PREVIEW_LIGHT, ambient: PREVIEW_LIGHT, probe: *PREVIEW_PROBE, intensity: None, color: None }
     }
 
-    fn sheltered(&self, _: [f32; 3]) -> bool {
+    fn sheltered(&self, _: [f32; 3], _: f32) -> bool {
         false
     }
 
@@ -545,7 +653,7 @@ impl Surroundings for WindSurroundings {
         GridSurroundings::default().light(at)
     }
 
-    fn sheltered(&self, _: [f32; 3]) -> bool {
+    fn sheltered(&self, _: [f32; 3], _: f32) -> bool {
         false
     }
 
@@ -589,6 +697,49 @@ mod tests {
         assert_eq!(halo2.hit_point(from, down), Some([0.5, 0.5, 0.0]));
         assert_eq!(halo3.hit_point(from, down), None);
         assert_eq!(halo2.hit_point([0.5, 0.5, -1.0], [0.0, 0.0, 2.0]), None);
+    }
+
+    /// A Reach jetwash blows on the structure even behind a nearer object, on
+    /// objects where there is no structure, and never on a biped or its own
+    /// object. In Halo 4 and Halo 2 Anniversary the nearer counts, a vehicle
+    /// never.
+    #[test]
+    fn a_jetwash_blows_on_the_structure_first_or_on_the_nearest() {
+        use crate::physics::collision_bsp::tests::floor;
+        use crate::physics::collisions::BspCollision;
+
+        /// An object of one type halfway along every ray.
+        #[derive(Debug)]
+        struct Halfway(ObjectType);
+        const OBJECT: ObjectIndex = ObjectIndex(5);
+        impl ObjectColliders for Halfway {
+            fn test_vector_ignoring(&self, p: [f32; 3], v: [f32; 3], kinds: ObjectKinds, ignore: Option<ObjectIndex>) -> Option<ObjectHit> {
+                let point = std::array::from_fn(|axis| p[axis] + v[axis] * 0.5);
+                (kinds.contains(self.0) && ignore != Some(OBJECT)).then_some(ObjectHit { t: 0.5, point, normal: [0.0, 0.0, 1.0], object: OBJECT })
+            }
+        }
+
+        let mut level = LevelCollision::new();
+        level.insert(0, Arc::new(BspCollision { structure: Arc::new(floor()), ..BspCollision::default() }));
+        let open = LevelCollision::new();
+        let active = BspMask::EMPTY.with(0);
+        let ray = ([0.5, 0.5, 3.0], [0.0, 0.0, -4.0]);
+        let met_in = |game: GameId, collision: &LevelCollision, kind: ObjectType, own: ObjectIndex| {
+            jetwash_cast(&StructureGround::new(collision, active, Some(game)), &Halfway(kind), ray, own).map(|hit| (hit.point[2], hit.object))
+        };
+        let met = |collision: &LevelCollision, kind: ObjectType, own: ObjectIndex| met_in(GameId::HaloReach, collision, kind, own);
+        let other = ObjectIndex(1);
+        assert_eq!(met(&level, ObjectType::Crate, other), Some((0.0, None)), "the floor behind the crate");
+        for kind in [ObjectType::Vehicle, ObjectType::Scenery, ObjectType::Machine, ObjectType::Crate, ObjectType::Giant] {
+            assert_eq!(met(&open, kind, other), Some((1.0, Some(OBJECT))), "{kind:?}");
+        }
+        assert_eq!(met(&open, ObjectType::Biped, other), None);
+        assert_eq!(met(&open, ObjectType::Vehicle, OBJECT), None, "its own object");
+        for game in [GameId::Halo4, GameId::Halo2Amp] {
+            assert_eq!(met_in(game, &level, ObjectType::Crate, other), Some((1.0, Some(OBJECT))), "{game:?}: the crate before the floor");
+            assert_eq!(met_in(game, &level, ObjectType::Vehicle, other), Some((0.0, None)), "{game:?}: no vehicle");
+            assert_eq!(met_in(game, &level, ObjectType::Crate, OBJECT), Some((0.0, None)), "{game:?}: its own object");
+        }
     }
 
     /// With `BLAM_TEST_H3EK`: what sheets blow in without game shaders is the

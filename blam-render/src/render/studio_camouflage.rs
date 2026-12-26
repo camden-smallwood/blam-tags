@@ -1,5 +1,13 @@
 //! What an object alone leaves of the page's backdrop.
 //!
+//! The games have no shader for this: they never show an object without a
+//! scene. A page is drawn by the game's own passes, up to its last screen
+//! effect, and the passes here come after them. What a game's composite leaves
+//! in the alpha of the picture is a brightness for the smoothing of edges, so
+//! the coverage is read from the light, never from the picture. Where there is
+//! depth the light's alpha is whatever the game keeps there, and the depth says
+//! that the pixel is solid.
+//!
 //! The light of an object alone is made over black and counts in its alpha how
 //! much of the backdrop each pixel hides ([`PassState::counting_coverage`]). One
 //! number cannot hold what a surface that multiplies the picture by its color
@@ -508,8 +516,7 @@ mod tests {
     fn particles_that_multiply_are_drawn_again() {
         use crate::effects::effect_feed::{EffectStage, EffectStageDraw};
         use crate::render_methods::render_method_submit::StorageData;
-        use blam_sim::render::render_view::View;
-        let batch = EffectStage::new(vec![EffectStageDraw::new(0, 0..3, None)], vec![0, 1, 2], StorageData::new(Arc::from([0u8; 4])), Arc::default(), &View::default());
+        let batch = EffectStage::new(vec![EffectStageDraw::new(0, 0..3, None)], vec![0, 1, 2], StorageData::new(Arc::from([0u8; 4])), Arc::default());
         let mut frame = recipe(false);
         if let StageKind::Draw(draw) = &mut frame.stages[1].kind {
             draw.entry = GLASS;

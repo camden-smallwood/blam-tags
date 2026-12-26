@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use blam_tags::TagStruct;
+use blam_tags::{TagField, TagFieldData, TagStruct};
 use blam_tags::bitmap::BitmapHeader;
 use blam_tags_definitions::runtime::TagReference;
 
@@ -65,17 +65,16 @@ pub struct CeSecondaryDraw {
     pub radius: f32,
 }
 
-/// An effect shader's `bitmap` and how it is laid, by the field's name. `None`
+/// An effect shader's own `bitmap` and how `holder` lays it. `None`
 /// when it names none, or one that cannot be loaded: that is noted, and the
 /// sprite draws without it.
 pub fn read_secondary_map(
     tags: &Tags,
     holder: TagStruct<'_>,
-    bitmap_field: &str,
+    bitmap: TagField<'_>,
 ) -> Option<Arc<CeSecondaryMap>> {
-    let path = holder
-        .read_tag_ref_path(bitmap_field)
-        .filter(|path| !path.is_empty())?;
+    let Some(TagFieldData::TagReference(reference)) = bitmap.value() else { return None };
+    let path = reference.group_tag_and_name.map(|(_, path)| path).filter(|path| !path.is_empty())?;
     bitmap_header(tags, &path)?;
     // On a `particle`, the root also has `flags` before the primary bitmap.
     let point_sampled = holder.fields()

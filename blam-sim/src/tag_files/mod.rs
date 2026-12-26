@@ -85,6 +85,9 @@ struct Kit {
     groups: Arc<TagGroupTable>,
     /// The groups a load step changes, their own or a parent's, sorted.
     changed_groups: Arc<[u32]>,
+    /// Files and folders that a test takes away, in lower case.
+    #[cfg(any(test, feature = "test-support"))]
+    hidden: Arc<[String]>,
 }
 
 impl TagKit {
@@ -104,7 +107,11 @@ impl TagKit {
         let mut changed_groups = groups.expand(&with_steps);
         changed_groups.sort_unstable();
         let folder = kit_folder_of(&store);
-        Self(Arc::new(Kit { store, definitions_root, forms, folder, rules, groups, changed_groups: changed_groups.into() }))
+        Self(Arc::new(Kit {
+            store, definitions_root, forms, folder, rules, groups, changed_groups: changed_groups.into(),
+            #[cfg(any(test, feature = "test-support"))]
+            hidden: Arc::default(),
+        }))
     }
 
     /// For tools and tests: its own tables, no open documents.
@@ -135,6 +142,7 @@ impl TagKit {
             kit: self.clone(),
             view: self.0.store.view(),
             kit_files: KitFiles::default(),
+            missing: Mutex::default(),
             checked: Mutex::default(),
             finished: AtomicBool::new(false),
             counters,
@@ -174,6 +182,21 @@ impl TagKit {
     pub fn with_kit_folder(self, folder: Option<Arc<Path>>) -> Self {
         let store = self.0.store.clone().with_kit_folder(folder.clone());
         Self(Arc::new(Kit { store, folder, ..Kit::clone(&self.0) }))
+    }
+
+    /// The kit without the files and folders `hidden`, by their paths under the
+    /// kit folder. The disk stays as it is.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn hiding(self, hidden: &[&str]) -> Self {
+        let hidden = hidden.iter().map(|path| path.to_ascii_lowercase()).collect();
+        Self(Arc::new(Kit { hidden, ..Kit::clone(&self.0) }))
+    }
+
+    /// Whether a test took `path` away, or a folder it is in.
+    #[cfg(any(test, feature = "test-support"))]
+    fn hides(&self, path: &str) -> bool {
+        let path = path.to_ascii_lowercase();
+        self.0.hidden.iter().any(|hidden| path.strip_prefix(hidden.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('\\')))
     }
 
     /// The bytes at `at`, if the tag is still the version they were found in,
@@ -241,6 +264,8 @@ struct Job {
     kit: TagKit,
     view: TagView,
     kit_files: KitFiles,
+    /// Shader source that somebody asked for and the kit does not have.
+    missing: Mutex<BTreeSet<Box<str>>>,
     /// Which traces of runtime forms hold for this job, by their number.
     checked: Mutex<HashMap<u64, bool>>,
     finished: AtomicBool,

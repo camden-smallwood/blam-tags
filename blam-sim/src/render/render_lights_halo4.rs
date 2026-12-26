@@ -46,10 +46,6 @@ pub struct H4LevelLight {
     /// With its functions at game time 0.
     rest: Halo4DynamicLight,
     animates: bool,
-    /// The instance's `fade out distance`: past it the light is off, without a
-    /// fade (`0x1412FBEB0`, H2A `0x1412FAA30`). World units.
-    pub cut: f32,
-    pub fade_start: f32,
 }
 
 impl H4LevelLight {
@@ -68,20 +64,18 @@ impl H4LevelLight {
             let made: &Vec<Halo4DynamicLight> = by_bsp.entry(bsp).or_insert_with(|| halo4_dynamic_lights(bsp, info));
             // By instance, ascending; an Analytic instance is not among them.
             let Ok(at) = made.binary_search_by_key(&instance, |light| light.instance) else { continue };
-            let (Some(rest), Some(placed)) = (made.get(at), info.instances.get(instance as usize)) else { continue };
-            out.push((index as u32, Self::new(rest.clone(), placed.fade)));
+            let Some(rest) = made.get(at) else { continue };
+            out.push((index as u32, Self::new(rest.clone())));
         }
         out
     }
 
-    fn new(rest: Halo4DynamicLight, fade: (f32, f32)) -> Self {
-        // Halo 4 `0x1406E0550`, Halo 2 Anniversary `0x1406DEC40`.
-        let (cut, fade_start) = if fade == (0.0, 0.0) { (255.0, 200.0) } else { fade };
+    fn new(rest: Halo4DynamicLight) -> Self {
         let functions = &rest.definition.functions;
         let animates = [&functions.intensity, &functions.attenuation_end, &functions.outer_cone, &functions.rotation, &functions.offset_x, &functions.offset_y]
             .into_iter()
             .any(|function| function.as_ref().is_some_and(H4LightFunction::animates));
-        Self { rest, animates, cut, fade_start }
+        Self { rest, animates }
     }
 
     /// The light at `game_seconds`: intensity, reach, cone and gobo follow
@@ -325,15 +319,12 @@ mod tests {
     }
 
     /// A light's own functions are run each frame; one without any is the
-    /// light of the tag. The cut stays the instance's.
+    /// light of the tag.
     #[test]
     fn a_light_without_functions_is_borrowed() {
-        let light = H4LevelLight::new(spot(true), (40.0, 30.0));
+        let light = H4LevelLight::new(spot(true));
         assert!(matches!(light.at(12.0), Cow::Borrowed(_)));
-        assert_eq!((light.at(12.0).colour, light.cut), ([1.0, 1.0, 1.0], 40.0));
-        assert_eq!(light.fade_start, 30.0);
-        let default = H4LevelLight::new(spot(true), (0.0, 0.0));
-        assert_eq!((default.fade_start, default.cut), (200.0, 255.0));
+        assert_eq!(light.at(12.0).colour, [1.0, 1.0, 1.0]);
     }
 
     /// Dark lights, those without reach or cone, and forward spots are not

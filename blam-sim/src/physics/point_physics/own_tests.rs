@@ -62,7 +62,7 @@ impl Surroundings for Plane {
     fn light(&self, _: [f32; 3]) -> SurroundingLight {
         SurroundingLight { diffuse: [1.0; 3], ambient: [1.0; 3], probe: [[0.0; 4]; 10], intensity: None, color: None }
     }
-    fn sheltered(&self, _: [f32; 3]) -> bool {
+    fn sheltered(&self, _: [f32; 3], _: f32) -> bool {
         false
     }
     fn light_listing(&self, _: &LightSearch) -> Option<LightListing> {

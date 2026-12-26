@@ -1,10 +1,6 @@
 //! What roofs keep dry: the height of the highest surface over a level's
-//! ground, for rain, snow and splashes that are stepped on the CPU.
-//!
-//! Halo 3's games draw a map of depths from above around the camera and hide
-//! a flake below what the map holds (`render_weather_occlusion`, MCC
-//! 0x1806F9220; `update_particle_state_collision`). This is the same map of
-//! the whole level, cast once through its collision.
+//! ground, for Halo 2's rain and snow, stepped on the CPU. It is cast once
+//! through the whole level's collision.
 
 use blam_tags::math::real_math::Aabb;
 use blam_tags::math::{RealPoint3d, RealVector3d};

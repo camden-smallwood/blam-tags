@@ -46,7 +46,7 @@ use crate::render::views::render_view_frame::{ExposureValue, GameView, GameViewS
 use crate::render_methods::render_method_submit::{EntryName, MaterialEntry, MaterialTexture};
 use crate::render_methods::render_method_submit_halo1::{CAMOUFLAGE, CAMOUFLAGE_DEPTH, DECAL, OPAQUE, TRANSPARENT};
 
-use self::color_correction::ColorCorrection;
+pub(super) use self::color_correction::ColorCorrection;
 use self::mirror::Mirrors;
 
 type Objects = ObjectLayer<CeModelRules>;
@@ -74,12 +74,12 @@ pub(super) struct FrameParts {
     pub skies: Option<Objects>,
     pub features: Halo1Features,
     pub editor: Option<Arc<dyn WorldEditor>>,
+    pub color_correction: Option<ColorCorrection>,
 }
 
 pub struct Halo1Frame {
     parts: FrameParts,
     mirrors: Option<Mirrors>,
-    color_correction: Option<ColorCorrection>,
     available: AvailableLayers,
     camo_materials: Vec<bool>,
 }
@@ -89,9 +89,8 @@ impl Halo1Frame {
         let mirrors = parts.level.as_ref().and_then(|level| Mirrors::load(level, scene, cx.states));
         parts.features.layers.extend(mirrors.as_ref().map(|_| Layer::Mirrors));
         let available = Self::available(&parts.features, scene.instances.iter());
-        let color_correction = ColorCorrection::of(cx);
         let camo_materials = scene.materials.iter().map(camo_material).collect();
-        Self { parts, mirrors, color_correction, available, camo_materials }
+        Self { parts, mirrors, available, camo_materials }
     }
 
     fn available<'a>(features: &Halo1Features, instances: impl Iterator<Item = &'a Instance>) -> AvailableLayers {
@@ -294,8 +293,8 @@ impl Halo1Frame {
             }
             frame.stages.splice(..0, stages.finish());
         }
-        if let Some(correction) = &self.color_correction {
-            correction.append(&mut frame);
+        if let Some(correction) = &self.parts.color_correction {
+            correction.append(&cx.input.view, &mut frame);
         }
         frame
     }
@@ -332,7 +331,7 @@ impl GameFrame for Halo1Frame {
     }
 
     fn view(&self, cx: &ViewContext<'_>, visible: &VisibleLevel, state: &mut GameViewState, _exposure: ExposureValue) -> GameView {
-        let mut out = Halo1View { color_correction: self.color_correction.is_some(), ..Halo1View::default() };
+        let mut out = Halo1View { color_correction: self.parts.color_correction.is_some(), ..Halo1View::default() };
         if let Some(state) = state.halo1_mut() {
             out.objects = state.objects.clone();
             if cx.input.layers.shown(Layer::Structure) {
@@ -568,7 +567,7 @@ mod tests {
     #[test]
     fn mesh_transparency_weather_and_effects_share_one_sorted_stage() {
         let effect = || ce_effect_stage(Arc::new(EffectStage::new(
-            Vec::new(), Vec::new(), StorageData::new(Arc::from([])), Default::default(), &View::default(),
+            Vec::new(), Vec::new(), StorageData::new(Arc::from([])), Default::default(),
         )));
         let draws = picture_draw(StageId::Transparents, TRANSPARENT, DrawableTags::OBJECT, PassFilter::Transparent, DrawOrder::BackToFront);
         let stages = join_transparents(vec![draws, effect(), effect(), StageDesc::clear(StageId::FogScreen)]);

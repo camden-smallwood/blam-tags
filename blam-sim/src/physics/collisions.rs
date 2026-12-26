@@ -13,14 +13,18 @@ use blam_tags::math::real_math::{cross, dot, minus as sub, plus_scaled};
 use blam_tags::math::{RealMatrix4x3, RealPoint3d, RealVector3d};
 use blam_tags::{Reads, TagStruct, Want};
 
+use crate::geometry::geometry_sampling::CollisionMaterialInfo;
 use crate::objects::object_placement::{ObjectIndex, ObjectKinds};
-use crate::physics::collision_bsp::{CollisionBspModel, CollisionSurface, CollisionTestFlags, columns};
-use crate::physics::collision_instanced_geometry::InstancedGeometry;
+use crate::physics::collision_bsp::{
+    BspHit, CollisionBspModel, CollisionMaterialState, CollisionMaterialStates, CollisionSurface, CollisionTestFlags, columns,
+};
+use crate::physics::collision_instanced_geometry::{InstanceHit, InstancedGeometry};
 use crate::physics::havok_environment_halo4::{HavokCompound, HavokGroupFilter, HavokHit, QsTransform};
 use crate::scenario::scenario_constants::{BspIndex, BspMask};
 use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::structures::structure_parts::StructurePartContext;
 use crate::structures::structure_prefabs_halo4::{PrefabReferenceOutcome, StructurePrefabMerge};
+use crate::structures::structure_seams::SeamMap;
 use crate::tag_files::Tags;
 
 /// Finds the cluster holding a point.
@@ -52,6 +56,9 @@ pub struct BspCollision {
     /// block apiece with the same count (5-ce §A.1, 5-h2 §A1).
     pub leaf_clusters: Arc<[u16]>,
     pub instances: InstancedGeometry,
+    /// Which of the structure's materials the level has
+    /// ([`LevelCollision::connect_seams`]); all, as read from the tag.
+    pub materials: CollisionMaterialStates,
 }
 
 impl BspCollision {
@@ -75,7 +82,21 @@ impl BspCollision {
         for (definition, error) in &instances.unreadable {
             cx.notes.note(format!("instance definition {definition}: {error}"));
         }
-        BspCollision { structure: Arc::new(structure), leaf_clusters: structure_leaf_clusters(*root).into(), instances }
+        BspCollision {
+            structure: Arc::new(structure),
+            leaf_clusters: structure_leaf_clusters(*root).into(),
+            instances,
+            materials: CollisionMaterialStates::default(),
+        }
+    }
+
+    /// The structure's first hit (its instances are not asked), through the
+    /// seams the level has open: `collision_test_vector`'s structure part,
+    /// which gives the BSP's walk the table of its materials (Halo 3 Sapien
+    /// `0x1403F4680`, ODST `0x140454420`, Reach `0x140454BA0` and
+    /// `0x1404531C0`).
+    pub fn structure_test_vector(&self, p: RealPoint3d, v: RealVector3d, max_t: f32, f: CollisionTestFlags) -> Option<BspHit> {
+        self.structure.test_vector_with_materials(p, v, max_t, f, &self.materials)
     }
 
     /// The same with the shapes of the prefabs merged into the BSP (Halo 4,
@@ -202,6 +223,22 @@ pub trait ObjectColliders: Send + Sync + std::fmt::Debug {
     /// [`Self::test_vector`] passing through object `ignore`
     /// (`collision_test_vector`'s ignored object).
     fn test_vector_ignoring(&self, p: [f32; 3], v: [f32; 3], kinds: ObjectKinds, ignore: Option<ObjectIndex>) -> Option<ObjectHit>;
+
+    /// [`Self::test_vector`] passing through a whole family. A table that
+    /// knows no parents passes through its head alone.
+    fn test_vector_past(&self, p: [f32; 3], v: [f32; 3], past: PastFamily) -> Option<ObjectHit> {
+        self.test_vector_ignoring(p, v, past.kinds, Some(past.head))
+    }
+}
+
+/// What a cast that passes through an object and all that hangs on it meets.
+#[derive(Debug, Clone, Copy)]
+pub struct PastFamily {
+    pub kinds: ObjectKinds,
+    /// It and everything whose parent chain reaches it are passed through.
+    pub head: ObjectIndex,
+    /// Halo 4 and Halo 2 Anniversary: only objects with a fixed rigid body.
+    pub fixed_only: bool,
 }
 
 /// Where a vector hit the level.
@@ -216,6 +253,16 @@ pub struct LevelHit {
     /// Halo 4: the Havok hit (its render triangles through
     /// [`crate::physics::havok_environment_halo4::HavokEnvironment::render_triangles`]).
     pub havok: Option<HavokHit>,
+}
+
+impl LevelHit {
+    fn of_structure(index: BspIndex, bsp: &BspCollision, hit: &BspHit) -> Self {
+        Self { bsp: index, instance: None, surface: hit.surface, t: hit.t, point: hit.point, normal: bsp.structure.hit_normal(hit), havok: None }
+    }
+
+    fn of_instance(index: BspIndex, hit: &InstanceHit) -> Self {
+        Self { bsp: index, instance: Some(hit.instance), surface: hit.local.surface, t: hit.local.t, point: hit.point, normal: hit.normal, havok: None }
+    }
 }
 
 impl LevelCollision {
@@ -235,6 +282,27 @@ impl LevelCollision {
     /// BSP `index`, if loaded.
     pub fn bsp(&self, index: BspIndex) -> Option<&Arc<BspCollision>> {
         self.bsps.binary_search_by_key(&index, |(index, _)| *index).ok().map(|i| &self.bsps[i].1)
+    }
+
+    /// Sets which materials of BSP `index` the level has, from its active
+    /// BSPs' `seams` and the BSP's own `collision materials`. A material on a
+    /// seam whose two BSPs are active is absent, and from Reach on (the only
+    /// layouts with the flag) also one marked `is seam` on no seam (Halo 3
+    /// Sapien `0x140617AF0`, ODST `0x14069F520`, Reach `0x1405D4CF0`, Halo 4
+    /// `0x14082D6A0`). To be called for every BSP of the level each time its
+    /// BSPs change: a BSP taken over from another level brings that level's.
+    /// The BSP is copied only where the answer is new.
+    pub fn connect_seams(&mut self, index: BspIndex, materials: &[CollisionMaterialInfo], seams: &SeamMap) {
+        let Ok(at) = self.bsps.binary_search_by_key(&index, |(index, _)| *index) else { return };
+        let states = CollisionMaterialStates::new(materials.iter().map(|material| match material.seam_mapping {
+            Some(seam) if seams.is_connected(usize::from(seam)) => CollisionMaterialState::ConnectedSeam,
+            None if material.is_seam => CollisionMaterialState::UnmappedSeam,
+            Some(_) | None => CollisionMaterialState::Present,
+        }));
+        let bsp = &mut self.bsps[at].1;
+        if bsp.materials != states {
+            *bsp = Arc::new(BspCollision { materials: states, ..BspCollision::clone(bsp) });
+        }
     }
 
     fn active(&self, active: BspMask) -> impl Iterator<Item = (BspIndex, &BspCollision)> {
@@ -289,36 +357,32 @@ impl LevelCollision {
                 }
                 continue;
             }
-            if let Some(hit) = bsp.structure.test_vector(p, v, best_t, f)
+            if let Some(hit) = bsp.structure_test_vector(p, v, best_t, f)
                 && best.is_none_or(|b| hit.t < b.t)
             {
                 best_t = hit.t;
-                best = Some(LevelHit {
-                    bsp: index,
-                    instance: None,
-                    surface: hit.surface,
-                    t: hit.t,
-                    point: hit.point,
-                    normal: bsp.structure.hit_normal(&hit),
-                    havok: None,
-                });
+                best = Some(LevelHit::of_structure(index, bsp, &hit));
             }
             if let Some(hit) = bsp.instances.test_vector(p, v, best_t, f)
                 && best.is_none_or(|b| hit.local.t < b.t)
             {
                 best_t = hit.local.t;
-                best = Some(LevelHit {
-                    bsp: index,
-                    instance: Some(hit.instance),
-                    surface: hit.local.surface,
-                    t: hit.local.t,
-                    point: hit.point,
-                    normal: hit.normal,
-                    havok: None,
-                });
+                best = Some(LevelHit::of_instance(index, &hit));
             }
         }
         best
+    }
+
+    /// [`Self::test_vector`] on the BSPs' structures alone.
+    pub(crate) fn structure_hit(&self, active: BspMask, p: RealPoint3d, v: RealVector3d, f: CollisionTestFlags) -> Option<LevelHit> {
+        let hits = self.active(active).filter_map(|(index, bsp)| Some(LevelHit::of_structure(index, bsp, &bsp.structure_test_vector(p, v, 1.0, f)?)));
+        hits.min_by(|a, b| a.t.total_cmp(&b.t))
+    }
+
+    /// [`Self::test_vector`] on the BSPs' instances alone.
+    pub(crate) fn instance_hit(&self, active: BspMask, p: RealPoint3d, v: RealVector3d, f: CollisionTestFlags) -> Option<LevelHit> {
+        let hits = self.active(active).filter_map(|(index, bsp)| Some(LevelHit::of_instance(index, &bsp.instances.test_vector(p, v, 1.0, f)?)));
+        hits.min_by(|a, b| a.t.total_cmp(&b.t))
     }
 
     /// The first active BSP with a leaf at `p`, and the leaf: BSPs in index
@@ -429,13 +493,19 @@ fn prism_of(bsp: &CollisionBspModel, s: u32, matrix: Option<&RealMatrix4x3>) -> 
 
 /// The prisms in the sphere about `c` of radius `r` (`collision_get_features_in_sphere`
 /// with the effect's flags): each active BSP's structure, then its
-/// instances whose bounds reach the sphere, tested in their own space.
+/// instances whose bounds reach the sphere, tested in their own space. The
+/// structure's surfaces on a connected seam are left out; unlike a cast, this
+/// does not ask for `is seam` (Halo 3 Sapien `0x140666620`, Reach
+/// `0x140787150`, Halo 4 `0x1409088A0`).
 pub fn prisms_in_sphere(collision: &LevelCollision, active: BspMask, c: [f32; 3], r: f32) -> Vec<Prism> {
     let mut out = Vec::new();
     for (_, bsp) in collision.active(active) {
         let model = &bsp.structure;
         for s in model.surfaces_in_sphere(RealPoint3d { x: c[0], y: c[1], z: c[2] }, r) {
-            out.extend(prism_of(model, s, None));
+            let material = model.surfaces.get(s as usize).map_or(-1, |surface| surface.material);
+            if bsp.materials.state(material) != CollisionMaterialState::ConnectedSeam {
+                out.extend(prism_of(model, s, None));
+            }
         }
         let instances = &bsp.instances;
         for instance in instances.instances.iter() {
@@ -616,6 +686,64 @@ mod tests {
         assert_eq!(down(all), Some(2));
         assert_eq!(down(BspMask::EMPTY.with(4).with(7)), Some(7), "an empty BSP meets nothing");
         assert_eq!(down(BspMask::EMPTY.with(4)), None);
+    }
+
+    /// BSP 2 ends in a seam surface at z = 0 and BSP 4 has a wall behind it at
+    /// z = -1. With both active the ray passes the seam and meets the wall;
+    /// alone, BSP 2 is closed by it, also when it is taken over from the level
+    /// where it was open.
+    #[test]
+    fn a_ray_passes_a_seam_only_while_both_its_bsps_are_active() {
+        use crate::structures::structure_seams::{SeamBspInput, SeamIdentifierInput};
+
+        let on_seam = |bsp: BspIndex| SeamBspInput {
+            bsp,
+            seams: vec![SeamIdentifierInput { identifier: [1, 2, 3, 4], clusters: vec![(0, RealPoint3d { x: 0.5, y: 0.5, z: 0.0 })] }],
+            cluster_seam_indices: vec![vec![0]],
+        };
+        let mut wall = crate::physics::collision_bsp::tests::floor();
+        wall.planes[0].d = -1.0;
+        for vertex in &mut wall.vertices {
+            vertex.z = -1.0;
+        }
+        let seam = CollisionMaterialInfo { seam_mapping: Some(0), ..CollisionMaterialInfo::default() };
+        let from = RealPoint3d { x: 0.5, y: 0.5, z: 2.0 };
+        let down = |level: &LevelCollision| {
+            let active = level.bsps.iter().fold(BspMask::EMPTY, |mask, (index, _)| mask.with(*index));
+            level.test_vector(active, from, RealVector3d { i: 0.0, j: 0.0, k: -4.0 }, CollisionTestFlags::front_facing()).map(|hit| (hit.bsp, hit.point.z))
+        };
+
+        let mut level = LevelCollision::new();
+        level.insert(2, Arc::new(BspCollision { structure: Arc::new(crate::physics::collision_bsp::tests::floor()), ..BspCollision::default() }));
+        level.insert(4, Arc::new(BspCollision { structure: Arc::new(wall), ..BspCollision::default() }));
+        let both = SeamMap::build(&[on_seam(2), on_seam(4)], None);
+        level.connect_seams(2, std::slice::from_ref(&seam), &both);
+        level.connect_seams(4, &[CollisionMaterialInfo::default()], &both);
+        assert_eq!(down(&level), Some((4, -1.0)));
+        assert!(prisms_in_sphere(&level, BspMask::single(2), [0.5, 0.5, 0.1], 0.3).is_empty());
+
+        let open = level.bsp(2).unwrap().clone();
+        level.connect_seams(2, std::slice::from_ref(&seam), &both);
+        assert!(Arc::ptr_eq(&open, level.bsp(2).unwrap()), "the same answer keeps the BSP");
+
+        // The neighbour is not loaded: the same BSP is solid again.
+        let mut alone = LevelCollision::new();
+        alone.insert(2, Arc::clone(&open));
+        let one = SeamMap::build(&[on_seam(2)], None);
+        alone.connect_seams(2, std::slice::from_ref(&seam), &one);
+        assert_eq!(down(&alone), Some((2, 0.0)));
+        assert_eq!(prisms_in_sphere(&alone, BspMask::single(2), [0.5, 0.5, 0.1], 0.3).len(), 1);
+        assert_eq!(down(&level), Some((4, -1.0)), "the other level is as it was");
+
+        // Reach's `is seam` on no seam is absent to a cast, but not to the
+        // features about a point.
+        let unmapped = CollisionMaterialInfo { is_seam: true, ..CollisionMaterialInfo::default() };
+        alone.connect_seams(2, &[unmapped], &one);
+        assert_eq!(down(&alone), None);
+        assert_eq!(prisms_in_sphere(&alone, BspMask::single(2), [0.5, 0.5, 0.1], 0.3).len(), 1);
+        // With its seam named and not connected it is solid.
+        alone.connect_seams(2, &[CollisionMaterialInfo { is_seam: true, ..seam }], &one);
+        assert_eq!(down(&alone), Some((2, 0.0)));
     }
 
     #[test]

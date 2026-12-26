@@ -7,10 +7,9 @@
 //! Which classification draws a decorator is its class's, not its shader's
 //! (MCC `halo2_tag_test`'s `sub_94BB80`): a model draws through the rigid
 //! one, a screen-facing quad the seventh, an axis-rotating quad the eighth,
-//! a cross quad the first, and a decal `decorator_decal`'s first. The dx9
-//! classifications are translated: the dx11 ones carry the same bodies with a
-//! depth rewrite through an engine constant (`c[10]`) the preview's clip
-//! position has no need of.
+//! a cross quad the first, and a decal `decorator_decal`'s first. The dx11
+//! classifications are translated, which are what MCC runs. They work the
+//! depth out again through an engine constant (`c[10]`, [`OWN_DEPTH`]).
 
 use std::fmt::Write as _;
 
@@ -22,10 +21,16 @@ use crate::link_dx9::{VARYINGS, replace_reads};
 
 /// The inputs a vertex of Halo 2 can have. Its `TEXCOORD2` is the way the
 /// light comes in, which the shaders call `COLOR1`; `TEXCOORD2` is something
-/// else to them (`isq select`), so neither is fed.
-const FED: [&str; 11] = [
+/// else to them (`isq select`), so neither is fed. `BINORMAL1` is a sprite's
+/// second frame: of the kit's stages, only `particle` reads it.
+const FED: [&str; 12] = [
     "POSITION0", "NORMAL0", "TEXCOORD0", "TANGENT0", "BINORMAL0", "BLENDINDICES0", "BLENDWEIGHT0", "TEXCOORD1", "COLOR0", "TEXCOORD4", "TEXCOORD5",
+    "BINORMAL1",
 ];
+
+/// `c[10]`, from which MCC works the depth out again as `c10.z + c10.w * w`.
+/// The view here has its depth the other way round and gives it whole in c2.
+pub(super) const OWN_DEPTH: &str = "vec4(0.0, 0.0, l_oPos.z, 0.0)";
 
 /// `main` of a kit's vertex shader as GLSL with loose registers and names by
 /// semantic. The position leaves as the source computes it.
@@ -34,6 +39,7 @@ pub(super) fn kit_vertex_stage(source: &str, include: &mut Include<'_>) -> Resul
     let options = TranslateOptions {
         arguments: &[],
         integer_inputs: &[],
+        instance_vertices: None,
         lod_bias: false,
         constants: ConstantFamily::Dx9,
         scope: PassScope::Surface,
@@ -85,13 +91,13 @@ pub(super) fn as_dx9_stage(source: &str) -> String {
             turned = true;
             return "(-c[1])".to_owned();
         }
+        if row == "10" {
+            return OWN_DEPTH.to_owned();
+        }
         format!("c[{row}]")
     });
-    // Without registers there is no view to turn.
-    let mut source = match read {
-        Ok(read) if turned => read,
-        Ok(_) | Err(_) => source.to_owned(),
-    };
+    // Without registers there is nothing to replace.
+    let mut source = read.unwrap_or_else(|_| source.to_owned());
     let inputs: Vec<String> = source.lines().filter(|line| line.starts_with("in ")).map(str::to_owned).collect();
     for input in inputs {
         let Some((ty, name)) = input.trim_start_matches("in ").trim_end_matches(';').split_once(' ') else { continue };
@@ -100,19 +106,30 @@ pub(super) fn as_dx9_stage(source: &str) -> String {
         }
     }
 
-    dx9_outputs(source, turned)
+    dx9_outputs(source, "", &StageEnds { turned, after: "" })
 }
 
 /// Give a CE kit shader the same varying widths as the linked pixel stage.
 pub(super) fn as_halo1_stage(source: &str) -> String {
-    dx9_outputs(source.to_owned(), false)
+    dx9_outputs(source.to_owned(), "", &StageEnds { turned: false, after: "" })
 }
 
-fn dx9_outputs(mut source: String, turned: bool) -> String {
+/// What a stage needs once its own text has run.
+pub(super) struct StageEnds<'a> {
+    /// The text works with the view's y row turned over, and its position is
+    /// turned back.
+    pub(super) turned: bool,
+    /// Statements on the varyings, by the names the linker knows.
+    pub(super) after: &'a str,
+}
+
+/// `source` with its outputs named as the linker knows them, and a `main` that
+/// runs the statements `feed`, then the text's own.
+pub(super) fn dx9_outputs(mut source: String, feed: &str, ends: &StageEnds<'_>) -> String {
     let mut declarations = String::new();
-    let mut before = String::new();
+    let mut before = feed.to_owned();
     let mut after = String::new();
-    if turned {
+    if ends.turned {
         after.push_str("    gl_Position.y = -gl_Position.y;\n");
     }
     for (varying, semantic) in VARYINGS {
@@ -143,6 +160,7 @@ fn dx9_outputs(mut source: String, turned: bool) -> String {
             }
         }
     }
+    after.push_str(ends.after);
     // The body may return early, so it runs as a function of its own.
     source = source.replacen("void main() {\n", &format!("{declarations}void kit_stage_main() {{\n"), 1);
     let _ = write!(source, "void main() {{\n{before}    kit_stage_main();\n{after}}}\n");
@@ -158,7 +176,7 @@ fn resting(varying: &str) -> [&'static str; 4] {
 }
 
 /// Direct3D's value for an input no stream feeds: `(0, 0, 0, 1)`.
-fn unfed(ty: &str) -> &'static str {
+pub(super) fn unfed(ty: &str) -> &'static str {
     match ty {
         "vec4" => "vec4(0.0, 0.0, 0.0, 1.0)",
         "vec3" => "vec3(0.0)",
@@ -185,6 +203,18 @@ mod tests {
         let body = stage.find("    kit_stage_main();").unwrap();
         assert!(defaults < body, "defaults first, so the body's own writes stand");
         assert!(!stage.contains("v_COLOR0"));
+    }
+
+    /// `particle` takes a sprite's second frame from `BINORMAL1`, which stays an
+    /// input; one that no vertex has does not.
+    #[test]
+    fn a_sprites_second_frame_is_an_input() {
+        let kit = "float4 c[208] : register(c0);\n\
+            struct VS_OUTPUT { float4 oPos : POSITION; float4 oT1 : TEXCOORD1; };\n\
+            VS_OUTPUT main(float4 p : POSITION0, float4 next : BINORMAL1, float4 select : TEXCOORD2) {\n\
+            \x20   VS_OUTPUT o;\n    o.oPos = p + c[4];\n    o.oT1 = next * select;\n    return o;\n}\n";
+        let stage = as_dx9_stage(&kit_vertex_stage(kit, &mut |_: &str, _: &str| None).unwrap());
+        assert!(stage.contains("in vec4 a_BINORMAL1;\n") && stage.contains("vec4 a_TEXCOORD2 = vec4(0.0, 0.0, 0.0, 1.0);"), "{stage}");
     }
 
     /// A two-component texcoord keeps its value, widened with the default's

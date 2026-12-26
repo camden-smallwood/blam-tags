@@ -116,6 +116,8 @@ pub struct H4LightDefinition {
     /// Whether it shines on a weapon that nobody holds, too.
     pub always_on_for_weapon: bool,
     pub never_priority_cull: bool,
+    /// `Cinema Only`: a datum of it is not drawn while no cinematic plays.
+    pub cinema_only: bool,
     pub shadow_casting: bool,
     /// Seconds an effect's light lives; 0 or less: for good.
     pub destroy_after: f32,
@@ -182,6 +184,7 @@ impl H4LightDefinition {
             first_person_only: flagged("render first person only"),
             always_on_for_weapon: flagged("always on for weapon"),
             never_priority_cull: flagged("never priority cull"),
+            cinema_only: cinema_only(root),
             shadow_casting: flagged("shadow casting"),
             destroy_after: root.real("destroy light after"),
             gobo: root.reference("Gobo Tag Path").map(reference_of),
@@ -287,6 +290,21 @@ impl H4LightDefinition {
         };
         let tint = tint_of(now);
         Some(std::array::from_fn(|axis| self.color[axis] * tint[axis] * intensity * scale))
+    }
+
+    /// What its lens flare takes from it `now`: the color of its datum and the
+    /// value of its primary scale, which that color has in it already (Halo 4
+    /// Sapien 0x1412FBBC0 reads what 0x1412FC7B0 wrote; Halo 2 Anniversary
+    /// 0x1412FA740, 0x1412FB330). Neither the target color nor the cone nor the
+    /// way the light draws has a say. None for an effect's light, which is
+    /// drawn without a datum (0x1406486C0), and for one that is not active and
+    /// visible (0x1412FBEB0).
+    pub(crate) fn flare_glow(&self, now: &CarriedNow<'_>) -> Option<([f32; 3], f32)> {
+        if now.made_by_effect || self.reach(now).radius <= SMALLEST {
+            return None;
+        }
+        let color = self.datum_color(now).filter(|color| !too_dark(*color))?;
+        Some((color, now.scales[0].or_zero()))
     }
 
     /// How much of the light a camera `distance` away sees (`ApplyThrottles`,
@@ -591,8 +609,12 @@ pub fn gobo_rows(light: &Halo4DynamicLight) -> [[f32; 4]; 3] {
     [row(up, x, gobo.offset[0]), row(left, y, gobo.offset[1]), [forward[0], forward[1], forward[2], 0.0]]
 }
 
+fn cinema_only(root: TagStruct<'_>) -> bool {
+    root.field("Cinema Only").is_some_and(|field| field.enum_is("On"))
+}
+
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::objects::lights::tests::{curve, now};
     use crate::objects::object_functions::names::{FunctionName, FunctionValue, FunctionsAt};
@@ -609,6 +631,20 @@ mod tests {
             definition: Halo4LightDefinition { artistic: true, attenuation_start: 1.0, attenuation_end: 5.0, outer_cone: 90.0, inner_cone: 60.0, ..Default::default() },
             colour,
             screen_space,
+        }
+    }
+
+    #[test]
+    fn cinema_only_is_read_by_its_name() {
+        use blam_tags::{TagFieldData, TagFile};
+        for folder in ["halo4_mcc", "halo2amp_mcc"] {
+            let mut tag = TagFile::new(blam_tags::test_kits::definitions_root().join(folder).join("light.json")).unwrap();
+            let mut read = |value| {
+                let field = "Midnight_Light_Parameters/Cinema Only";
+                tag.root_mut().field_path_mut(field).unwrap().set(TagFieldData::CharEnum { value, name: None }).unwrap();
+                cinema_only(tag.root().descend("Midnight_Light_Parameters").unwrap())
+            };
+            assert_eq!([0, 1].map(&mut read), [false, true], "{folder}");
         }
     }
 
@@ -675,7 +711,7 @@ mod tests {
         H4LightFunction(NamedFunction { input: FunctionName::NONE, range: FunctionName::NONE, function: curve(constant) })
     }
 
-    fn light(intensity: Option<f32>) -> H4LightDefinition {
+    pub(in crate::objects) fn light(intensity: Option<f32>) -> H4LightDefinition {
         H4LightDefinition {
             tag: TagReference { group: None, path: String::new() },
             kind: H4LightKind::Spot,
@@ -695,6 +731,7 @@ mod tests {
             first_person_only: false,
             always_on_for_weapon: false,
             never_priority_cull: false,
+            cinema_only: false,
             shadow_casting: false,
             destroy_after: 0.0,
             gobo: Some(TagReference { group: None, path: "grille".into() }),
@@ -855,6 +892,24 @@ mod tests {
         let white = CarriedNow { change_color: Some([1.0; 3]), ..now(FunctionsAt::EMPTY, false) };
         let lit = light.lit(&white).expect("the control: a white light");
         assert_eq!(lit.color, [0.0, 0.0, 1.0], "wholly the target");
+    }
+
+    /// A flare takes the datum's color, not the one the target is mixed into,
+    /// and the primary scale once more beside it. A spot that is neither screen
+    /// space nor physically correct has one though we draw no light for it; an
+    /// effect's light, a dark one and one of no reach have none.
+    #[test]
+    fn a_flare_takes_the_datums_color_and_its_scale() {
+        let light = H4LightDefinition { target_color: [0.0, 0.0, 1.0], interpolation: Some(function(Some(1.0))), ..white_point() };
+        let white = CarriedNow { change_color: None, ..now(FunctionsAt::EMPTY, false) };
+        assert_eq!(light.lit(&white).expect("a light").color, [0.0, 0.0, 1.0], "the control: the light is wholly the target");
+        assert_eq!(light.flare_glow(&white), Some(([0.5; 3], 0.5)));
+        assert_eq!(light.flare_glow(&CarriedNow { made_by_effect: true, ..white }), None, "an effect's");
+        let off = CarriedNow { scales: [FunctionValue::OFF, FunctionValue::ON], ..white };
+        assert_eq!(light.flare_glow(&off), None, "its scale is off");
+        assert_eq!(H4LightDefinition { end: function(Some(0.0)), ..white_point() }.flare_glow(&white), None, "no reach");
+        let forward = H4LightDefinition { kind: H4LightKind::Spot, screenspace: false, inner: 60.0, ..white_point() };
+        assert!(forward.lit(&white).is_none() && forward.flare_glow(&white).is_some());
     }
 
     fn kit_light(tags: &crate::tag_files::Tags, path: &str) -> H4LightDefinition {

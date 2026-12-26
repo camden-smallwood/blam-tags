@@ -1,63 +1,90 @@
 //! Textured quads that are made anew every frame: lens flares, sprites,
-//! widgets, antennas and weather, of Halo CE and Halo 2 above all.
+//! widgets, antennas and weather, each drawn by the shaders of the user's kit.
 //!
 //! A feature lists its quads, one [`QuadRecord`] each, in a [`QuadList`] of the
-//! view. The list is one storage buffer; the vertex stage makes four corners of
-//! a record, so nothing is repeated for a corner and nothing is cut by a fixed
+//! view. As in the games the CPU works out the corners, once a view, and the
+//! list is one storage buffer for all of its draws, so nothing is cut by a fixed
 //! number of slots. Quads whose corners are free (particle sprites, light
-//! volumes, antennas) come as four `CornerRecord`s
+//! volumes, antennas) come as four [`CornerRecord`]s from the start
 //! ([`QuadProgram::reading_corners`]).
 //!
-//! [`QuadProgram`] holds the materials: one for each look and image that a
-//! world can show, made at load. A draw is a range of the view's index list
+//! The kits' vertex shaders read a vertex stream. A few statements in front of
+//! their `main` take its place and pick the corner by the vertex index
+//! ([`VertexFeed`], and [`BlobFeed`] before Halo 2's built-in pixel shaders).
+//! There are two such texts for all games: [`CORNER_CODE`] for the corners and
+//! [`flare_code`] for a flare, whose quad also follows its occlusion count.
+//!
+//! [`QuadShaders`] makes the pass of a look, [`QuadProgram`] holds the
+//! materials: one for each look and image that a world can show, made at load. A
+//! draw is a range of the view's index list
 //! ([`ViewIndices`](crate::render::render_stages::ViewIndices)) with six
 //! indices a quad ([`quad_indices`]), on an instance of [`quad_mesh`].
 
+use std::fmt::Write as _;
 use std::ops::Range;
 use std::sync::{Arc, LazyLock, OnceLock};
 
-use blam_shade::engine_constants::DRAW_WGSL;
-use blam_shade::interface::{BlockLifetime, TextureKind};
+use blam_shade::dxbc::{Library, Role};
+use blam_shade::engine_constants::{ConstantFamily, PassScope};
+use blam_shade::interface::{
+    BlockLifetime, SamplerBinding, StorageBinding, TEXTURE_GROUP, TRANSLATED_BINDINGS, TextureBinding, TextureKind, UniformBlock, WgpuInterface, remap,
+    sampler_binding, texture_binding,
+};
+use blam_shade::link_dx9::VERTEX_BANK;
+use blam_shade::shader_library::engine_shaders::{
+    HALO3_LENS_FLARE, HALO3_TRANSPARENT, HALO4_LENS_FLARE, HALO4_TRANSPARENT, REACH_LENS_FLARE, REACH_TRANSPARENT,
+};
+use blam_shade::shader_library::{Halo1Vertex, PassRequest, ShaderSources, TranslatedPass};
 use blam_shade::stage::ShaderStage;
+use blam_shade::translate::blob_vertex_halo2::{BlobFeed, BlobVertexShader};
+use blam_shade::uniform_writer::{UniformValue, UniformWriter};
+use blam_shade::vertex_feed::{FEED_BUFFER, VertexFeed, constants_from_stage};
 use blam_sim::bitmaps::bitmap_group_halo1::{Anchor, CeSecondaryMap};
 use blam_sim::camera::camera_rules::CameraRules;
 use blam_sim::effects::lens_flares::{FlareInput, FlareMath, FlarePass, FlareQuad, FlareSprite, LensFlareDefinition};
 use blam_sim::render::render_blend_halo1::FramebufferBlend;
-use blam_sim::render::render_view::{View, reversed_projection, view_frame_of};
+use blam_sim::render::render_view::{View, mat_row, reversed_projection, view_frame_of};
+use blam_sim::render_methods::shader_files::TagShaderFiles;
 use blam_sim::tag_files::tag_options_halo1::FadeMode;
-use blam_tags::math::real_math::Aabb;
+use blam_tags::game::GameId;
+use blam_tags::math::real_math::{Aabb, cross, length, minus, plus_scaled, unit_unless_under_1e_4};
 use blam_tags::render_method::AlphaBlendMode;
 
 use crate::cache::texture_cache::TextureKey;
 use crate::cache::texture_table::TextureTable;
+use crate::decorators::decorators_halo2::view_constant_rows;
+use crate::effects::effect_feed::{CornerRecord, ParticleFog};
 use crate::effects::weather::WeatherDraw;
 use crate::main::preview_load::{LayerOutput, SceneBase};
+use crate::objects::antennas::facing_share;
 use crate::rasterizer::rasterizer_occlusion_queries::FlarePatch;
 use crate::rasterizer::rasterizer_dynamic_buffer::BindingWriter;
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::rasterizer::rasterizer_states::{BlendKey, CompareKey, CullKey, PassState, StencilKey};
 use crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout;
-use crate::rasterizer::rasterizer_wgsl::{TO_CLIP_WGSL, block};
 use crate::render::render_frame_ids::TargetId;
 use crate::render::render_mesh::{MeshDesc, MeshPart, PartKind};
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_sort::SortKey;
 use crate::render::render_stages::TargetRef;
+use crate::render::screen_postprocess_halo2::{BlobRecipe, BlobValues, BlobVertex, H2BlobMaterial, kit_vertex};
 use crate::render::views::render_view_frame::GameView;
 use crate::render_methods::gen3_entries::StateRule;
+use crate::render_methods::material_build::{MaterialBuild, fault_text};
 use crate::render_methods::material_pass_rules::Gen3Rules;
 use crate::render_methods::render_method_submit::{
-    DrawContext, EntryFacts, EntryName, MaterialEntry, MaterialId, MaterialPasses, MaterialTexture, PassRef, StorageData, VertexKind,
+    DrawContext, EntryFacts, EntryName, MaterialEntry, MaterialId, MaterialPasses, MaterialTexture, PassRef, StorageData, VertexKind, next_revision,
 };
-use crate::render_methods::shader_pass::ShaderPass;
+use crate::render_methods::shader_pass::{ShaderPass, named_texture};
 
 // ---------------------------------------------------------------------------
 // Records
 
-/// One quad, one record: 96 bytes, expanded in the vertex stage.
+/// One quad, one record: 96 bytes, expanded once a view ([`QuadList`]; Halo 2's
+/// weather expands it in front of its vertex shader).
 ///
-/// A flare ([`QuadLook::Flare`]) has no registration and no axis; the count of
-/// what hides it stands in their place ([`QuadRecord::counted`]).
+/// A flare ([`QuadLook::Flare`]) has no registration and no axis; the counts of
+/// what hides it stand in the place of the axis ([`QuadRecord::counted`]).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct QuadRecord {
@@ -98,6 +125,10 @@ impl QuadRecord {
     /// Its height runs along `axis`, its width square to that and to the
     /// camera's forward (Halo 2's rain, M `0x6AACA0`).
     pub const STREAK: u32 = 4;
+    /// A flare that does not face the camera: `half` leads from its middle to
+    /// its right edge and `registration` to its top edge, along the camera's
+    /// right and up ([`FlareSprite::world_axes`]).
+    pub const SPANNED: u32 = 5;
 
     /// The upper edge has the color `tint`.
     pub const TWO_ENDS: u32 = 1 << 8;
@@ -125,9 +156,14 @@ impl QuadRecord {
             FlareQuad::TurnedThenSized => (Self::TURNED_THEN_SIZED, -sprite.rotation, false),
             FlareQuad::TurnedBackThenSized => (Self::TURNED_THEN_SIZED, sprite.rotation, false),
         };
+        let (shape, rotation, half, registration) = match sprite.world_axes {
+            Some([right, top]) => (Self::SPANNED, 0.0, right, top),
+            None => (shape, rotation, sprite.extent, [0.0; 2]),
+        };
         let [red, green, blue] = sprite.color;
         let tint = match (sprite.highlight, sprite.tint) {
-            (Some(factor), _) => [(1.0 - red) * factor, (1.0 - green) * factor, (1.0 - blue) * factor, 6.0],
+            // Halo 2's shader takes the color off the highlight itself.
+            (Some(factor), _) => [factor, factor, factor, 6.0],
             (None, Some([factor, power])) => [factor, factor, factor, power],
             (None, None) => [0.0; 4],
         };
@@ -155,8 +191,8 @@ impl QuadRecord {
         Self {
             center: sprite.center,
             rotation,
-            half: sprite.extent,
-            registration: [0.0; 2],
+            half,
+            registration,
             uv: if head_down { [0.0, 1.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0, 1.0] },
             color: [red, green, blue, sprite.alpha],
             tint,
@@ -171,7 +207,6 @@ impl QuadRecord {
     pub fn counted(mut self, counts: FlareTexels) -> Self {
         let texel = |at: Option<u32>| at.map_or(-1.0, |at| at as f32);
         self.axis = [texel(counts.texels[0]), texel(counts.texels[1]), 0.0];
-        self.registration = counts.expected;
         self
     }
 }
@@ -182,14 +217,11 @@ pub struct FlareTexels {
     /// Of the outer patch and of Halo 2's inner one, counted row by row.
     /// `None`: there is no such patch, or it is not tested.
     pub texels: [Option<u32>; 2],
-    /// What the texel holds when nothing hides the patch: 1 when it holds a
-    /// share already.
-    pub expected: [f32; 2],
 }
 
 impl FlareTexels {
     /// Never hidden.
-    pub const UNTESTED: Self = Self { texels: [None; 2], expected: [1.0; 2] };
+    pub const UNTESTED: Self = Self { texels: [None; 2] };
 }
 
 /// Camera-facing depth patches, retaining all their corners even off screen.
@@ -213,21 +245,29 @@ pub struct QuadImage(pub u32);
 /// name is a compile error, not a default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuadLook {
-    /// Halo CE sprites, contrails, weather (`CeSpriteLook`): the `effect`
-    /// shader. `second`: the second map's anchor if it has one.
-    /// `writes_depth`: each pixel is tested at a depth of its own, which only a
-    /// `zsprite` map moves; nothing is ever written into the depth buffer.
-    /// `fades` is worked out here for a [`QuadRecord`] that does not face the
-    /// camera; a `CornerRecord` brings its fade.
-    Halo1 { blend: FramebufferBlend, nonlinear_tint: bool, second: Option<Anchor>, fades: FadeMode, writes_depth: bool },
-    /// Halo CE glows, light volumes and lightning; `additive` or alpha blend.
+    /// Halo CE sprites, contrails, glows, lightning and weather
+    /// (`CeSpriteLook`): `effect*.vsh` + `eff_*.psh` ([`effect_files`]).
+    /// `second`: the second map's anchor if it has one. With a `zsprite` map
+    /// each pixel is tested at a depth of its own; nothing is ever written into
+    /// the depth buffer. `fades` is worked out here for a [`QuadRecord`] that
+    /// does not face the camera; a [`CornerRecord`] brings its fade.
+    Halo1 { blend: FramebufferBlend, nonlinear_tint: bool, second: Option<Anchor>, fades: FadeMode },
+    /// Halo CE's light volumes (CE Sapien `0x738840`): `widget.vsh` +
+    /// `widget_sprite.psh`, bound at `0x61B1E0`; `additive` or alpha blend.
     Halo1Plain { additive: bool },
-    /// Halo 2's sprites, contrails, liquids and light volumes, and widgets of
-    /// the later games, under the widgets' depth state.
+    /// The antennas of Halo 3 and later: `transparent`, which ODST's
+    /// `draw_textured_transparent_quad` binds at `0x1408B3720`. Under the
+    /// widgets' depth state.
     Widget(AlphaBlendMode),
-    /// `SRC_ALPHA, ONE` into color.
+    /// Added into color. Halo CE draws its flares as widgets too (CE Sapien
+    /// `0x62CB00`), Halo 2 with `lens_flare` and the built-in `lens_flare.flare`
+    /// (Sapien `0xA98030`), the later games with their explicit `lens_flare`
+    /// ([`FlareRules`](blam_sim::effects::lens_flares::FlareRules) has the
+    /// addresses).
     Flare { depth_tested: bool },
-    /// `SRC_ALPHA, ONE_MINUS_SRC_ALPHA` into color only.
+    /// `SRC_ALPHA, ONE_MINUS_SRC_ALPHA` into color only: Halo CE (CE Sapien
+    /// `0x735620`) with its `effect` shader, Halo 2 (Sapien `0xA67710`) with
+    /// `effect` + the built-in `widget.additive_simple`.
     Antenna,
 }
 
@@ -240,13 +280,18 @@ pub struct QuadKey {
     pub second: Option<QuadImage>,
 }
 
-/// The same before it is loaded: what a feature gives for a definition
-/// (`EffectMaterial::Quads`).
-#[derive(Debug, Clone)]
+/// The same before it is listed: what a feature gives for a definition
+/// (`EffectMaterial::Quads`), with the pass that draws it
+/// ([`QuadShaders::source`]).
+#[derive(Clone)]
 pub struct QuadSource {
     pub look: QuadLook,
     pub image: MaterialTexture,
     pub second: Option<MaterialTexture>,
+    /// Answers for [`QUADS`].
+    passes: Arc<dyn MaterialPasses>,
+    /// The draw's block of a Halo CE pass, whose registers follow the view.
+    registers: Option<UniformBlock>,
 }
 
 /// Quads of one look and one image; runs are cut by key, never by a fixed
@@ -265,9 +310,9 @@ pub struct QuadBatch {
 pub struct QuadList {
     pub records: Vec<QuadRecord>,
     pub batches: Vec<QuadBatch>,
-    /// The records as the stages bind them: one buffer for all draws of the
-    /// view.
-    data: OnceLock<StorageData>,
+    /// The corners as the stages bind them, one buffer for all draws, and the
+    /// view they were worked out for.
+    data: OnceLock<(View, StorageData)>,
 }
 
 impl QuadList {
@@ -283,16 +328,181 @@ impl QuadList {
         }
     }
 
-    fn storage(&self) -> StorageData {
+    /// The corners as `view` sees them. A list belongs to one view; for another
+    /// one (a mirror's) they are worked out again.
+    fn storage(&self, view: &View) -> StorageData {
         if self.records.is_empty() {
             return NO_QUADS.clone();
         }
-        self.data.get_or_init(|| StorageData::new(Arc::from(bytemuck::cast_slice::<QuadRecord, u8>(&self.records)))).clone()
+        let (seen_from, data) = self.data.get_or_init(|| (*view, self.corners(view)));
+        if seen_from == view { data.clone() } else { self.corners(view) }
+    }
+
+    fn corners(&self, view: &View) -> StorageData {
+        let axes = CameraAxes::of(view);
+        let mut bytes = Vec::with_capacity(self.records.len() * size_of::<FlareCorners>().max(4 * size_of::<CornerRecord>()));
+        for batch in &self.batches {
+            let first = batch.first as usize;
+            for quad in self.records.get(first..first + batch.count as usize).unwrap_or_default() {
+                match batch.key.look {
+                    QuadLook::Flare { .. } => bytes.extend_from_slice(bytemuck::bytes_of(&flare_corners(quad, &axes))),
+                    QuadLook::Halo1 { fades, .. } => bytes.extend_from_slice(bytemuck::bytes_of(&sprite_corners(quad, &axes, fades))),
+                    QuadLook::Halo1Plain { .. } | QuadLook::Widget(_) | QuadLook::Antenna => {
+                        bytes.extend_from_slice(bytemuck::bytes_of(&sprite_corners(quad, &axes, FadeMode::None)));
+                    }
+                }
+            }
+        }
+        StorageData::new(bytes.into())
     }
 }
 
-/// One record that draws nothing: a stage always has something to bind.
-static NO_QUADS: LazyLock<StorageData> = LazyLock::new(|| StorageData::new(Arc::from([0u8; size_of::<QuadRecord>()].as_slice())));
+/// One quad that covers nothing: a stage always has something to bind.
+static NO_QUADS: LazyLock<StorageData> = LazyLock::new(|| StorageData::new(Arc::from([0u8; 4 * size_of::<CornerRecord>()])));
+
+/// The rows of `view`'s clip matrix, as a register bank holds them.
+pub(crate) fn clip_rows(view: &View) -> [[f32; 4]; 4] {
+    let clip = view.view_projection();
+    std::array::from_fn(|row| mat_row(&clip, row))
+}
+
+/// Where the corners of a view's quads go.
+struct CameraAxes {
+    eye: [f32; 3],
+    rows: [[f32; 4]; 4],
+    right: [f32; 3],
+    up: [f32; 3],
+    ahead: [f32; 3],
+    /// Clip units of a world unit along `right` and `up`.
+    scale: [f32; 2],
+}
+
+impl CameraAxes {
+    fn of(view: &View) -> Self {
+        let rows = clip_rows(view);
+        let [x, y, _, w] = rows.map(|[x, y, z, _]| [x, y, z]);
+        Self {
+            eye: view.position,
+            rows,
+            right: unit_unless_under_1e_4(x),
+            up: unit_unless_under_1e_4(y),
+            ahead: unit_unless_under_1e_4(w),
+            scale: [length(x), length(y)],
+        }
+    }
+
+    fn clip(&self, [x, y, z]: [f32; 3]) -> [f32; 4] {
+        self.rows.map(|row| row[0] * x + row[1] * y + row[2] * z + row[3])
+    }
+}
+
+/// The corners left bottom, right bottom, left top, right top, y up.
+const CORNERS: [[f32; 2]; 4] = [[-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0], [1.0, 1.0]];
+
+fn corner_uv([left, top, right, bottom]: [f32; 4], [x, y]: [f32; 2]) -> [f32; 2] {
+    [if x > 0.0 { right } else { left }, if y > 0.0 { top } else { bottom }]
+}
+
+fn clockwise([x, y]: [f32; 2], angle: f32) -> [f32; 2] {
+    let (sin, cos) = angle.sin_cos();
+    [x * cos + y * sin, y * cos - x * sin]
+}
+
+impl QuadRecord {
+    /// From the center to the point `p` of the unit square, along right and up.
+    fn offset_of(&self, [x, y]: [f32; 2]) -> [f32; 2] {
+        let [half_x, half_y] = self.half;
+        match self.kind & Self::SHAPES {
+            Self::TURNED_THEN_SIZED => {
+                let [x, y] = clockwise([x, y], self.rotation);
+                [x * half_x, y * half_y]
+            }
+            Self::SPANNED => {
+                let [top_x, top_y] = self.registration;
+                [x * half_x + y * top_x, x * half_y + y * top_y]
+            }
+            _ => clockwise([x * half_x, y * half_y], self.rotation),
+        }
+    }
+}
+
+/// A sprite's corners in the world. The radius that a `zsprite` map would move
+/// it by stands where particles of later games have their black point.
+fn sprite_corners(quad: &QuadRecord, axes: &CameraAxes, fades: FadeMode) -> [CornerRecord; 4] {
+    let to_quad = unit_unless_under_1e_4(minus(quad.center, axes.eye));
+    let axis = unit_unless_under_1e_4(quad.axis);
+    let (across, up) = match quad.kind & QuadRecord::SHAPES {
+        QuadRecord::PARALLEL => (axis, unit_unless_under_1e_4(cross(to_quad, axis))),
+        QuadRecord::PERPENDICULAR => {
+            let aside = if axis[2] * axis[2] > 0.99 { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] };
+            let across = unit_unless_under_1e_4(cross(axis, aside));
+            (across, cross(across, axis))
+        }
+        QuadRecord::STREAK => (unit_unless_under_1e_4(cross(axis, axes.ahead)), axis),
+        _ => (axes.right, axes.up),
+    };
+    let fade = match quad.kind & QuadRecord::SHAPES {
+        QuadRecord::PARALLEL | QuadRecord::PERPENDICULAR => facing_share(fades, cross(across, up), to_quad),
+        _ => 1.0,
+    };
+    CORNERS.map(|[x, y]| {
+        let [right, above] = quad.offset_of([x - quad.registration[0], y - quad.registration[1]]);
+        CornerRecord {
+            position: plus_scaled(plus_scaled(quad.center, across, right), up, above),
+            uv: corner_uv(quad.uv, [x, y]),
+            color: if quad.kind & QuadRecord::TWO_ENDS != 0 && y > 0.0 { quad.tint } else { quad.color },
+            black_point: quad.half[0],
+            fade,
+            ..CornerRecord::default()
+        }
+    })
+}
+
+/// A flare's quad as [`flare_code`] reads it: 8 rows. The places are those of
+/// the target, -1 to 1 with y up: all corners stand at the depth of the middle.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+struct FlareCorners {
+    /// How far each corner stands from the middle, and its map coordinates.
+    corners: [[f32; 4]; 4],
+    middle: [f32; 4],
+    color: [f32; 4],
+    tint: [f32; 4],
+    /// The texels of [`QuadRecord::counted`].
+    counts: [f32; 2],
+    kind: u32,
+    unused: u32,
+}
+
+fn flare_corners(quad: &QuadRecord, axes: &CameraAxes) -> FlareCorners {
+    let [x, y, mut z, w] = axes.clip(quad.center);
+    if quad.kind & QuadRecord::HALO1_FLARE != 0 {
+        // CE uses its own flare planes (0x62CB57), although the counter measures
+        // visibility against the picture's projection.
+        let (near, far) = CameraRules::HALO1.flare_planes;
+        let projection = reversed_projection(1.0, 1.0, near, far);
+        z = -projection[2][2] * w + projection[3][2];
+    }
+    // Of a spanned one a 0 says that an edge is level or upright.
+    let shown = w > 0.0 && (quad.kind & QuadRecord::SHAPES == QuadRecord::SPANNED || !quad.half.contains(&0.0));
+    let corner = |[x, y]: [f32; 2]| {
+        let [right, above] = quad.offset_of([x, y]);
+        let [u, v] = if quad.kind & QuadRecord::SIDEWAYS != 0 { [(y + 1.0) * 0.5, (x + 1.0) * 0.5] } else { corner_uv(quad.uv, [x, y]) };
+        [right * axes.scale[0] / w, above * axes.scale[1] / w, u, v]
+    };
+    FlareCorners {
+        corners: if shown { CORNERS.map(corner) } else { [[0.0; 4]; 4] },
+        middle: if shown { [x / w, y / w, z / w, 1.0] } else { OUTSIDE },
+        color: quad.color,
+        tint: quad.tint,
+        counts: [quad.axis[0], quad.axis[1]],
+        kind: quad.kind,
+        unused: 0,
+    }
+}
+
+/// A place that no target shows.
+const OUTSIDE: [f32; 4] = [2.0, 2.0, 2.0, 1.0];
 
 /// Two triangles of the corners left bottom, right bottom, left top, right top.
 const TRIANGLES: [u32; 6] = [0, 1, 2, 2, 1, 3];
@@ -313,26 +523,16 @@ pub fn quad_mesh(material: MaterialId) -> MeshDesc {
 // ---------------------------------------------------------------------------
 // The program
 
-/// What a draw reads: the storage of the quads, and a weight on their alpha.
-pub struct QuadsNow {
-    pub quads: StorageData,
-    pub weight: f32,
-}
-
-/// Finds the quads of a key in a view.
-pub type QuadsOf = dyn Fn(&DrawContext<'_>, &QuadKey) -> Option<QuadsNow> + Send + Sync;
-
-#[derive(Clone)]
+#[derive(Debug, Clone, Copy)]
 enum QuadReads {
     /// The lists of the view: its flares for [`QuadLook::Flare`], else the
     /// weather that shows the key.
     View,
-    Corners(Arc<QuadsOf>),
+    /// The corners of the effect stage of a draw.
+    Stage,
 }
 
-/// Program and states by look; reads `QuadRecord`s, or four `CornerRecord`s a
-/// quad where the corners are free. Two entries: color only, and color with a
-/// depth of the pixel's own (`QuadLook::Halo1`'s `writes_depth`).
+/// The materials of the quads of one feature.
 pub struct QuadProgram {
     reads: QuadReads,
     images: Vec<QuadPicture>,
@@ -359,10 +559,10 @@ impl QuadProgram {
         Self { reads: QuadReads::View, images: Vec::new(), materials: Vec::new() }
     }
 
-    /// Reads four `CornerRecord`s a quad, in the order left bottom, right
-    /// bottom, left top, right top, from the storage that `corners` finds.
-    pub fn reading_corners(corners: Arc<QuadsOf>) -> Self {
-        Self { reads: QuadReads::Corners(corners), images: Vec::new(), materials: Vec::new() }
+    /// Reads four [`CornerRecord`]s a quad, in the order left bottom, right
+    /// bottom, left top, right top, from the effect stage of a draw.
+    pub fn reading_corners() -> Self {
+        Self { reads: QuadReads::Stage, images: Vec::new(), materials: Vec::new() }
     }
 
     /// At load, for every look and image that can come; the same source again
@@ -382,7 +582,14 @@ impl QuadProgram {
         let second = source.second.as_ref().map(|second| self.image(second, map));
         let key = QuadKey { look: source.look, image, second };
         if self.material(key).is_none() {
-            let passes = Arc::new(QuadMaterial::new(key, source, map.cloned(), self.reads.clone()));
+            let passes = Arc::new(QuadMaterial {
+                revision: next_revision(),
+                key,
+                reads: self.reads,
+                passes: Arc::clone(&source.passes),
+                registers: source.registers.clone(),
+                second_map: map.cloned(),
+            });
             let material = sink.material(MaterialEntry { passes, origin: None, wants_scope_camera: false });
             self.materials.push((key, material));
         }
@@ -412,18 +619,16 @@ impl LayerOutput for QuadProgram {
 }
 
 /// The view's own list with the quads of `key`.
-fn view_quads(game: &GameView, key: &QuadKey) -> Option<QuadsNow> {
-    let whole = |list: &QuadList| QuadsNow { quads: list.storage(), weight: 1.0 };
+fn view_quads(draw: &DrawContext<'_>, key: &QuadKey) -> Option<StorageData> {
+    let whole = |list: &QuadList| list.storage(draw.view);
     let of_weather = |feeds: &[WeatherDraw]| {
         feeds.iter().find_map(|draw| match draw {
-            WeatherDraw::Quads { feed, weight } if feed.batches.iter().any(|batch| batch.key == *key) => {
-                Some(QuadsNow { quads: feed.storage(), weight: *weight })
-            }
+            WeatherDraw::Quads { feed } if feed.batches.iter().any(|batch| batch.key == *key) => Some(whole(feed)),
             WeatherDraw::Quads { .. } | WeatherDraw::System { .. } | WeatherDraw::Rain { .. } => None,
         })
     };
     let flares = matches!(key.look, QuadLook::Flare { .. });
-    match game {
+    match &draw.frame.game {
         GameView::Halo1(view) if flares => Some(whole(&view.flares.flares.quads)),
         GameView::Halo2(view) if flares => Some(whole(&view.flares.flares.quads)),
         GameView::Halo3(view) if flares => Some(whole(&view.flares.quads)),
@@ -441,118 +646,55 @@ fn view_quads(game: &GameView, key: &QuadKey) -> Option<QuadsNow> {
 const QUADS: EntryName = EntryName("quads");
 
 struct QuadMaterial {
+    revision: u64,
     key: QuadKey,
     reads: QuadReads,
-    pass: Arc<ShaderPass>,
+    passes: Arc<dyn MaterialPasses>,
+    registers: Option<UniformBlock>,
     second_map: Option<Arc<CeSecondaryMap>>,
-}
-
-impl QuadMaterial {
-    fn new(key: QuadKey, source: &QuadSource, second_map: Option<Arc<CeSecondaryMap>>, reads: QuadReads) -> Self {
-        let stages = &*STAGES;
-        let (fragment, second) = match key.look {
-            QuadLook::Halo1 { second, writes_depth, .. } => {
-                let white = || TextureTable::constant(TextureKind::D2, [255; 4], SamplerState::LINEAR_CLAMP);
-                let own_depth = writes_depth || second == Some(Anchor::Zsprite);
-                let map = source.second.clone().unwrap_or_else(white);
-                (if own_depth { &stages.effect_depth } else { &stages.effect }, Some(map))
-            }
-            QuadLook::Halo1Plain { .. } | QuadLook::Widget(_) | QuadLook::Antenna => (&stages.plain, None),
-            QuadLook::Flare { .. } => {
-                let counts = MaterialTexture::frame(TargetRef::Frame(TargetId::FlareCounts), SamplerState::point_clamp());
-                (&stages.flare, Some(counts))
-            }
-        };
-        let vertex = match (&reads, key.look) {
-            (QuadReads::Corners(_), _) => &stages.corners,
-            (QuadReads::View, QuadLook::Flare { .. }) => &stages.flares,
-            (QuadReads::View, QuadLook::Halo1 { .. } | QuadLook::Halo1Plain { .. } | QuadLook::Widget(_) | QuadLook::Antenna) => &stages.quads,
-        };
-        let kinds: &'static [TextureKind] = if second.is_some() { &[TextureKind::D2, TextureKind::D2] } else { &[TextureKind::D2] };
-        let buffer = match &reads {
-            QuadReads::View => "quads",
-            QuadReads::Corners(_) => "corners",
-        };
-        let mut pass = ShaderPass::wgsl(Arc::clone(vertex), Some(Arc::clone(fragment)), kinds)
-            .layout(placeholder_layout().id())
-            .state(quad_state(key.look))
-            .texture("map", source.image.clone())
-            .storage(buffer, NO_QUADS.clone());
-        if let Some(image) = second {
-            pass = pass.texture("second", image);
-        }
-        let pass = pass.build().expect("the shared quad shader's own bindings");
-        Self { key, reads, pass, second_map }
-    }
-
-    /// The `Look` block of the stages: 64 bytes.
-    fn look(&self, weight: f32, time: f64) -> [f32; 16] {
-        let (blend, nonlinear, second, fades) = match self.key.look {
-            QuadLook::Halo1 { blend, nonlinear_tint, second, fades, .. } => (blend.shader_number(), nonlinear_tint, second, fades),
-            QuadLook::Halo1Plain { .. } | QuadLook::Widget(_) | QuadLook::Flare { .. } | QuadLook::Antenna => (0, false, None, FadeMode::None),
-        };
-        let fades = match fades {
-            FadeMode::None => 0.0,
-            FadeMode::WhenPerpendicular => 1.0,
-            FadeMode::WhenParallel => 2.0,
-        };
-        // Without a map of its own that moves, the second lies as the first.
-        let (rows, scale) = match &self.second_map {
-            Some(map) => {
-                let drawn = map.draw(time, 1.0);
-                (drawn.rows, drawn.radius)
-            }
-            None => ([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]], 1.0),
-        };
-        let mode = second.map_or(0, Anchor::shader_mode);
-        let mut values = [0.0; 16];
-        values[..4].copy_from_slice(&[blend as f32, f32::from(u8::from(nonlinear)), mode as f32, fades]);
-        values[4..8].copy_from_slice(&rows[0]);
-        values[8..12].copy_from_slice(&rows[1]);
-        values[12..14].copy_from_slice(&[weight, scale]);
-        if matches!(self.key.look, QuadLook::Flare { .. }) {
-            let (near, far) = CameraRules::HALO1.flare_planes;
-            let projection = reversed_projection(1.0, 1.0, near, far);
-            values[14..].copy_from_slice(&[-projection[2][2], projection[3][2]]);
-        }
-        if second == Some(Anchor::Zsprite) {
-            values[14] = ZSPRITE_NEAR;
-        }
-        values
-    }
 }
 
 impl MaterialPasses for QuadMaterial {
     fn revision(&self) -> u64 {
-        self.pass.revision()
+        self.revision
     }
 
-    fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
-        self.pass.pass(entry, vertex)
+    fn pass(&self, _: EntryName, vertex: VertexKind) -> Option<PassRef> {
+        self.passes.pass(QUADS, vertex)
     }
 
-    fn facts(&self, entry: EntryName) -> EntryFacts {
-        EntryFacts { animates: true, instanced: false, ..self.pass.facts(entry) }
+    fn facts(&self, _: EntryName) -> EntryFacts {
+        // The view's quads are other ones every frame.
+        EntryFacts { animates: true, instanced: false, ..self.passes.facts(QUADS) }
     }
 
-    fn bind(&self, entry: EntryName, draw: &DrawContext<'_>, out: &mut BindingWriter<'_>) {
-        self.pass.bind(entry, draw, out);
-        let now = match &self.reads {
-            QuadReads::View => view_quads(&draw.frame.game, &self.key),
-            QuadReads::Corners(find) => find(draw, &self.key),
+    fn bind(&self, _: EntryName, draw: &DrawContext<'_>, out: &mut BindingWriter<'_>) {
+        self.passes.bind(QUADS, draw, out);
+        let now = match self.reads {
+            QuadReads::View => view_quads(draw, &self.key),
+            QuadReads::Stage => draw.effect.map(|effect| effect.storage.clone()),
         };
-        let QuadsNow { quads, weight } = now.unwrap_or_else(|| QuadsNow { quads: NO_QUADS.clone(), weight: 0.0 });
-        out.storage(0, &quads);
-        let look = block(&self.look(weight, f64::from(draw.frame.time)));
-        out.block(BlockLifetime::Material, look.len() as u32, &mut |bytes: &mut [u8]| bytes.copy_from_slice(&look));
+        out.storage(0, now.as_ref().unwrap_or(&*NO_QUADS));
+    }
+
+    fn bind_draw(&self, _: EntryName, draw: &DrawContext<'_>, out: &mut BindingWriter<'_>) {
+        let Some(block) = &self.registers else { return self.passes.bind_draw(QUADS, draw, out) };
+        out.block(BlockLifetime::Draw, block.size, &mut |bytes: &mut [u8]| {
+            let mut registers = UniformWriter::new(block, bytes);
+            for (first, rows) in halo1_registers(self.key.look, draw.view, self.second_map.as_deref(), f64::from(draw.frame.time)) {
+                for (register, row) in (first..).zip(rows) {
+                    registers.write_register(VERTEX_BANK, register, row);
+                }
+            }
+        });
     }
 
     fn images(&self, visit: &mut dyn FnMut(&MaterialTexture, TextureKind)) {
-        self.pass.images(visit);
+        self.passes.images(visit);
     }
 
     fn passes(&self, visit: &mut dyn FnMut(EntryName, VertexKind, &PassRef)) {
-        if let Some(pass) = self.pass.pass(QUADS, VertexKind::World) {
+        if let Some(pass) = self.passes.pass(QUADS, VertexKind::World) {
             visit(QUADS, VertexKind::World, &pass);
         }
     }
@@ -562,21 +704,23 @@ impl MaterialPasses for QuadMaterial {
 // States
 
 /// Depth is tested at or nearer and never written, and no side is culled.
-fn quad_state(look: QuadLook) -> PassState {
+fn quad_state(look: QuadLook, game: GameId) -> PassState {
     use wgpu::BlendFactor as Factor;
     let color_only = [wgpu::ColorWrites::COLOR.bits() as u8; 4];
     let into_color = |blend: wgpu::BlendComponent| PassState { write_mask: color_only, ..PassState::blended(both(blend)) };
     match look {
         QuadLook::Halo1 { blend, .. } => into_color(framebuffer_blend(blend)),
         QuadLook::Halo1Plain { additive } => into_color(added(Factor::SrcAlpha, if additive { Factor::One } else { Factor::OneMinusSrcAlpha })),
-        // Every later game blends these modes alike, Halo 2's among them.
+        // Every later game blends these modes alike.
         QuadLook::Widget(mode) => {
             let surface = (Gen3Rules::HALO3.states)(StateRule::Blend, mode);
             PassState { depth_write: false, stencil: StencilKey::NONE, cull: CullKey::NONE, ..surface }
         }
         QuadLook::Flare { depth_tested } => {
             let test = if depth_tested { wgpu::CompareFunction::GreaterEqual } else { wgpu::CompareFunction::Always };
-            PassState { depth_compare: CompareKey::new(test), ..into_color(added(Factor::SrcAlpha, Factor::One)) }
+            // The later games' shaders have put the brightness on the color.
+            let source = if matches!(game, GameId::HaloCe | GameId::Halo2) { Factor::SrcAlpha } else { Factor::One };
+            PassState { depth_compare: CompareKey::new(test), ..into_color(added(source, Factor::One)) }
         }
         QuadLook::Antenna => into_color(added(Factor::SrcAlpha, Factor::OneMinusSrcAlpha)),
     }
@@ -607,32 +751,105 @@ fn framebuffer_blend(blend: FramebufferBlend) -> wgpu::BlendComponent {
 }
 
 // ---------------------------------------------------------------------------
-// Stages
+// Shaders
 
-struct QuadStages {
-    quads: Arc<ShaderStage>,
-    flares: Arc<ShaderStage>,
-    corners: Arc<ShaderStage>,
-    plain: Arc<ShaderStage>,
-    flare: Arc<ShaderStage>,
-    effect: Arc<ShaderStage>,
-    effect_depth: Arc<ShaderStage>,
+/// The texture with the shares of the flares' patches, in the kits' vertex
+/// stages.
+const COUNTS: &str = "feed_counts";
+
+/// The free places through which Halo 2's flare gives its pixel shader c16 and
+/// c17 (`blam_shade::dxbc::wgsl::varying_location` stops short of them).
+const HALO2_FLARE_PLACES: [(u32, u32); 2] = [(16, 14), (17, 15)];
+
+/// A [`CornerRecord`]: `feed_place`, `feed_uv`, `feed_color` (its alpha with the
+/// fade) and `feed_radius`; and `feed_unit`, the corner in a `zsprite` map.
+const CORNER_CODE: &str = "\
+    int feed_row = int(gl_VertexIndex) * 3;
+    vec4 feed_first = uintBitsToFloat(feed_buffer[feed_row]);
+    vec4 feed_second = uintBitsToFloat(feed_buffer[feed_row + 1]);
+    vec4 feed_third = uintBitsToFloat(feed_buffer[feed_row + 2]);
+    vec4 feed_place = vec4(feed_first.xyz, 1.0);
+    vec4 feed_uv = vec4(feed_first.w, feed_second.x, 0.0, 1.0);
+    vec4 feed_color = vec4(feed_second.yzw, feed_third.x * feed_third.z);
+    float feed_radius = feed_third.y;
+    vec4 feed_unit = vec4(float((int(gl_VertexIndex) >> 1) & 1), float(int(gl_VertexIndex) & 1), 0.0, 1.0);
+";
+
+/// The share of a patch that the depth does not hide.
+const FLARE_FUNCTIONS: &str = "\
+float feed_share_of(float texel) {
+    if (texel < 0.0) {
+        return 1.0;
+    }
+    ivec2 size = textureSize(feed_counts, 0);
+    int at = int(texel);
+    return clamp(texelFetch(feed_counts, ivec2(at % size.x, at / size.x), 0).x, 0.0, 1.0);
+}
+";
+
+/// [`FlareCorners`]: `feed_place`, `feed_uv`, `feed_color` (its alpha with the
+/// share that is seen), `feed_tint` and `feed_kind`. The count is on the GPU,
+/// so this much of the game's work on the CPU is done here.
+fn flare_code() -> String {
+    format!(
+        "\
+    int feed_quad = int(gl_VertexIndex) / 4 * 8;
+    vec4 feed_corner = uintBitsToFloat(feed_buffer[feed_quad + int(gl_VertexIndex) % 4]);
+    vec4 feed_middle = uintBitsToFloat(feed_buffer[feed_quad + 4]);
+    vec4 feed_color = uintBitsToFloat(feed_buffer[feed_quad + 5]);
+    vec4 feed_tint = uintBitsToFloat(feed_buffer[feed_quad + 6]);
+    uvec4 feed_last = feed_buffer[feed_quad + 7];
+    uint feed_kind = feed_last.z;
+    float feed_outer = feed_share_of(uintBitsToFloat(feed_last.x));
+    float feed_share = feed_outer * feed_share_of(uintBitsToFloat(feed_last.y));
+    float feed_lit = (feed_kind & {outer_only}u) != 0u ? feed_outer : feed_share;
+    float feed_size = 1.0;
+    if ((feed_kind & {grows}u) != 0u) {{
+        feed_size = feed_share * 0.5 + 0.5;
+    }}
+    if ((feed_kind & {grows_again}u) != 0u) {{
+        feed_size = feed_size * feed_share;
+    }}
+    vec4 feed_place = vec4(feed_middle.xy + feed_corner.xy * feed_size, feed_middle.z, 1.0);
+    if (feed_lit <= 0.0) {{
+        feed_place = vec4(2.0, 2.0, 2.0, 1.0);
+    }}
+    vec4 feed_uv = vec4(feed_corner.zw, 0.0, 1.0);
+    feed_color.w = feed_color.w * feed_lit;
+    if ((feed_kind & {later}u) == 0u) {{
+        feed_color.w = clamp(feed_color.w, 0.0, 1.0);
+    }}
+",
+        outer_only = QuadRecord::OUTER_ONLY,
+        grows = QuadRecord::GROWS,
+        grows_again = QuadRecord::GROWS_AGAIN,
+        later = QuadRecord::LATER_FLARE,
+    )
 }
 
-static STAGES: LazyLock<QuadStages> = LazyLock::new(|| {
-    let records: Arc<str> = records_wgsl().into();
-    let corners: Arc<str> = corners_wgsl().into();
-    let fragments: Arc<str> = fragments_wgsl().into();
-    QuadStages {
-        quads: ShaderStage::wgsl("quads", Arc::clone(&records), "vs_quad"),
-        flares: ShaderStage::wgsl("flare quads", records, "vs_flare"),
-        corners: ShaderStage::wgsl("quad corners", corners, "vs_corner"),
-        plain: ShaderStage::wgsl("plain quads", Arc::clone(&fragments), "fs_plain"),
-        flare: ShaderStage::wgsl("flare quads", Arc::clone(&fragments), "fs_flare"),
-        effect: ShaderStage::wgsl("halo 1 sprites", Arc::clone(&fragments), "fs_effect"),
-        effect_depth: ShaderStage::wgsl("halo 1 sprites, own depth", fragments, "fs_effect_depth"),
-    }
-});
+// The rows that the two texts spell out.
+const _: () = assert!(size_of::<CornerRecord>() == 3 * 16 && size_of::<FlareCorners>() == 8 * 16);
+
+/// The two files of a Halo CE sprite, which `0x753E10` picks by its blend, tint
+/// and second map: `subtract` and `component max` draw with the `add` shader,
+/// `component min` with the `multiply` one.
+fn effect_files(blend: FramebufferBlend, nonlinear_tint: bool, second: Option<Anchor>) -> (&'static str, String) {
+    let tint = if nonlinear_tint { "nlin" } else { "normal" };
+    let blend = match blend {
+        FramebufferBlend::AlphaBlend => "alpha_blend",
+        FramebufferBlend::Multiply | FramebufferBlend::ComponentMin => "mul",
+        FramebufferBlend::DoubleMultiply => "double_mul",
+        FramebufferBlend::Add | FramebufferBlend::Subtract | FramebufferBlend::ComponentMax => "add",
+        FramebufferBlend::AlphaMultiplyAdd => "mul_add",
+    };
+    let (vertex, maps, depth) = match second {
+        None => ("effect.vsh", "", ""),
+        Some(Anchor::WithPrimary) => ("effect_multitexture.vsh", "multitex_", ""),
+        Some(Anchor::WithScreenSpace) => ("effect_multitexture_screenspace.vsh", "multitex_", ""),
+        Some(Anchor::Zsprite) => ("effect_zsprite.vsh", "", "_z"),
+    };
+    (vertex, format!(r"shaders\fx\eff_{maps}{tint}_tint_{blend}{depth}.psh"))
+}
 
 /// Where a zsprite's radius stops: CE Sapien's transparent geometry draw
 /// (0x754C93 to 0x754D64) sets `C_ZSPRITE_PARAMS` to {q, -q·far, radius ×
@@ -641,421 +858,365 @@ static STAGES: LazyLock<QuadStages> = LazyLock::new(|| {
 /// from it.
 const ZSPRITE_NEAR: f32 = CameraRules::HALO1.near + 0.01;
 
-/// `Look` is [`QuadMaterial::look`]: offsets 0, 16, 32, 48, 64 bytes.
-const LOOK_WGSL: &str = r"
-struct Look {
-    // Halo CE's framebuffer blend, 1 for a nonlinear tint, the second map's
-    // mode (0 none, 1 over the quad, 2 over the screen, 3 zsprite), the fade
-    // (0 none, 1 when perpendicular, 2 when parallel).
-    effect: vec4<f32>,
-    // The second map's coordinates.
-    row_u: vec4<f32>,
-    row_v: vec4<f32>,
-    // The weight on alpha, the scale of a zsprite's radius, and CE's two
-    // flare depth coefficients; a zsprite's near plane in z.
-    shown: vec4<f32>,
-};
-@group(3) @binding(1) var<uniform> look: Look;
+const IDENTITY: [[f32; 4]; 4] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
 
-struct QuadOut {
-    @builtin(position) position: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-    @location(1) color: vec4<f32>,
-    // The corner in the zsprite map, or the flare's fragment mode in x.
-    @location(2) unit: vec2<f32>,
-    // Before the last step's turn of y.
-    @location(3) clip: vec4<f32>,
-    @location(4) @interpolate(flat) tint: vec4<f32>,
-    // How far a zsprite's green moves a pixel toward the eye: the corner's own
-    // radius, interpolated as `effect_zsprite.vsh`'s T2 and T3 are.
-    @location(5) toward: f32,
-};
-
-// `effect_zsprite.vsh`: a radius that reaches the near plane (`look.shown.z`)
-// from a corner `distance` away is that distance instead.
-fn zsprite_radius(radius: f32, distance: f32) -> f32 {
-    let room = distance - look.shown.z;
-    return select(radius, room, radius >= room);
-}
-";
-
-const VERTEX_WGSL: &str = r"
-fn hidden_corner() -> QuadOut {
-    var out: QuadOut;
-    out.position = vec4<f32>(2.0, 2.0, 2.0, 1.0);
-    return out;
-}
-
-// Corner 0 left bottom, 1 right bottom, 2 left top, 3 right top.
-fn zsprite_unit(index: u32) -> vec2<f32> {
-    return vec2<f32>(f32((index >> 1u) & 1u), f32(index & 1u));
-}
-
-fn unit_or_same(v: vec3<f32>) -> vec3<f32> {
-    let size = length(v);
-    if (size < 0.0001) {
-        return v;
-    }
-    return v / size;
-}
-";
-
-/// `QuadRecord` by the offsets of the Rust one: 0, 12, 16, 24, 32, 48, 64, 80,
-/// 92, 96 bytes.
-const RECORDS_WGSL: &str = r"
-struct QuadRecord {
-    center: vec3<f32>,
-    rotation: f32,
-    reach: vec2<f32>,
-    registration: vec2<f32>,
-    uv: vec4<f32>,
-    color: vec4<f32>,
-    tint: vec4<f32>,
-    axis: vec3<f32>,
-    kind: u32,
-};
-@group(2) @binding(0) var<storage, read> quads: array<QuadRecord>;
-// This binding is the count texture when drawing flares.
-@group(1) @binding(2) var second: texture_2d<f32>;
-
-struct Axes {
-    right: vec3<f32>,
-    up: vec3<f32>,
-    ahead: vec3<f32>,
-    // Clip units a world unit along right and up.
-    scale: vec2<f32>,
-};
-
-fn camera_axes() -> Axes {
-    let m = view.view_projection;
-    let x = vec3<f32>(m[0].x, m[1].x, m[2].x);
-    let y = vec3<f32>(m[0].y, m[1].y, m[2].y);
-    let scale = vec2<f32>(length(x), length(y));
-    return Axes(x / scale.x, y / scale.y, normalize(vec3<f32>(m[0].w, m[1].w, m[2].w)), scale);
-}
-
-// -1 or 1, y up.
-fn corner_of(index: u32) -> vec2<f32> {
-    return vec2<f32>(f32(index & 1u), f32((index >> 1u) & 1u)) * 2.0 - vec2<f32>(1.0);
-}
-
-fn corner_uv(uv: vec4<f32>, corner: vec2<f32>) -> vec2<f32> {
-    return mix(uv.xw, uv.zy, corner * 0.5 + vec2<f32>(0.5));
-}
-
-fn clockwise(p: vec2<f32>, angle: f32) -> vec2<f32> {
-    let s = sin(angle);
-    let c = cos(angle);
-    return vec2<f32>(p.x * c + p.y * s, p.y * c - p.x * s);
-}
-
-// From the center to the point `p` of the unit square, along right and up.
-fn offset_of(q: QuadRecord, p: vec2<f32>) -> vec2<f32> {
-    if ((q.kind & SHAPES) == TURNED_THEN_SIZED) {
-        return clockwise(p, q.rotation) * q.reach;
-    }
-    return clockwise(p * q.reach, q.rotation);
-}
-
-@vertex
-fn vs_quad(@builtin(vertex_index) index: u32) -> QuadOut {
-    let at = index / 4u;
-    if (at >= arrayLength(&quads)) {
-        return hidden_corner();
-    }
-    let q = quads[at];
-    let corner = corner_of(index);
-    let axes = camera_axes();
-    let to_quad = unit_or_same(q.center - view.eye.xyz);
-    let shape = q.kind & SHAPES;
-    var across = axes.right;
-    var up = axes.up;
-    if (shape == PARALLEL) {
-        across = unit_or_same(q.axis);
-        up = unit_or_same(cross(to_quad, across));
-    } else if (shape == PERPENDICULAR) {
-        let along = unit_or_same(q.axis);
-        var aside = vec3<f32>(0.0, 0.0, 1.0);
-        if (along.z * along.z > 0.99) {
-            aside = vec3<f32>(0.0, 1.0, 0.0);
+/// The registers of `effect*.vsh` and `widget.vsh`
+/// (`rasterizer_dx9_vsh_constants.h`), each list from its first one on. The fog
+/// (c6 to c9) stays 0: a corner's alpha has it already.
+fn halo1_registers(look: QuadLook, view: &View, map: Option<&CeSecondaryMap>, time: f64) -> Vec<(u32, Vec<[f32; 4]>)> {
+    const VIEWPROJ: u32 = 0;
+    const SCREENPROJ: u32 = 13;
+    const TEXTURE1_XFORM: u32 = 15;
+    const ZSPRITE: u32 = 18;
+    const INVERSE: u32 = 26;
+    let clip = clip_rows(view);
+    match look {
+        // Its corners are places of the target.
+        QuadLook::Flare { .. } => vec![(SCREENPROJ, IDENTITY.to_vec())],
+        QuadLook::Halo1Plain { .. } => vec![(SCREENPROJ, clip.to_vec())],
+        QuadLook::Halo1 { .. } | QuadLook::Widget(_) | QuadLook::Antenna => {
+            let mut registers = vec![(VIEWPROJ, clip.to_vec()), (INVERSE, IDENTITY[..3].to_vec())];
+            if let QuadLook::Halo1 { second: Some(anchor), .. } = look {
+                // Without a map of its own that moves, the second lies as the
+                // first.
+                let (rows, scale) = map.map_or(([IDENTITY[0], IDENTITY[1]], 1.0), |map| {
+                    let drawn = map.draw(time, 1.0);
+                    (drawn.rows, drawn.radius)
+                });
+                if anchor == Anchor::Zsprite {
+                    // Depth is `q + k / w` in our projection; clip w is the
+                    // distance along the camera.
+                    let projection = &view.projection;
+                    let q = projection[2][2] / projection[2][3];
+                    registers.push((ZSPRITE, vec![[q, projection[3][2], scale, ZSPRITE_NEAR], clip[3]]));
+                } else {
+                    registers.push((TEXTURE1_XFORM, rows.to_vec()));
+                }
+            }
+            registers
         }
-        across = unit_or_same(cross(along, aside));
-        up = cross(across, along);
-    } else if (shape == STREAK) {
-        up = unit_or_same(q.axis);
-        across = unit_or_same(cross(up, axes.ahead));
     }
-    var seen = look.shown.x;
-    if (look.effect.w > 0.5 && (shape == PARALLEL || shape == PERPENDICULAR)) {
-        let facing = abs(dot(to_quad, unit_or_same(cross(across, up))));
-        seen *= select(facing, 1.0 - facing, look.effect.w > 1.5);
-    }
-    let offset = offset_of(q, corner - q.registration);
-    var color = q.color;
-    if ((q.kind & TWO_ENDS) != 0u && corner.y > 0.0) {
-        color = q.tint;
-    }
-    var out: QuadOut;
-    out.clip = view.view_projection * vec4<f32>(q.center + across * offset.x + up * offset.y, 1.0);
-    out.position = to_clip(out.clip);
-    out.uv = corner_uv(q.uv, corner);
-    out.color = vec4<f32>(color.rgb, color.a * seen);
-    out.unit = zsprite_unit(index);
-    out.toward = zsprite_radius(q.reach.x * look.shown.y, out.clip.w);
-    return out;
 }
 
-// The share of a patch that the depth does not hide.
-fn counted(texel: f32, expected: f32) -> f32 {
-    if (texel < 0.0) {
-        return 1.0;
-    }
-    let size = textureDimensions(second);
-    let at = u32(texel);
-    let passed = textureLoad(second, vec2<u32>(at % size.x, at / size.x), 0).x;
-    return clamp(passed / max(expected, 0.0001), 0.0, 1.0);
+/// What draws a look, before it has an image.
+enum QuadShader {
+    /// Both stages with their corners from the buffer.
+    Pass {
+        what: String,
+        pass: Arc<TranslatedPass>,
+        /// The shader's name of the image.
+        image: &'static str,
+        /// Constants that are the same for every quad.
+        values: Vec<(&'static str, [f32; 4])>,
+    },
+    /// A built-in pixel shader of Halo 2.
+    Blob { library: Arc<Library>, role: Role, vertex: Box<BlobVertexShader>, values: BlobValues },
 }
 
-// All corners take the depth of the center.
-@vertex
-fn vs_flare(@builtin(vertex_index) index: u32) -> QuadOut {
-    let at = index / 4u;
-    if (at >= arrayLength(&quads)) {
-        return hidden_corner();
-    }
-    let q = quads[at];
-    let outer = counted(q.axis.x, q.registration.x);
-    let share = outer * counted(q.axis.y, q.registration.y);
-    var middle = view.view_projection * vec4<f32>(q.center, 1.0);
-    let later = (q.kind & LATER_FLARE) != 0u;
-    // CE uses its own flare planes (0x62CB57), although the counter measures
-    // visibility against the picture's projection. Later games draw their
-    // reflections in screen space.
-    if ((q.kind & HALO1_FLARE) != 0u) {
-        middle.z = look.shown.z * middle.w + look.shown.w;
-    } else if (later) {
-        middle.z = 0.0;
-    }
-    let lit = select(share, outer, (q.kind & OUTER_ONLY) != 0u);
-    if (lit <= 0.0 || middle.w <= 0.0 || any(q.reach == vec2<f32>(0.0))) {
-        return hidden_corner();
-    }
-    let corner = corner_of(index);
-    let axes = camera_axes();
-    var offset = offset_of(q, corner) * axes.scale;
-    if ((q.kind & GROWS) != 0u) {
-        offset *= share * 0.5 + 0.5;
-    }
-    if ((q.kind & GROWS_AGAIN) != 0u) {
-        offset *= share;
-    }
-    var out: QuadOut;
-    out.clip = middle + vec4<f32>(offset, 0.0, 0.0);
-    out.position = to_clip(out.clip);
-    let sideways = (q.kind & SIDEWAYS) != 0u;
-    out.uv = select(corner_uv(q.uv, corner), (corner.yx + vec2<f32>(1.0)) * 0.5, sideways);
-    let brightness = q.color.a * lit;
-    out.color = vec4<f32>(q.color.rgb, select(clamp(brightness, 0.0, 1.0), brightness, later));
-    out.tint = q.tint;
-    var mode = select(0.0, 1.0, (q.kind & HALO2_FLARE) != 0u);
-    if (later) {
-        mode = select(2.0, select(3.0, 4.0, (q.kind & SIDEWAYS_GREEN) != 0u), sideways);
-    }
-    out.unit = vec2<f32>(mode, 0.0);
-    return out;
-}
-";
-
-/// `CornerRecord` as floats: position 0, uv 3, color 5, black point 9, fade 10.
-const CORNERS_WGSL: &str = r"
-@group(2) @binding(0) var<storage, read> corners: array<f32>;
-
-const CORNER_FLOATS: u32 = 12u;
-
-@vertex
-fn vs_corner(@builtin(vertex_index) index: u32) -> QuadOut {
-    let at = index * CORNER_FLOATS;
-    if (at + CORNER_FLOATS > arrayLength(&corners)) {
-        return hidden_corner();
-    }
-    let place = vec3<f32>(corners[at], corners[at + 1u], corners[at + 2u]);
-    var out: QuadOut;
-    out.clip = view.view_projection * vec4<f32>(place, 1.0);
-    out.position = to_clip(out.clip);
-    out.uv = vec2<f32>(corners[at + 3u], corners[at + 4u]);
-    out.color = vec4<f32>(corners[at + 5u], corners[at + 6u], corners[at + 7u], corners[at + 8u] * corners[at + 10u] * look.shown.x);
-    out.unit = zsprite_unit(index);
-    out.toward = zsprite_radius(corners[at + 9u] * look.shown.y, out.clip.w);
-    return out;
-}
-";
-
-const FRAGMENTS_WGSL: &str = r"
-@group(1) @binding(0) var map: texture_2d<f32>;
-@group(1) @binding(1) var map_sampler: sampler;
-@group(1) @binding(2) var second: texture_2d<f32>;
-@group(1) @binding(3) var second_sampler: sampler;
-
-@fragment
-fn fs_plain(i: QuadOut) -> @location(0) vec4<f32> {
-    return i.color * textureSample(map, map_sampler, i.uv);
+/// The kit's shaders for the quads of one load, each made once.
+pub struct QuadShaders<'a> {
+    build: &'a MaterialBuild<'a>,
+    /// `None`: the kit does not have it, and the user was told.
+    made: Vec<(QuadLook, Option<QuadShader>)>,
 }
 
-// Halo CE fx/widget_sprite.psh main_T0_P0, and Halo 2's flare.
-@fragment
-fn fs_flare(i: QuadOut) -> @location(0) vec4<f32> {
-    let t = textureSample(map, map_sampler, i.uv);
-    var rgb = i.color.rgb * t.rgb;
-    let mode = i.unit.x;
-    if (mode > 1.5) {
-        // DefaultPS is additive after applying brightness. Use alpha one
-        // to get the same blend with the classic flares' shared state.
-        let power = i.tint.w;
-        var hot = vec3<f32>(pow(t.g, power));
-        if (mode > 3.5) {
-            hot = vec3<f32>(pow(max(t.g, 1e-5), power));
-        } else if (mode > 2.5) {
-            hot = pow(t.rgb, vec3<f32>(power)) * t.rgb;
+impl<'a> QuadShaders<'a> {
+    pub fn new(build: &'a MaterialBuild<'a>) -> Self {
+        Self { build, made: Vec::new() }
+    }
+
+    /// `look` with its pictures. `None`: the kit lacks a file of its shader. A
+    /// note names it, and these quads are left out.
+    pub fn source(&mut self, look: QuadLook, image: MaterialTexture, second: Option<MaterialTexture>) -> Option<Arc<QuadSource>> {
+        let build = self.build;
+        let at = self.made.iter().position(|(known, _)| *known == look).unwrap_or_else(|| {
+            let shader = QuadShader::of(build, look).map_err(|why| build.tags.note(why)).ok().flatten();
+            self.made.push((look, shader));
+            self.made.len() - 1
+        });
+        let shader = self.made[at].1.as_ref()?;
+        shader.source(build, look, image, second).map_err(|why| build.tags.note(why)).ok().map(Arc::new)
+    }
+}
+
+impl QuadShader {
+    /// `None`: a file is missing that has its note already.
+    fn of(build: &MaterialBuild<'_>, look: QuadLook) -> Result<Option<Self>, String> {
+        match build.game {
+            GameId::HaloCe => Self::halo1(build, look).map(Some),
+            GameId::Halo2 => H2BlobMaterial::library_of(build.tags).map(|library| Self::halo2(build, look, library)).transpose(),
+            GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp => Self::later(build, look).map(Some),
+            GameId::CampaignEvolved | GameId::Halo5 => Err(format!("{}: no shader is known for its antennas and flares", build.game)),
         }
-        // The view's exposure is already folded into both colors.
-        return vec4<f32>((rgb + hot * i.tint.rgb) * i.color.a, 1.0);
     }
-    if (i.tint.w > 0.0) {
-        rgb += i.tint.rgb * pow(t.rgb, vec3<f32>(i.tint.w));
+
+    fn halo1(build: &MaterialBuild<'_>, look: QuadLook) -> Result<Self, String> {
+        let request = halo1_request(look);
+        let pass = build.shaders.pass(&request).map_err(|fault| fault_text(&fault))?;
+        Ok(Self::Pass { what: format!("{look:?}"), pass: Arc::new(halo1_fed(&pass, look)?), image: "s0", values: Vec::new() })
     }
-    // Halo 2's translated lens_flare.flare takes alpha from the reflection
-    // alone; Halo CE's widget_sprite multiplies it by the bitmap's alpha.
-    return vec4<f32>(rgb, i.color.a * select(t.a, 1.0, mode > 0.5));
+
+    fn halo2(build: &MaterialBuild<'_>, look: QuadLook, library: Arc<Library>) -> Result<Self, String> {
+        let sources = TagShaderFiles::new(build.tags);
+        Ok(match look {
+            QuadLook::Flare { .. } => {
+                let vertex = halo2_flare_vertex(&*sources)?;
+                let pass = Arc::new(halo2_flare(&library, &vertex)?);
+                Self::Pass { what: Role::LensFlare.name().to_owned(), pass, image: "map", values: Vec::new() }
+            }
+            QuadLook::Widget(_) | QuadLook::Antenna | QuadLook::Halo1 { .. } | QuadLook::Halo1Plain { .. } => Self::Blob {
+                library,
+                role: Role::WidgetAdditiveSimple,
+                vertex: Box::new(kit_vertex(&*sources, "effect", &SPRITE_FEED)?),
+                values: Arc::new(|draw, rows| {
+                    rows.view(draw.view);
+                    // `effect` always fogs the alpha, and the draw (`0xA67710`)
+                    // leaves c12 to c15 as the fog pass of the view set them
+                    // (`0xA9C4B0`).
+                    rows.register(4, &view_constant_rows(draw.view));
+                    if let Some(ParticleFog::Halo2(fog)) = draw.effect.map(|effect| &effect.terms.fog) {
+                        rows.register(12, &fog.atmosphere);
+                    }
+                    // The corners stand in the world already (mode 1 of
+                    // `0xA9E220`).
+                    rows.register(174, &IDENTITY[..3]);
+                }),
+            },
+        })
+    }
+
+    fn later(build: &MaterialBuild<'_>, look: QuadLook) -> Result<Self, String> {
+        let flare = matches!(look, QuadLook::Flare { .. });
+        let shader = match (build.game, flare) {
+            (GameId::HaloReach, true) => REACH_LENS_FLARE,
+            (GameId::HaloReach, false) => REACH_TRANSPARENT,
+            (GameId::Halo4 | GameId::Halo2Amp, true) => HALO4_LENS_FLARE,
+            (GameId::Halo4 | GameId::Halo2Amp, false) => HALO4_TRANSPARENT,
+            (_, true) => HALO3_LENS_FLARE,
+            (_, false) => HALO3_TRANSPARENT,
+        };
+        let pass = build.shaders.pass(&PassRequest::Engine { shader, case: 0 }).map_err(|fault| fault_text(&fault))?;
+        let file = shader.row().file;
+        let named = |name: &&&str| named_texture(&pass.interface, name).is_some();
+        let image = LATER_IMAGE_NAMES.iter().find(named).copied().ok_or_else(|| format!("{file}: it samples no image that is known"))?;
+        let fed = if flare { later_flare(&pass, build.game)? } else { later_antenna(&pass)? };
+        let values = if flare { flare_values(&fed) } else { Vec::new() };
+        Ok(Self::Pass { what: file.to_owned(), pass: Arc::new(fed), image, values })
+    }
+
+    fn source(&self, build: &MaterialBuild<'_>, look: QuadLook, image: MaterialTexture, second: Option<MaterialTexture>) -> Result<QuadSource, String> {
+        let layout = placeholder_layout().id();
+        let state = quad_state(look, build.game);
+        let mut registers = None;
+        let passes: Arc<dyn MaterialPasses> = match self {
+            Self::Pass { what, pass, image: name, values } => {
+                let mut made = ShaderPass::linked(build, what.clone(), Arc::clone(pass)).layout(layout).state(state).texture(name, image.clone());
+                made = made.storage(FEED_BUFFER, NO_QUADS.clone());
+                for &(name, value) in values {
+                    made = made.value(name, UniformValue::Vec4(value));
+                }
+                if matches!(look, QuadLook::Flare { .. }) {
+                    made = made.texture(COUNTS, MaterialTexture::frame(TargetRef::Frame(TargetId::FlareCounts), SamplerState::point_clamp()));
+                }
+                if matches!(look, QuadLook::Halo1 { second: Some(_), .. }) {
+                    let white = || TextureTable::constant(TextureKind::D2, [255; 4], SamplerState::LINEAR_CLAMP);
+                    made = made.texture("s1", second.clone().unwrap_or_else(white));
+                }
+                if build.game == GameId::HaloCe {
+                    registers = pass.interface.block(BlockLifetime::Draw).cloned();
+                }
+                made.build()?
+            }
+            Self::Blob { library, role, vertex, values } => {
+                let recipe = BlobRecipe {
+                    entry: QUADS,
+                    vertex: BlobVertex::Kit { shader: vertex, layout },
+                    state,
+                    blend_constant: None,
+                    texture: &|_| image.clone(),
+                    constants: &[],
+                    values: Arc::clone(values),
+                };
+                H2BlobMaterial::new(library, *role, recipe)?
+            }
+        };
+        Ok(QuadSource { look, image, second, passes, registers })
+    }
 }
 
-struct Sprite {
-    color: vec4<f32>,
-    // The second map.
-    over: vec4<f32>,
+/// What the later games' two shaders call their image. Halo 4's samplers add an
+/// ending to it.
+const LATER_IMAGE_NAMES: [&str; 7] = [
+    "basemap_sampler", "source_sampler", "source_samplerTexture", "source_sampler_texture", "sourceSampler", "sourceSamplerTexture", "sourceSampler_texture",
+];
+
+/// The kit's files for a look of Halo CE.
+fn halo1_request(look: QuadLook) -> PassRequest {
+    let (vertex, file, entry) = match look {
+        QuadLook::Flare { .. } | QuadLook::Halo1Plain { .. } => ("widget.vsh", r"shaders\fx\widget_sprite.psh".to_owned(), "main_T0_P0"),
+        QuadLook::Halo1 { blend, nonlinear_tint, second, .. } => {
+            let (vertex, file) = effect_files(blend, nonlinear_tint, second);
+            (vertex, file, "main")
+        }
+        // An antenna is a plain `effect` sprite (its look stands at 0xA17B90).
+        QuadLook::Antenna | QuadLook::Widget(_) => {
+            let (vertex, file) = effect_files(FramebufferBlend::AlphaBlend, false, None);
+            (vertex, file, "main")
+        }
+    };
+    PassRequest::Halo1 { vertex: Halo1Vertex::Kit(vertex.to_owned()), file, entry: entry.to_owned(), alpha_reference: None }
+}
+
+fn halo1_fed(pass: &TranslatedPass, look: QuadLook) -> Result<TranslatedPass, String> {
+    if matches!(look, QuadLook::Flare { .. }) {
+        let inputs = [("POSITION0", "feed_place"), ("COLOR0", "feed_color"), ("COLOR1", "vec4(feed_tint.xyz, 0.0)"), ("TEXCOORD0", "feed_uv")];
+        let feed = VertexFeed { textures: &[COUNTS], functions: FLARE_FUNCTIONS, code: &flare_code(), inputs: &inputs, ..VertexFeed::default() };
+        return feed.apply(pass);
+    }
+    // The second color of a light volume is white.
+    let inputs =
+        [("POSITION0", "feed_place"), ("COLOR0", "feed_color"), ("COLOR1", "vec4(1.0)"), ("TEXCOORD0", "feed_uv"), ("TEXCOORD1", "feed_unit")];
+    // Sprites of one draw differ in their radius.
+    let zsprite: &[(u32, &str)] = match look {
+        QuadLook::Halo1 { second: Some(Anchor::Zsprite), .. } => &[(18, "draw_vertex_c[18] * vec4(1.0, 1.0, feed_radius, 1.0)")],
+        _ => &[],
+    };
+    VertexFeed { code: CORNER_CODE, inputs: &inputs, registers: zsprite, ..VertexFeed::default() }.apply(pass)
+}
+
+/// The corners in front of Halo 2's `effect`.
+const SPRITE_FEED: BlobFeed<'static> = BlobFeed {
+    attributes: &[],
+    rows: 0,
+    buffer: true,
+    functions: "",
+    code: CORNER_CODE,
+    inputs: &[("POSITION0", "feed_place"), ("COLOR0", "feed_color"), ("TEXCOORD0", "feed_uv")],
+    registers: &[],
 };
 
-// Halo CE's effect shader. sub_85F3B0 draws min with the multiply shader, and
-// subtract and max with the add one.
-fn effect_sprite(i: QuadOut) -> Sprite {
-    let mode = i32(look.effect.z + 0.5);
-    let t0 = textureSample(map, map_sampler, i.uv);
-    var at = vec4<f32>(i.uv, 0.0, 1.0);
-    if (mode == 2) {
-        at = vec4<f32>(i.clip.xy / i.clip.w, 1.0, 1.0);
+/// `lens_flare` in front of `lens_flare.flare`, whose c16 (color) and c17 (the
+/// highlight's factor) the game sets for each reflection (`0xA98030`).
+fn halo2_flare_vertex(sources: &dyn ShaderSources) -> Result<BlobVertexShader, String> {
+    let mut functions = format!("layout(set = {TEXTURE_GROUP}, binding = {}) uniform texture2D {COUNTS};\n", texture_binding(1));
+    let mut code = flare_code();
+    for ((row, place), value) in HALO2_FLARE_PLACES.into_iter().zip(["feed_color", "vec4(feed_tint.x)"]) {
+        let _ = writeln!(functions, "layout(location = {place}) flat out vec4 feed_c{row};");
+        let _ = writeln!(code, "    feed_c{row} = {value};");
     }
-    var over_uv = vec2<f32>(dot(at, look.row_u), dot(at, look.row_v));
-    if (mode == 3) {
-        over_uv = i.unit;
-    }
-    let t1 = textureSample(second, second_sampler, over_uv);
-    let c = i.color;
-    let square = t0.rgb * t0.rgb;
-    var r0 = vec4<f32>(t0.rgb * c.rgb, t0.a);
-    if (look.effect.y > 0.5) {
-        r0 = vec4<f32>(mix(square * square, t0.rgb, c.rgb), t0.a);
-    }
-    if (mode == 1 || mode == 2) {
-        r0 = r0 * t1;
-    }
-    let blend = i32(look.effect.x + 0.5);
-    if (blend == 0) {
-        r0.a = r0.a * c.a;
-    } else if (blend == 1 || blend == 5) {
-        r0 = vec4<f32>(mix(vec3<f32>(1.0), r0.rgb, c.a), r0.a);
-    } else if (blend == 2) {
-        r0 = vec4<f32>(mix(vec3<f32>(0.5), r0.rgb, c.a), r0.a);
-    } else if (blend == 3 || blend == 4 || blend == 6) {
-        r0 = vec4<f32>(r0.rgb * c.a, r0.a);
-    } else if (blend == 7) {
-        r0 = r0 * c.a;
-    }
-    return Sprite(r0, t1);
+    functions.push_str(FLARE_FUNCTIONS);
+    let inputs = [("POSITION0", "feed_place"), ("COLOR0", "feed_color"), ("TEXCOORD0", "feed_uv")];
+    kit_vertex(sources, "lens_flare", &BlobFeed { buffer: true, functions: &functions, code: &code, inputs: &inputs, ..BlobFeed::default() })
 }
 
-@fragment
-fn fs_effect(i: QuadOut) -> @location(0) vec4<f32> {
-    let sprite = effect_sprite(i);
-    return sprite.color;
-}
-
-struct EffectOut {
-    @location(0) color: vec4<f32>,
-    @builtin(frag_depth) depth: f32,
-};
-
-// A zsprite's green says how far toward the eye the pixel stands: the depth of
-// the point its radius times green nearer (`eff_common.h`, `oDepth = z / w`).
-@fragment
-fn fs_effect_depth(i: QuadOut) -> EffectOut {
-    let sprite = effect_sprite(i);
-    var out: EffectOut;
-    out.color = sprite.color;
-    out.depth = i.position.z;
-    if (look.effect.z > 2.5) {
-        let m = view.view_projection;
-        let ahead = normalize(vec3<f32>(m[0].w, m[1].w, m[2].w));
-        // What a world unit away from the eye adds to clip z and w.
-        let rate = m * vec4<f32>(ahead, 0.0);
-        let toward = i.toward * sprite.over.g;
-        out.depth = clamp((i.clip.z - toward * rate.z) / (i.clip.w - toward * rate.w), 0.0, 1.0);
+fn halo2_flare(library: &Library, vertex: &BlobVertexShader) -> Result<TranslatedPass, String> {
+    let role = Role::LensFlare;
+    let (_, translation) = library.translate(role, &TRANSLATED_BINDINGS).map_err(|error| error.to_string())?;
+    let (text, slots) = remap(&translation)?;
+    if slots.len() != 1 {
+        return Err(format!("{}: {} textures", role.name(), slots.len()));
     }
-    return out;
-}
-";
-
-/// The numbers of `kind`, for the text of the stages.
-fn kinds_wgsl() -> String {
-    [
-        ("SHAPES", QuadRecord::SHAPES),
-        ("TURNED_THEN_SIZED", QuadRecord::TURNED_THEN_SIZED),
-        ("PARALLEL", QuadRecord::PARALLEL),
-        ("PERPENDICULAR", QuadRecord::PERPENDICULAR),
-        ("STREAK", QuadRecord::STREAK),
-        ("TWO_ENDS", QuadRecord::TWO_ENDS),
-        ("GROWS", QuadRecord::GROWS),
-        ("OUTER_ONLY", QuadRecord::OUTER_ONLY),
-        ("HALO2_FLARE", QuadRecord::HALO2_FLARE),
-        ("LATER_FLARE", QuadRecord::LATER_FLARE),
-        ("SIDEWAYS", QuadRecord::SIDEWAYS),
-        ("SIDEWAYS_GREEN", QuadRecord::SIDEWAYS_GREEN),
-        ("GROWS_AGAIN", QuadRecord::GROWS_AGAIN),
-        ("HALO1_FLARE", QuadRecord::HALO1_FLARE),
-    ]
-    .map(|(name, value)| format!("const {name}: u32 = {value}u;\n"))
-    .concat()
-}
-
-fn records_wgsl() -> String {
-    format!("{DRAW_WGSL}{TO_CLIP_WGSL}{LOOK_WGSL}{VERTEX_WGSL}{}{RECORDS_WGSL}", kinds_wgsl())
+    let text = constants_from_stage(&text, &HALO2_FLARE_PLACES).map_err(|why| format!("{}: {why}", role.name()))?;
+    let texture = |name: &str, place| TextureBinding { name: name.to_owned(), kind: TextureKind::D2, binding: texture_binding(place), sampler_slot: place };
+    let mut interface = WgpuInterface {
+        textures: vec![texture("map", 0), texture(COUNTS, 1)],
+        samplers: vec![SamplerBinding { slot: 0, binding: sampler_binding(0) }],
+        buffers: vec![StorageBinding { name: FEED_BUFFER.to_owned(), binding: 0 }],
+        ..WgpuInterface::default()
+    };
+    // Registers that only matter to a corner in the world: they read 0.
+    let registers = vertex.registers().len() as u32;
+    if registers > 0 {
+        interface.blocks[BlockLifetime::Draw as usize] = Some(UniformBlock { size: registers * 16, members: Vec::new() });
+    }
+    Ok(TranslatedPass {
+        vertex: vertex.stage(0),
+        fragment: Some(ShaderStage::wgsl(role.name(), text, "ps_main")),
+        interface: Arc::new(interface),
+        family: ConstantFamily::Dx9,
+        scope: PassScope::Screen,
+        unknown: Box::default(),
+        registers: Box::default(),
+        samplers: Box::default(),
+    })
 }
 
-fn corners_wgsl() -> String {
-    format!("{DRAW_WGSL}{TO_CLIP_WGSL}{LOOK_WGSL}{VERTEX_WGSL}{CORNERS_WGSL}")
+fn later_antenna(pass: &TranslatedPass) -> Result<TranslatedPass, String> {
+    let inputs = [("POSITION0", "feed_place"), ("COLOR0", "feed_color"), ("TEXCOORD0", "feed_uv")];
+    VertexFeed { code: CORNER_CODE, inputs: &inputs, ..VertexFeed::default() }.apply(pass)
 }
 
-fn fragments_wgsl() -> String {
-    format!("{DRAW_WGSL}{LOOK_WGSL}{FRAGMENTS_WGSL}")
+/// `lens_flare` of Halo 3 and later. The game draws one quad after the other
+/// and gives each its center, turn and size; these corners have them already,
+/// so the shader's own are the identity ([`flare_values`]). The tint's alpha and
+/// the brightness multiply each other: the brightness has both.
+fn later_flare(pass: &TranslatedPass, game: GameId) -> Result<TranslatedPass, String> {
+    // Reach's `default_vs` gives y the corner's x and x its y.
+    let place = if game == GameId::HaloReach { "feed_place.yxzw" } else { "feed_place" };
+    let modulation = "vec4(feed_tint.x, feed_tint.w, feed_color.w, 0.0)";
+    let tint = "vec4(feed_color.xyz, 1.0)";
+    let legacy =
+        format!("vec4((feed_kind & {}u) == {}u ? 1.0 : 0.0)", QuadRecord::SIDEWAYS | QuadRecord::SIDEWAYS_GREEN, QuadRecord::SIDEWAYS);
+    let feed = VertexFeed {
+        textures: &[COUNTS],
+        functions: FLARE_FUNCTIONS,
+        code: &flare_code(),
+        inputs: &[("POSITION0", place), ("TEXCOORD0", "feed_uv")],
+        registers: &[],
+        constants: &[
+            ("modulation_factor", modulation),
+            ("modulationFactor", modulation),
+            ("tint_color", tint),
+            ("tintColor", tint),
+            // Halo 3 alone asks; ODST always draws that way.
+            ("legacy_h3_flares", legacy.as_str()),
+        ],
+    };
+    feed.apply(pass)
+}
+
+/// The constants of [`later_flare`] that are the same for every quad, by the
+/// names `pass` has. The others (the offset's bounds, the mirror) are 0. The
+/// exposure is the view's own.
+fn flare_values(pass: &TranslatedPass) -> Vec<(&'static str, [f32; 4])> {
+    let known = [
+        ("flare_scale", [1.0; 4]),
+        ("flareScale", [1.0; 4]),
+        ("transformed_axes", [1.0, 0.0, 0.0, 1.0]),
+        ("transformedAxes", [1.0, 0.0, 0.0, 1.0]),
+        ("ps_postprocess_scale", [1.0; 4]),
+        ("scale", [1.0; 4]),
+        ("ps_scale", [1.0; 4]),
+    ];
+    let set = |name: &str| {
+        pass.interface.members().any(|(lifetime, member)| member.name == name && matches!(lifetime, BlockLifetime::Material | BlockLifetime::Draw))
+    };
+    known.into_iter().filter(|(name, _)| set(name)).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blam_shade::hlsl::emit::Stage;
+    use blam_shade::hlsl::naga_check::naga_check;
     use blam_sim::effects::lens_flares::{FlareReflection, FlareRules};
+    use blam_sim::render::render_view::look_along;
+    use crate::gpu_particle::particle_emitter_gpu_halo4::tests::Bench;
     use crate::render_methods::render_method_submit::SortLayer;
     use std::mem::offset_of;
 
     /// Light volumes and the later games' antennas blend as `gen3_set_blend`
     /// under the widgets' depth state: additive keeps the target's alpha,
     /// alpha blend writes it, tested at or nearer, never written, no face
-    /// culled. A dx9 antenna (Halo CE, Halo 2 without a spring) lays source
+    /// culled. A dx9 antenna (Halo CE, Halo 2) lays source
     /// alpha over its inverse into color only, under the same depth state.
     #[test]
     fn volume_and_antenna_quads_take_the_widget_states() {
-        let additive = quad_state(QuadLook::Widget(AlphaBlendMode::Additive));
-        let alpha = quad_state(QuadLook::Widget(AlphaBlendMode::AlphaBlend));
+        let additive = quad_state(QuadLook::Widget(AlphaBlendMode::Additive), GameId::Halo3);
+        let alpha = quad_state(QuadLook::Widget(AlphaBlendMode::AlphaBlend), GameId::Halo3);
         assert_eq!(additive.write_mask[0], wgpu::ColorWrites::COLOR.bits() as u8, "additive keeps the target's alpha");
         assert_eq!(alpha.write_mask[0], wgpu::ColorWrites::ALL.bits() as u8, "alpha blend writes it");
-        let antenna = quad_state(QuadLook::Antenna);
+        let antenna = quad_state(QuadLook::Antenna, GameId::Halo2);
         for state in [&additive, &alpha, &antenna] {
             assert!(!state.depth_write);
             assert_eq!(state.depth_compare, CompareKey::new(wgpu::CompareFunction::GreaterEqual));
@@ -1065,11 +1226,11 @@ mod tests {
         assert_eq!(antenna.blend[0], both(over));
         assert_eq!(antenna.write_mask[0], wgpu::ColorWrites::COLOR.bits() as u8);
         assert_ne!(antenna.write_mask[0], alpha.write_mask[0], "the control: gen3's alpha blend writes alpha");
-        let opaque = quad_state(QuadLook::Widget(AlphaBlendMode::Opaque));
+        let opaque = quad_state(QuadLook::Widget(AlphaBlendMode::Opaque), GameId::Halo3);
         assert!(!opaque.depth_write, "the widgets' state writes no depth, whatever the blend");
     }
 
-    /// The vertex stage reads the records by these offsets.
+    /// Halo 2's weather reads the records by these offsets.
     #[test]
     fn a_record_is_laid_out_as_the_stage_reads_it() {
         assert_eq!(size_of::<QuadRecord>(), 96);
@@ -1085,21 +1246,6 @@ mod tests {
             offset_of!(QuadRecord, kind),
         ];
         assert_eq!(offsets, [0, 12, 16, 24, 32, 48, 64, 80, 92]);
-        let module = naga::front::wgsl::parse_str(&records_wgsl()).expect("the text parses");
-        let (_, record) = module.types.iter().find(|(_, ty)| ty.name.as_deref() == Some("QuadRecord")).expect("the stage has the record");
-        let naga::TypeInner::Struct { members, span } = &record.inner else { panic!("a struct") };
-        assert_eq!(members.iter().map(|member| member.offset as usize).collect::<Vec<_>>(), offsets);
-        assert_eq!(*span, 96);
-    }
-
-    #[test]
-    fn every_text_is_a_valid_module() {
-        for source in [records_wgsl(), corners_wgsl(), fragments_wgsl()] {
-            let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
-            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
-                .validate(&module)
-                .unwrap_or_else(|e| panic!("{e:?}"));
-        }
     }
 
     #[test]
@@ -1122,6 +1268,7 @@ mod tests {
             center: [4.0, 3.0, 2.0],
             extent: [2.0, -3.0],
             rotation: 0.5,
+            world_axes: None,
             color: [0.25, 0.5, 1.0],
             alpha: 0.5,
             image: 0,
@@ -1134,13 +1281,13 @@ mod tests {
         reflection.flags.not_affected_by_inner_occlusion = true;
         reflection.flags.radius_by_occlusion = true;
         let lens = LensFlareDefinition::bare(&FlareRules::HALO2, vec![reflection]);
-        let counts = FlareTexels { texels: [Some(19), Some(20)], expected: [1.0; 2] };
+        let counts = FlareTexels { texels: [Some(19), Some(20)] };
         let halo2 = QuadRecord::flare(&sprite, &lens, counts);
         assert_eq!(halo2.kind, QuadRecord::HALO2_FLARE | QuadRecord::GROWS | QuadRecord::OUTER_ONLY);
         assert_eq!(halo2.uv, [0.0, 1.0, 1.0, 0.0]);
         assert_eq!(halo2.half, [2.0, -3.0]);
         assert_eq!(halo2.axis, [19.0, 20.0, 0.0]);
-        assert_eq!(halo2.tint, [0.375, 0.25, 0.0, 6.0]);
+        assert_eq!(halo2.tint, [0.5, 0.5, 0.5, 6.0]);
 
         let lens = LensFlareDefinition::bare(&FlareRules::HALO1, vec![FlareReflection::bare()]);
         let halo1 = QuadRecord::flare(&FlareSprite { highlight: None, tint: Some([0.5, 6.0]), ..sprite }, &lens, FlareTexels::UNTESTED);
@@ -1159,6 +1306,7 @@ mod tests {
             center: [5.0, 0.0, 0.0],
             extent: [2.0, 3.0],
             rotation: 0.0,
+            world_axes: None,
             color: [1.0; 3],
             alpha: 2.0,
             image: 0,
@@ -1174,17 +1322,18 @@ mod tests {
         assert_eq!(quad.color[3], 2.0);
     }
 
-    /// A flare adds `SRC_ALPHA, ONE` into color alone, never writes depth and
-    /// culls nothing; the depth hides it only when it says so (Halo 2's
-    /// `occluded by solid objects`).
+    /// A flare adds into color alone, never writes depth and culls nothing; its
+    /// alpha weighs it in Halo CE and Halo 2, while the later games' shader has
+    /// done so. The depth hides it only when it says so (Halo 2's `occluded by
+    /// solid objects`).
     #[test]
     fn flare_quads_add_into_color_and_test_depth_when_asked() {
-        let open = quad_state(QuadLook::Flare { depth_tested: false });
-        let tested = quad_state(QuadLook::Flare { depth_tested: true });
+        let flare = |depth_tested, game| quad_state(QuadLook::Flare { depth_tested }, game);
+        let (open, tested, later) = (flare(false, GameId::Halo2), flare(true, GameId::Halo2), flare(false, GameId::HaloReach));
         assert_eq!(open.depth_compare, CompareKey::new(wgpu::CompareFunction::Always));
         assert_eq!(tested.depth_compare, CompareKey::new(wgpu::CompareFunction::GreaterEqual));
-        for state in [&open, &tested] {
-            assert_eq!(state.blend[0], both(added(wgpu::BlendFactor::SrcAlpha, wgpu::BlendFactor::One)));
+        for (state, source) in [(&open, wgpu::BlendFactor::SrcAlpha), (&tested, wgpu::BlendFactor::SrcAlpha), (&later, wgpu::BlendFactor::One)] {
+            assert_eq!(state.blend[0], both(added(source, wgpu::BlendFactor::One)));
             assert_eq!(state.write_mask[0], wgpu::ColorWrites::COLOR.bits() as u8, "alpha stays as it is");
             assert!(!state.depth_write);
             assert_eq!(state.cull, CullKey::NONE);
@@ -1197,15 +1346,15 @@ mod tests {
     /// the screen leaves the slot alone.
     #[test]
     fn a_zsprite_stops_its_radius_short_of_the_near_plane() {
-        let look = |second| {
-            let look = QuadLook::Halo1 { blend: FramebufferBlend::AlphaBlend, nonlinear_tint: false, second, fades: FadeMode::None, writes_depth: false };
-            let white = TextureTable::constant(TextureKind::D2, [255; 4], SamplerState::LINEAR_CLAMP);
-            let source = QuadSource { look, image: white.clone(), second: Some(white) };
-            let key = QuadKey { look, image: QuadImage(0), second: Some(QuadImage(1)) };
-            QuadMaterial::new(key, &source, None, QuadReads::View).look(1.0, 0.0)
+        let registers = |second| {
+            let look = QuadLook::Halo1 { blend: FramebufferBlend::AlphaBlend, nonlinear_tint: false, second: Some(second), fades: FadeMode::None };
+            halo1_registers(look, &camera(&CameraRules::HALO1), None, 0.0)
         };
-        assert_eq!(look(Some(Anchor::Zsprite))[14], CameraRules::HALO1.near + 0.01);
-        assert_eq!(look(Some(Anchor::WithScreenSpace))[14], 0.0, "the control");
+        let row = |second, register| registers(second).into_iter().find(|(first, _)| *first == register).map(|(_, rows)| rows);
+        let zsprite = row(Anchor::Zsprite, 18).expect("C_ZSPRITE_PARAMS");
+        assert_eq!(zsprite[0][3], CameraRules::HALO1.near + 0.01);
+        assert_eq!(zsprite[1], clip_rows(&camera(&CameraRules::HALO1))[3], "the camera's plane");
+        assert_eq!(row(Anchor::WithScreenSpace, 18), None, "the control");
     }
 
     /// Halo CE's sprite groups: tested at or nearer, never written, no face
@@ -1213,7 +1362,7 @@ mod tests {
     /// lays itself over by its `additive` flag.
     #[test]
     fn the_sprite_state_is_the_group_state() {
-        let sprite = |blend| quad_state(QuadLook::Halo1 { blend, nonlinear_tint: false, second: None, fades: FadeMode::None, writes_depth: false });
+        let sprite = |blend| quad_state(QuadLook::Halo1 { blend, nonlinear_tint: false, second: None, fades: FadeMode::None }, GameId::HaloCe);
         let add = sprite(FramebufferBlend::Add);
         assert_eq!(add.depth_compare, CompareKey::new(wgpu::CompareFunction::GreaterEqual));
         assert!(!add.depth_write);
@@ -1221,8 +1370,8 @@ mod tests {
         assert_eq!(add.write_mask[0], wgpu::ColorWrites::COLOR.bits() as u8);
         assert_eq!(add.blend[0], both(added(wgpu::BlendFactor::One, wgpu::BlendFactor::One)));
         assert_ne!(add.blend, sprite(FramebufferBlend::AlphaBlend).blend, "the control: another blend");
-        let additive = quad_state(QuadLook::Halo1Plain { additive: true });
-        let over = quad_state(QuadLook::Halo1Plain { additive: false });
+        let additive = quad_state(QuadLook::Halo1Plain { additive: true }, GameId::HaloCe);
+        let over = quad_state(QuadLook::Halo1Plain { additive: false }, GameId::HaloCe);
         assert_eq!(additive.blend[0], both(added(wgpu::BlendFactor::SrcAlpha, wgpu::BlendFactor::One)));
         assert_eq!(over.blend[0], both(added(wgpu::BlendFactor::SrcAlpha, wgpu::BlendFactor::OneMinusSrcAlpha)));
     }
@@ -1236,6 +1385,7 @@ mod tests {
             center: [0.0; 3],
             extent: [1.0; 2],
             rotation: 0.0,
+            world_axes: None,
             color: [1.0, 0.5, 0.25],
             alpha: 0.5,
             image: 0,
@@ -1247,11 +1397,10 @@ mod tests {
         let lens = LensFlareDefinition::bare(&FlareRules::HALO2, vec![FlareReflection::bare()]);
         let quad = QuadRecord::flare(&sprite, &lens, FlareTexels::UNTESTED);
         assert_eq!(quad.color, [1.0, 0.5, 0.25, 0.5]);
-        assert_eq!(quad.tint, [0.0, 0.375, 0.5625, 6.0]);
+        assert_eq!(quad.tint, [0.75, 0.75, 0.75, 6.0]);
         assert_eq!(quad.kind & QuadRecord::HALO2_FLARE, QuadRecord::HALO2_FLARE);
         let dark = QuadRecord::flare(&FlareSprite { alpha: 0.0, ..sprite }, &lens, FlareTexels::UNTESTED);
         assert_eq!(dark.color[3], 0.0);
-        assert!(fragments_wgsl().contains("i.color.a * select(t.a, 1.0, mode > 0.5)"), "Halo 2's alpha is the reflection's alone");
     }
 
     #[test]
@@ -1264,5 +1413,203 @@ mod tests {
         }
         assert_eq!((list.records.len(), list.batches.len()), (80, 80));
         assert_eq!(list.batches[79].first, 79);
+    }
+
+    fn camera(rules: &CameraRules) -> View {
+        let (forward, up) = ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        View {
+            view: look_along([0.0; 3], forward, up),
+            projection: reversed_projection(1.0, 1.5, rules.near, rules.far),
+            forward,
+            ..View::default()
+        }
+    }
+
+    fn near(a: &[f32], b: &[f32]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-4)
+    }
+
+    /// Looking along x, right is -y and up is z. A turn goes clockwise, and the
+    /// registration point is what lies on the center.
+    #[test]
+    fn a_sprites_corners_face_the_camera() {
+        let axes = CameraAxes::of(&camera(&CameraRules::HALO1));
+        let quad = QuadRecord {
+            center: [10.0, 0.0, 0.0], half: [2.0, 1.0], uv: [0.0, 0.25, 0.5, 1.0], color: [0.5; 4], ..<QuadRecord as bytemuck::Zeroable>::zeroed()
+        };
+        let [left_bottom, right_bottom, left_top, right_top] = sprite_corners(&quad, &axes, FadeMode::WhenPerpendicular);
+        for (corner, place, uv) in [
+            (left_bottom, [10.0, 2.0, -1.0], [0.0, 1.0]),
+            (right_bottom, [10.0, -2.0, -1.0], [0.5, 1.0]),
+            (left_top, [10.0, 2.0, 1.0], [0.0, 0.25]),
+            (right_top, [10.0, -2.0, 1.0], [0.5, 0.25]),
+        ] {
+            assert!(near(&corner.position, &place) && near(&corner.uv, &uv), "{corner:?}");
+            assert_eq!(corner.fade, 1.0, "it faces the camera");
+        }
+        let turned = sprite_corners(&QuadRecord { rotation: std::f32::consts::FRAC_PI_2, ..quad }, &axes, FadeMode::None);
+        assert!(near(&turned[2].position, &[10.0, -1.0, 2.0]), "left top goes to the right top: {:?}", turned[2]);
+        let held = sprite_corners(&QuadRecord { registration: [-1.0, 1.0], ..quad }, &axes, FadeMode::None);
+        assert!(near(&held[2].position, &quad.center), "{:?}", held[2]);
+    }
+
+    /// A sprite that lies in the view's direction is gone when it `fades when
+    /// perpendicular`, and a streak has the color of either end.
+    #[test]
+    fn a_sprite_on_an_axis_fades_and_a_streak_has_two_ends() {
+        let axes = CameraAxes::of(&camera(&CameraRules::HALO1));
+        let quad = QuadRecord {
+            center: [10.0, 0.0, 0.0], half: [1.0; 2], axis: [0.0, 0.0, 1.0], kind: QuadRecord::PERPENDICULAR, ..<QuadRecord as bytemuck::Zeroable>::zeroed()
+        };
+        let share = |fades| sprite_corners(&quad, &axes, fades)[0].fade;
+        assert!(near(&[share(FadeMode::None), share(FadeMode::WhenPerpendicular), share(FadeMode::WhenParallel)], &[1.0, 0.0, 1.0]));
+        let streak = QuadRecord { kind: QuadRecord::STREAK | QuadRecord::TWO_ENDS, color: [0.25; 4], tint: [0.75; 4], ..quad };
+        let corners = sprite_corners(&streak, &axes, FadeMode::None);
+        assert_eq!(corners.map(|corner| corner.color[0]), [0.25, 0.25, 0.75, 0.75]);
+        assert!(corners[2].position[2] > corners[0].position[2], "its axis is up");
+    }
+
+    /// The corners of a flare are those of the same quad in the world, and one
+    /// behind the camera covers nothing.
+    #[test]
+    fn a_flares_corners_are_the_projected_ones() {
+        let view = camera(&CameraRules::HALO2);
+        let axes = CameraAxes::of(&view);
+        let quad = QuadRecord { center: [8.0, 1.0, -0.5], half: [0.5, 0.25], rotation: 0.3, ..<QuadRecord as bytemuck::Zeroable>::zeroed() };
+        let flare = flare_corners(&quad, &axes);
+        for (corner, world) in flare.corners.into_iter().zip(sprite_corners(&quad, &axes, FadeMode::None)) {
+            let [x, y, _, w] = view.clip(world.position);
+            assert!(near(&[flare.middle[0] + corner[0], flare.middle[1] + corner[1]], &[x / w, y / w]), "{corner:?}");
+        }
+        let behind = flare_corners(&QuadRecord { center: [-8.0, 0.0, 0.0], ..quad }, &axes);
+        assert_eq!((behind.corners, behind.middle), ([[0.0; 4]; 4], OUTSIDE));
+    }
+
+    /// A flare in the world is spanned by the two ways its sprite gives, also
+    /// where one of them is level.
+    #[test]
+    fn a_flare_in_the_world_is_spanned_by_its_axes() {
+        let axes = CameraAxes::of(&camera(&CameraRules::HALO2));
+        let sprite = FlareSprite {
+            center: [8.0, 0.0, 0.0],
+            extent: [3.0; 2],
+            rotation: 0.7,
+            world_axes: Some([[0.5, 0.0], [0.1, 0.25]]),
+            color: [1.0; 3],
+            alpha: 1.0,
+            image: 0,
+            highlight: None,
+            tint: None,
+            depth_tested: false,
+            reflection: 0,
+        };
+        let lens = LensFlareDefinition::bare(&FlareRules::HALO4, vec![FlareReflection::bare()]);
+        let quad = QuadRecord::flare(&sprite, &lens, FlareTexels::UNTESTED);
+        assert_eq!(CORNERS.map(|corner| quad.offset_of(corner)), [[-0.6, -0.25], [0.4, -0.25], [-0.4, 0.25], [0.6, 0.25]]);
+        let flare = flare_corners(&quad, &axes);
+        assert_ne!(flare.middle, OUTSIDE);
+        assert!(near(&flare.corners[3][..2], &[0.6 * axes.scale[0] / 8.0, 0.25 * axes.scale[1] / 8.0]), "{:?}", flare.corners[3]);
+    }
+
+    /// The corners belong to the view they were worked out for.
+    #[test]
+    fn another_view_gets_corners_of_its_own() {
+        let mut list = QuadList::default();
+        assert_eq!(list.storage(&View::default()).bytes.len(), 4 * size_of::<CornerRecord>(), "never empty");
+        let sort = SortKey { layer: SortLayer::NORMAL, region: 0, z_sort: 0.0 };
+        let quad = QuadRecord { center: [5.0, 0.0, 0.0], half: [1.0; 2], ..<QuadRecord as bytemuck::Zeroable>::zeroed() };
+        list.push(QuadKey { look: QuadLook::Antenna, image: QuadImage(0), second: None }, sort, quad);
+        let front = camera(&CameraRules::HALO1);
+        let above = View { view: look_along([0.0; 3], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]), ..front };
+        let [first, again, other] = [&front, &front, &above].map(|view| list.storage(view));
+        assert_eq!(first.bytes, again.bytes);
+        assert_ne!(first.bytes, other.bytes);
+    }
+
+    /// Every look of `game` with the kit's shaders: both stages are valid, no
+    /// vertex stream is read, and the image is there under its name.
+    fn assert_kit_looks(game: GameId, looks: &[QuadLook]) {
+        let Some(bench) = Bench::of(game) else { return };
+        let root = blam_tags::test_kits::game_kit_tags(game).and_then(|tags| Some(tags.parent()?.to_path_buf()));
+        if game == GameId::Halo2 && !root.is_some_and(|root| root.join("halo2_tag_test.exe").is_file()) {
+            eprintln!("{game}: skipped (no halo2_tag_test.exe)");
+            return;
+        }
+        let white = TextureTable::constant(TextureKind::D2, [255; 4], SamplerState::LINEAR_CLAMP);
+        bench.with(|build| {
+            let mut shaders = QuadShaders::new(build);
+            for &look in looks {
+                let source = shaders.source(look, white.clone(), None);
+                let source = source.unwrap_or_else(|| panic!("{game} {look:?}: {:?}", bench.tags.report().notes()));
+                let pass = source.passes.pass(QUADS, VertexKind::World).expect("a pass");
+                let interface = pass.interface.as_deref().expect("an interface");
+                assert!(interface.attributes.is_empty() && interface.buffers.len() == 1, "{game} {look:?}");
+                let counts = usize::from(matches!(look, QuadLook::Flare { .. }));
+                let second = usize::from(matches!(look, QuadLook::Halo1 { second: Some(_), .. }));
+                assert!(interface.textures.len() > counts + second, "{game} {look:?}: {:?}", interface.textures);
+                let text = pass.vertex.source().text();
+                naga_check(text, Stage::Vertex).unwrap_or_else(|why| panic!("{game} {look:?}: {why}\n{text}"));
+                let fragment = pass.fragment.as_ref().expect("a pixel stage");
+                let text = fragment.source().text();
+                if fragment.entry() == "ps_main" {
+                    naga::front::wgsl::parse_str(text).unwrap_or_else(|error| panic!("{game} {look:?}: {}", error.emit_to_string(text)));
+                } else {
+                    naga_check(text, Stage::Pixel).unwrap_or_else(|why| panic!("{game} {look:?}: {why}\n{text}"));
+                }
+                if game == GameId::HaloCe {
+                    let block = source.registers.as_ref().expect("the registers of a draw");
+                    let bank = block.members.iter().find(|member| member.name == VERTEX_BANK).expect("the vertex shader's");
+                    let last = halo1_registers(look, &View::default(), None, 0.0).iter().map(|(first, rows)| first + rows.len() as u32).max();
+                    assert!(last.is_some_and(|last| last <= bank.count), "{look:?}: {last:?} of {}", bank.count);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn halo_ces_quads_draw_with_the_kits_shaders() {
+        let mut looks = vec![QuadLook::Flare { depth_tested: false }, QuadLook::Antenna, QuadLook::Halo1Plain { additive: true }];
+        for second in [None, Some(Anchor::WithPrimary), Some(Anchor::WithScreenSpace), Some(Anchor::Zsprite)] {
+            for (blend, _) in FramebufferBlend::NAMED {
+                for nonlinear_tint in [false, true] {
+                    looks.push(QuadLook::Halo1 { blend, nonlinear_tint, second, fades: FadeMode::None });
+                }
+            }
+        }
+        assert_kit_looks(GameId::HaloCe, &looks);
+    }
+
+    #[test]
+    fn halo_2s_flares_and_antennas_draw_with_the_kits_shaders() {
+        assert_kit_looks(GameId::Halo2, &[QuadLook::Flare { depth_tested: false }, QuadLook::Flare { depth_tested: true }, QuadLook::Antenna]);
+    }
+
+    #[test]
+    fn later_flares_and_antennas_draw_with_the_kits_shaders() {
+        for game in [GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach, GameId::Halo4, GameId::Halo2Amp] {
+            assert_kit_looks(game, &[QuadLook::Flare { depth_tested: false }, QuadLook::Widget(AlphaBlendMode::AlphaBlend)]);
+        }
+    }
+
+    /// What the later games set for each reflection reaches the pixel stage with
+    /// the quad, and the rest is the identity.
+    #[test]
+    fn a_later_flare_takes_its_constants_from_its_quad() {
+        for (game, row, own) in [
+            (GameId::Halo3, HALO3_LENS_FLARE, ["modulation_factor", "tint_color"]),
+            (GameId::HaloReach, REACH_LENS_FLARE, ["modulation_factor", "tint_color"]),
+            (GameId::Halo4, HALO4_LENS_FLARE, ["modulationFactor", "tintColor"]),
+        ] {
+            let Some(bench) = Bench::of(game) else { continue };
+            bench.with(|build| {
+                let pass = build.shaders.pass(&PassRequest::Engine { shader: row, case: 0 }).unwrap_or_else(|fault| panic!("{}", fault_text(&fault)));
+                let fed = later_flare(&pass, game).unwrap_or_else(|why| panic!("{game}: {why}"));
+                let has = |name: &str| fed.interface.members().any(|(_, member)| member.name == name);
+                for name in own {
+                    assert!(!has(name) && has(&format!("feed_unused_{name}")), "{game}: {name}");
+                }
+                assert!(flare_values(&fed).len() >= 2, "{game}: its size and its brightness");
+            });
+        }
     }
 }

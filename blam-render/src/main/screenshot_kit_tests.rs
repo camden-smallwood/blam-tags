@@ -410,18 +410,28 @@ fn pixel(image: &[u8], size: [u32; 2], x: u32, y: u32) -> &[u8] {
 
 /// The view's helpers are in the snapshot as on screen, over the frame: a
 /// square drawn on top over the top left corner is there in its own colour,
-/// opaque; beside it (the control) the snapshot is clear.
+/// opaque. The controls: with bloom off the snapshot beside it is clear, and
+/// with bloom on, whose glow may reach that far, it is as without the helper.
 #[test]
 fn the_snapshot_has_the_helpers_shown_over_the_frame() {
     let Some((shot, view)) = object(GameId::Halo3, *b"bipd", r"objects\characters\masterchief\masterchief") else { return };
-    let mut with = shot.input(view);
-    with.overlay = corner_helper(&view);
-    let image = snapshot(&shot, &with, SIZE, SnapshotBackground::Transparent, None);
+    let shown = |bloom: bool, helper: bool| {
+        let mut input = input(&shot, view, |studio| studio.switches.bloom = bloom);
+        if helper {
+            input.overlay = corner_helper(&view);
+        }
+        snapshot(&shot, &input, SIZE, SnapshotBackground::Transparent, None)
+    };
     // The square spans 2.5 % to 12.5 % of the picture from its top left.
-    let inside = pixel(&image, SIZE, SIZE[0] * 3 / 40, SIZE[1] * 3 / 40);
-    assert!(inside[3] == 255 && inside[..3].iter().zip([255u8, 128, 0]).all(|(a, b)| a.abs_diff(b) <= 2), "the helper, whole: {inside:?}");
-    let beside = pixel(&image, SIZE, SIZE[0] * 9 / 40, SIZE[1] * 3 / 40);
-    assert_eq!(beside, [0, 0, 0, 0], "beside it, clear");
+    let [x, y] = SIZE.map(|side| side * 3 / 40);
+    let beside = SIZE[0] * 9 / 40;
+    let (plain, glowing) = (shown(false, true), shown(true, true));
+    for image in [&plain, &glowing] {
+        let inside = pixel(image, SIZE, x, y);
+        assert!(inside[3] == 255 && inside[..3].iter().zip([255u8, 128, 0]).all(|(a, b)| a.abs_diff(b) <= 2), "the helper, whole: {inside:?}");
+    }
+    assert_eq!(pixel(&plain, SIZE, beside, y), [0, 0, 0, 0], "beside it, clear");
+    assert_eq!(pixel(&glowing, SIZE, beside, y), pixel(&shown(true, false), SIZE, beside, y), "beside it, the glow alone");
 }
 
 /// A tiled snapshot puts the helpers on the pixels an untiled one does: they

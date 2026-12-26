@@ -41,7 +41,53 @@
 //!
 //! The numbers are [`CameraRules`]'.
 
+use blam_tags::game::GameId;
+
 use crate::camera::camera_rules::CameraRules;
+use crate::render::render_view::View;
+
+/// How the first-person pass changes the projection of a game's camera
+/// (Halo 4 Sapien `0x140C459B0`, Halo 2 Anniversary `0x140C43FB0`).
+#[derive(Clone, Copy, Debug)]
+pub struct FirstPersonProjection {
+    /// The scale its vertical field of view is brought to, whatever the
+    /// camera's own [`CameraRules::fov_scale`] is.
+    fov_scale: f32,
+    /// How far its depth is moved toward the near plane, 0 to 1.
+    nearer: f32,
+}
+
+impl FirstPersonProjection {
+    /// Halo 4 keeps the depth of the picture: the pass of the effects asks
+    /// for that (`0x140C71F50`).
+    const HALO4: Self = Self { fov_scale: 0.6908, nearer: 0.0 };
+    const H2A: Self = Self { nearer: 0.15, ..Self::HALO4 };
+
+    /// `None` for a game whose effects have no such pass.
+    pub fn of(game: GameId) -> Option<Self> {
+        match game {
+            GameId::Halo4 => Some(Self::HALO4),
+            GameId::Halo2Amp => Some(Self::H2A),
+            _ => None,
+        }
+    }
+
+    /// `view`, a camera of `rules`, with the projection of the pass. Only the
+    /// camera's axes are scaled, so a tile of a larger picture stays in place.
+    pub fn view(self, rules: &CameraRules, view: &View) -> View {
+        let vertical = rules.vertical_fov(view.observer_scale * rules.reference);
+        let own = vertical * self.fov_scale / view.fov_scale.max(0.0001);
+        let scale = (vertical * 0.5).tan() / (own * 0.5).tan();
+        let mut out = *view;
+        for axis in &mut out.projection[..2] {
+            *axis = axis.map(|value| value * scale);
+        }
+        for column in &mut out.projection {
+            column[2] += (column[3] - column[2]) * self.nearer;
+        }
+        out
+    }
+}
 
 impl CameraRules {
     /// The render camera's vertical field of view (radians) for a horizontal
@@ -70,6 +116,37 @@ impl CameraRules {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::render_view::{mat_vec, reversed_projection};
+
+    /// The first-person pass draws a camera at rest through 0.6908 / 0.785 of
+    /// its vertical field of view (Halo 4 Sapien `0x140C459B0`), and only Halo
+    /// 2 Anniversary moves its depth nearer. A zoomed camera ends at the same
+    /// angle, and a game without the pass has none.
+    #[test]
+    fn the_first_person_pass_has_its_own_field_of_view() {
+        let near_far = |rules: &CameraRules, degrees: f32| View {
+            projection: reversed_projection(rules.vertical_fov(degrees), 16.0 / 9.0, rules.near, rules.far),
+            fov_scale: rules.fov_scale(degrees),
+            observer_scale: rules.observer_scale(degrees),
+            ..View::default()
+        };
+        let depth = |view: &View| {
+            let [_, _, z, w] = mat_vec(&view.projection, [0.0, 0.0, -2.0, 1.0]);
+            z / w
+        };
+        for (game, rules, nearer) in [(GameId::Halo4, CameraRules::HALO4, 0.0), (GameId::Halo2Amp, CameraRules::H2A, 0.15)] {
+            let pass = FirstPersonProjection::of(game).expect("a first-person pass");
+            let camera = near_far(&rules, rules.field_of_view);
+            let own = pass.view(&rules, &camera);
+            let angle = 2.0 * (1.0 / own.projection[1][1]).atan();
+            let want = rules.vertical_fov(rules.field_of_view) * 0.6908 / 0.785;
+            assert!((angle - want).abs() < 1e-4, "{game:?}: {angle} {want}");
+            assert!((own.projection[0][0] / own.projection[1][1] - 9.0 / 16.0).abs() < 1e-5, "{game:?}: the shape of the picture stays");
+            let (plain, moved) = (depth(&camera), depth(&own));
+            assert!((moved - (plain + (1.0 - plain) * nearer)).abs() < 1e-5, "{game:?}: {plain} {moved}");
+        }
+        assert!(FirstPersonProjection::of(GameId::HaloReach).is_none());
+    }
 
     /// Halo 4's 78°: the observer's vertical at 4/3 is 2·atan(tan 39° /
     /// (4/3)) ≈ 62.54°, the render camera's 0.785 of it ≈ 49.10°; the 70° of

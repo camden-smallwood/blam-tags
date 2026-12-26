@@ -17,7 +17,7 @@ use blam_sim::objects::object_placement::{CreationOptions, ObjectType, object_pl
 use blam_sim::physics::collision_bsp::CollisionTestFlags;
 use blam_sim::physics::collisions::BspPointQuery;
 use blam_sim::scenario::scenario::{ObjectIdSource, Placement, Placements, ScenarioModel};
-use blam_sim::scenario::scenario_constants::{BspMask, PlacementSlot};
+use blam_sim::scenario::scenario_constants::{BspIndex, BspMask, PlacementSlot};
 use blam_sim::scenario::scenario_lightmap::{LightmapBsp, lightmap_bsp_validity, scenario_lightmap_read};
 use blam_sim::scenario::scenario_zone_sets::BspSelection;
 use blam_sim::scenario::scenario_zone_state::{Level, LevelInputs, LoadedLevel};
@@ -440,6 +440,39 @@ fn shields_at_rest(loaded: &LoadedLevel, tags: &Tags) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+/// ODST h100's seam 15 closes both `h100_050` and `h100_shared` at z 15.10. A
+/// ray straight down crosses it while both are active (zone set 0) and stops
+/// at it with `h100_shared` alone, whichever of the two was loaded before.
+#[test]
+fn a_ray_crosses_h100s_seam_only_while_its_neighbor_is_loaded() {
+    const H100: &str = "levels\\atlas\\h100\\h100";
+    const SEAM_Z: f32 = 15.1;
+    const SHARED: BspIndex = 8;
+    let Some(kit) = kit(GameId::Halo3Odst) else { return };
+    let tags = kit.tags();
+    let down = |level: &LoadedLevel| {
+        let from = point(-33.96, -26.58, 17.0);
+        level.collision.test_vector(level.active, from, RealVector3d { i: 0.0, j: 0.0, k: -17.0 }, CollisionTestFlags::front_facing())
+    };
+    let load = |selection: BspSelection, previous: Option<&LoadedLevel>| {
+        let inputs = LevelInputs { previous, ..inputs(H100, Some(selection)) };
+        LoadedLevel::load(&tags, &inputs).unwrap_or_else(|error| panic!("{H100}: {error}"))
+    };
+    let both = load(BspSelection::ZoneSet(0), None);
+    let named = both.scenario.bsps[usize::from(SHARED)].structure.as_ref().expect("bsp reference");
+    assert!(named.path.ends_with("h100_shared"), "{}", named.path);
+    let alone = load(BspSelection::SingleBsp(SHARED), Some(&both));
+    let again = load(BspSelection::ZoneSet(0), Some(&alone));
+    for level in [&both, &again] {
+        let hit = down(level).expect("the floor under the seam");
+        eprintln!("h100 zone set 0: bsp {} at z {}", hit.bsp, hit.point.z);
+        assert!(hit.point.z < 15.0, "stopped at z {}", hit.point.z);
+    }
+    let hit = down(&alone).expect("the closed seam");
+    assert_eq!(hit.bsp, SHARED);
+    assert!((hit.point.z - SEAM_Z).abs() < 0.05, "stopped at z {}", hit.point.z);
 }
 
 /// Reach's m52 (with Sapien's `not automatically` option): the club hologram

@@ -8,21 +8,24 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use blam_shade::hlsl::emit::Stage;
-use blam_shade::hlsl::naga_check::{block_disagreement, naga_check};
+use blam_shade::hlsl::emit::{KEPT_RETURN, Stage};
+use blam_shade::hlsl::naga_check::{block_disagreement, naga_check, naga_check_stage};
 use blam_shade::shader_compiler::shader_include_gen3::include_tag;
-use blam_shade::shader_library::source_patches::HALO3_WATER_SHADING;
+use blam_shade::shader_library::engine_shaders::{
+    ComputeShader, REACH_CHEAP_PARTICLES_INITIALIZE, REACH_CHEAP_PARTICLES_SPAWN, REACH_CHEAP_PARTICLES_UPDATE, REACH_INITIALIZE_SPLASH_PARTICLES,
+    REACH_UPDATE_SPLASH_PARTICLES, compute_hlsl,
+};
 use blam_shade::shader_library::{
-    AlphaCompare, AlphaTest, EngineShaderId, Gen3Dialect, Halo1Vertex, Halo2Vertex, PassRequest, SOURCE_PATCHES, ShaderFaultKind, ShaderFile,
+    AlphaCompare, AlphaTest, EngineShaderId, Gen3Dialect, Halo1Vertex, Halo2Vertex, PassRequest, ShaderFaultKind, ShaderFile,
     ShaderLibrary, ShaderLibraryConfig, ShaderSession, ShaderSources, TranslatedPass, VertexType,
 };
 use blam_shade::stage::{ShaderId, ShaderStage};
+use blam_shade::translate::vertex_stages::CLASSIFICATIONS;
 use blam_tags::TagStruct;
 use blam_tags::game::GameId;
 use blam_tags::render_method::{RenderMethodDefinition, RenderMethodTemplate};
 
 use super::TagShaderFiles;
-use crate::render_methods::render_method_forms::ShaderText;
 use crate::tag_files::test_kits::{kit, kit_root, tags_under};
 use crate::tag_files::{TagKit, Tags};
 
@@ -30,8 +33,44 @@ use crate::tag_files::{TagKit, Tags};
 /// in memory at once.
 const TEMPLATES_AT_ONCE: usize = 16;
 
-/// The pass names of Halo 4's effects that are no [`VertexType`].
-const EFFECT_VERTICES: [&str; 4] = ["particle", "particle_model", "tracer", "light_volume"];
+/// The member of Halo 4's lighting data by which it adds a light.
+const LIGHT_COUNTER: &str = "light_component_count";
+
+/// Reach's compute shaders. The kit has the text of five more that the PC does
+/// not have: four are all inside `#ifdef durango`, and `lightning_generate` has
+/// no compiled compute shader and names constants no file declares.
+const REACH_COMPUTE: [ComputeShader; 12] = [
+    REACH_INITIALIZE_SPLASH_PARTICLES,
+    REACH_UPDATE_SPLASH_PARTICLES,
+    REACH_CHEAP_PARTICLES_INITIALIZE,
+    REACH_CHEAP_PARTICLES_SPAWN,
+    REACH_CHEAP_PARTICLES_UPDATE,
+    compute_hlsl(Gen3Dialect::Reach, "effects\\particle_spawn", VertexType::Particle),
+    compute_hlsl(Gen3Dialect::Reach, "effects\\particle_update", VertexType::Particle),
+    compute_hlsl(Gen3Dialect::Reach, "effects\\contrail_spawn", VertexType::Contrail),
+    compute_hlsl(Gen3Dialect::Reach, "effects\\contrail_update", VertexType::Contrail),
+    compute_hlsl(Gen3Dialect::Reach, "effects\\beam_update", VertexType::Beam),
+    compute_hlsl(Gen3Dialect::Reach, "effects\\light_volume_update", VertexType::LightVolume),
+    compute_hlsl(Gen3Dialect::Reach, "water\\water_ripple", VertexType::Ripple),
+];
+
+/// Halo 3's and ODST's compute shaders.
+const HALO3_COMPUTE: [ComputeShader; 7] = [
+    compute_hlsl(Gen3Dialect::Halo3, "particle_spawn", VertexType::Particle),
+    compute_hlsl(Gen3Dialect::Halo3, "particle_update", VertexType::Particle),
+    compute_hlsl(Gen3Dialect::Halo3, "contrail_spawn", VertexType::Contrail),
+    compute_hlsl(Gen3Dialect::Halo3, "contrail_update", VertexType::Contrail),
+    compute_hlsl(Gen3Dialect::Halo3, "beam_update", VertexType::Beam),
+    compute_hlsl(Gen3Dialect::Halo3, "light_volume_update", VertexType::LightVolume),
+    compute_hlsl(Gen3Dialect::Halo3, "water_ripple", VertexType::Ripple),
+];
+
+/// The folder a material shader's compute stage is asked for below.
+const MATERIAL_SHADERS: &str = "shaders\\material_shaders\\";
+
+/// The pass names of Halo 4's effects and moving faces that are no
+/// [`VertexType`].
+const NAMED_VERTICES: [&str; 5] = ["particle", "particle_model", "tracer", "light_volume", "skinned_blendshaped"];
 
 const MATERIAL_VERTICES: [VertexType; 15] = [
     VertexType::World,
@@ -59,13 +98,19 @@ struct Sweep {
     good: usize,
     /// What is wrong, by its words without the numbers: how often, and the
     /// first example.
-    faults: BTreeMap<String, (usize, String)>,
+    faults: BTreeMap<String, Vec<String>>,
     stages: HashSet<ShaderId>,
     /// Stages with a loop whose test names no number. naga gives every loop a
     /// counter of its own, so such a stage is slower and not wrong.
     endless: usize,
+    /// Functions with a sample after an early return that the translator had to
+    /// leave as they stand ([`KEPT_RETURN`]) and why: in how many stages, and
+    /// the first pass that has it.
+    kept_returns: BTreeMap<String, (usize, String)>,
     /// Tags and files with no source to translate.
     without_source: usize,
+    /// Compute stages that translate.
+    compute: usize,
 }
 
 impl Sweep {
@@ -77,7 +122,9 @@ impl Sweep {
             faults: BTreeMap::new(),
             stages: HashSet::new(),
             endless: 0,
+            kept_returns: BTreeMap::new(),
             without_source: 0,
+            compute: 0,
         }
     }
 
@@ -87,8 +134,8 @@ impl Sweep {
 
     fn refuse(&mut self, why: &str, what: &str) {
         let kind: String = why.lines().next().unwrap_or_default().chars().filter(|c| !c.is_ascii_digit()).take(120).collect();
-        let example = || format!("{what}: {}", why.chars().take(600).collect::<String>());
-        self.faults.entry(kind).or_insert_with(|| (0, example())).0 += 1;
+        let found = self.faults.entry(kind).or_default();
+        found.push(if found.is_empty() { format!("{what}: {}", why.chars().take(600).collect::<String>()) } else { what.to_owned() });
     }
 
     fn run(&mut self, session: &ShaderSession, requests: Vec<PassRequest>) {
@@ -114,6 +161,13 @@ impl Sweep {
                     let shared_samplers = Some(vec![0_u8; interface.textures.len()].into());
                     again.push(PassRequest::Technique { shader, technique, vertex, vertex_from, lod_bias, shared_samplers });
                 }
+                (
+                    ShaderFaultKind::TooManySamplers { interface },
+                    PassRequest::Method { dialect, definition, options, entry, vertex, own_albedo, lod_bias, shared_samplers: None },
+                ) => {
+                    let shared_samplers = Some(vec![0_u8; interface.textures.len()].into());
+                    again.push(PassRequest::Method { dialect, definition, options, entry, vertex, own_albedo, lod_bias, shared_samplers });
+                }
                 // Some of Halo 2's files stop before their end.
                 (ShaderFaultKind::Translate(why), PassRequest::Halo2 { .. }) if why.contains("is incomplete") => self.without_source += 1,
                 (why, request) => {
@@ -128,21 +182,59 @@ impl Sweep {
         }
     }
 
+    /// A compute stage, asked for as the renderer asks for its own.
+    fn compute(&mut self, session: &ShaderSession, shader: &ComputeShader) {
+        let what = format!("{shader:?}");
+        let program = match session.compute(shader) {
+            Ok(program) => program,
+            Err(fault) => {
+                match &fault.why {
+                    // Few techniques have a compute pass.
+                    ShaderFaultKind::NoSuchEntry if shader.dialect == Gen3Dialect::Halo4 => {}
+                    why => self.refuse(&format!("{why:?}"), &what),
+                }
+                return;
+            }
+        };
+        self.compute += 1;
+        self.stages.insert(program.stage.id());
+        let text = program.stage.source().text();
+        if loops_without_bound(text) > 0 {
+            self.endless += 1;
+        }
+        let fault = match naga_check_stage(program.stage.source()) {
+            Ok(_) if program.interface.written.is_empty() => Some("a compute stage that writes nothing".to_owned()),
+            Ok(module) => block_disagreement(&module, &program.interface),
+            Err(why) => Some(format!("Compute: {why}")),
+        };
+        match fault {
+            Some(why) => self.refuse(&why, &what),
+            None => self.good += 1,
+        }
+    }
+
     fn check(&mut self, passes: &[(String, Arc<TranslatedPass>)]) {
         let mut places: HashMap<ShaderId, usize> = HashMap::new();
-        let mut stages: Vec<(&ShaderStage, Stage)> = Vec::new();
-        for (_, pass) in passes {
+        let mut stages: Vec<(&ShaderStage, Stage, &str)> = Vec::new();
+        for (request, pass) in passes {
             for (stage, kind) in stages_of(pass) {
                 places.entry(stage.id()).or_insert_with(|| {
-                    stages.push((stage, kind));
+                    stages.push((stage, kind, request.as_str()));
                     stages.len() - 1
                 });
             }
         }
-        let modules = in_parallel(&stages, |(stage, kind)| naga_check(stage.source().text(), *kind));
-        for (stage, _) in &stages {
-            if self.stages.insert(stage.id()) && loops_without_bound(stage.source().text()) > 0 {
+        let modules = in_parallel(&stages, |(stage, kind, _)| naga_check(stage.source().text(), *kind));
+        for (stage, _, request) in &stages {
+            if !self.stages.insert(stage.id()) {
+                continue;
+            }
+            let text = stage.source().text();
+            if loops_without_bound(text) > 0 {
                 self.endless += 1;
+            }
+            for kept in kept_returns(text) {
+                self.kept_returns.entry(kept.to_owned()).or_insert_with(|| (0, (*request).to_owned())).0 += 1;
             }
         }
         for (request, pass) in passes {
@@ -151,6 +243,9 @@ impl Sweep {
                 match &modules[places[&stage.id()]] {
                     Ok(module) => faults.extend(block_disagreement(module, &pass.interface)),
                     Err(why) => faults.push(format!("{kind:?}: {why}")),
+                }
+                if let Some(line) = written_by_light_counter(stage.source().text()) {
+                    faults.push(format!("{kind:?}: a light is written through its counter, which Metal does not survive: {line}"));
                 }
             }
             if let Some(fragment) = &pass.fragment {
@@ -167,13 +262,17 @@ impl Sweep {
 
     /// The line for one kit, and whether nothing is wrong with it.
     fn report(&self, game: GameId) -> bool {
-        for (count, example) in self.faults.values() {
-            eprintln!("{game:?}: x{count} {example}");
+        for found in self.faults.values() {
+            eprintln!("{game:?}: x{} {}", found.len(), found.join("\n    and "));
+        }
+        for (function, (count, request)) in &self.kept_returns {
+            eprintln!("{game:?}: a sample after an early return is left in {count} stages, {function}, first in {request}");
         }
         eprintln!(
-            "{game:?}: {} passes are good, {} stages, {} of them with a loop without a bound, {} without source, {} kinds of fault",
+            "{game:?}: {} passes are good, {} stages ({} compute), {} of them with a loop without a bound, {} without source, {} kinds of fault",
             self.good,
             self.stages.len(),
+            self.compute,
             self.endless,
             self.without_source,
             self.faults.len()
@@ -222,6 +321,25 @@ fn loops_without_bound(source: &str) -> usize {
     });
     let is_number = |side: &str| side.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_').starts_with(|c: char| c.is_ascii_digit());
     heads.filter(|test| !(test.contains(['<', '>']) && test.split(['<', '>', '=', '&', '|']).any(is_number))).count()
+}
+
+/// The functions of a stage that the translator marked with [`KEPT_RETURN`].
+fn kept_returns(source: &str) -> impl Iterator<Item = &str> {
+    source.lines().filter_map(|line| line.trim_start().strip_prefix(KEPT_RETURN))
+}
+
+/// The first line that writes an array's element by [`LIGHT_COUNTER`]. Metal
+/// faults on such a write, so the translator has to know the number.
+fn written_by_light_counter(source: &str) -> Option<&str> {
+    let writes = |line: &&str| {
+        let bytes = line.as_bytes();
+        let assigns = |at: usize| {
+            bytes[at] == b'=' && bytes.get(at + 1) != Some(&b'=') && !at.checked_sub(1).is_some_and(|before| b"=!<>".contains(&bytes[before]))
+        };
+        let Some(at) = (0..bytes.len()).find(|at| assigns(*at)) else { return false };
+        line[..at].split('[').skip(1).any(|index| index.split(']').next().is_some_and(|index| index.contains(LIGHT_COUNTER)))
+    };
+    source.lines().map(str::trim).find(writes)
 }
 
 /// The inputs (`in`) or outputs (`out`) a stage declares: the type by location.
@@ -306,6 +424,7 @@ impl<'a> Family<'a> {
                 vertex: *vertex,
                 own_albedo: blended && self.dialect == Gen3Dialect::Halo3,
                 lod_bias: self.dialect == Gen3Dialect::Reach,
+                shared_samplers: None,
             }));
         }
         requests
@@ -347,7 +466,7 @@ fn sweep_techniques(sweep: &mut Sweep, root: &Path, limit: usize) {
             }
         };
         let vertices = MATERIAL_VERTICES.map(|vertex| (vertex, None));
-        let effects = EFFECT_VERTICES.map(|pass| (VertexType::World, Some(pass)));
+        let effects = NAMED_VERTICES.map(|pass| (VertexType::World, Some(pass)));
         let mut requests = Vec::new();
         for technique in &*techniques {
             requests.extend(vertices.iter().chain(&effects).map(|(vertex, from)| PassRequest::Technique {
@@ -360,6 +479,16 @@ fn sweep_techniques(sweep: &mut Sweep, root: &Path, limit: usize) {
             }));
         }
         sweep.run(&session, requests);
+        let Some(file) = shader.strip_prefix(MATERIAL_SHADERS) else {
+            sweep.refuse("a material shader outside their folder", &shader);
+            continue;
+        };
+        // A `ComputeShader` is one of the engine's, whose names are constants.
+        let file: &'static str = file.to_owned().leak();
+        for technique in &*techniques {
+            let entry = technique.to_string().leak();
+            sweep.compute(&session, &ComputeShader { dialect: Gen3Dialect::Halo4, file, entry, vertex: VertexType::TinyPosition, explicit: None });
+        }
     }
 }
 
@@ -382,39 +511,6 @@ fn sweep_engine_shaders(sweep: &mut Sweep, dialect: Gen3Dialect, found: &mut Has
     }
     let session = sweep.session(&tags);
     sweep.run(&session, requests);
-}
-
-/// Every change we make to the games' source still finds its text, as often as
-/// its row says.
-fn sweep_patches(sweep: &mut Sweep, root: &Path, game: GameId, dialect: Gen3Dialect) {
-    let tags = sweep.kit.tags();
-    let rows: Vec<_> = SOURCE_PATCHES.iter()
-        .filter(|row| row.dialect == dialect && !row.anchor.is_empty())
-        // ODST shares the dialect and final return, but has no early depth return.
-        .filter(|row| game != GameId::Halo3Odst || row.file != HALO3_WATER_SHADING)
-        .collect();
-    let mut files_changed = vec![0_usize; rows.len()];
-    let group = if dialect == Gen3Dialect::Halo4 { "material_shader" } else { "hlsl_include" };
-    for name in tags_under(root, &root.join("shaders"), group) {
-        let Ok(source) = tags.runtime::<ShaderText>((group, name.as_str()), &()) else { continue };
-        for (file, text) in &*source.files {
-            let file = match dialect {
-                Gen3Dialect::Halo4 => ShaderFile::Embedded { shader: name.clone(), file: file.to_string() },
-                Gen3Dialect::Halo3 | Gen3Dialect::Reach => ShaderFile::Include(name.clone()),
-            };
-            for (row, changed) in rows.iter().zip(&mut files_changed).filter(|(row, _)| row.is_of(&file)) {
-                let times = text.text.matches(row.anchor).count();
-                if times == usize::from(row.count) {
-                    *changed += 1;
-                } else if times != 0 {
-                    sweep.refuse(&format!("{} holds {:?} {times} times and not {}", row.file, row.anchor, row.count), &name);
-                }
-            }
-        }
-    }
-    for (row, _) in rows.iter().zip(files_changed).filter(|(_, changed)| *changed == 0) {
-        sweep.refuse(&format!("no file holds {:?}", row.anchor), row.file);
-    }
 }
 
 /// The text of a file beside the tags.
@@ -495,6 +591,7 @@ fn sweep_halo2(sweep: &mut Sweep, root: &Path, limit: usize) {
         cases: cases.into(),
         alpha_test,
         og_xbox_mip_slots: 0,
+        depth_target: false,
     };
     let greater = AlphaTest { compare: AlphaCompare::Greater, reference: 0.5 };
     let mut requests = Vec::new();
@@ -508,6 +605,19 @@ fn sweep_halo2(sweep: &mut Sweep, root: &Path, limit: usize) {
     if let Some(PassRequest::Halo2 { file: ShaderFile::Kit(file), cases, .. }) = requests.first().cloned() {
         let others = [Halo2Vertex::Rigid, Halo2Vertex::Skinned, Halo2Vertex::Prt, Halo2Vertex::Screen];
         requests.extend(others.map(|vertex| request(vertex, &file, &cases, None)));
+        // The kit's own vertex shaders, for every kind of vertex they have code
+        // for: as a surface's pass runs them, and with their bank of registers,
+        // as particles, water and the like do.
+        let files = TagShaderFiles::new(&tags);
+        for name in tags_under(root, &root.join("rasterizer").join("vertex_shaders_dx9"), "vertex_shader").iter().take(limit) {
+            for (kind, field) in CLASSIFICATIONS {
+                let code = ShaderFile::Tag { group: *b"vrtx", name: name.clone(), field };
+                if files.file(&code).is_ok_and(|code| !code.text.trim().is_empty()) {
+                    let stages = [Halo2Vertex::Translated(code), Halo2Vertex::Decorator(format!("{name}[{kind}]"))];
+                    requests.extend(stages.map(|vertex| request(vertex, &file, &cases, None)));
+                }
+            }
+        }
     }
     let session = sweep.session(&tags);
     sweep.run(&session, requests);
@@ -535,8 +645,17 @@ fn every_shader_of_the_kit_translates() {
             GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => None,
         };
         if let Some(dialect) = dialect {
-            sweep_patches(&mut sweep, &root, game, dialect);
             sweep_engine_shaders(&mut sweep, dialect, &mut found);
+            let compute: &[ComputeShader] = match dialect {
+                Gen3Dialect::Halo3 => &HALO3_COMPUTE,
+                Gen3Dialect::Reach => &REACH_COMPUTE,
+                // Its compute stages are techniques of its material shaders.
+                Gen3Dialect::Halo4 => &[],
+            };
+            let session = sweep.session(&sweep.kit.tags());
+            for shader in compute {
+                sweep.compute(&session, shader);
+            }
             match dialect {
                 Gen3Dialect::Halo3 | Gen3Dialect::Reach => sweep_methods(&mut sweep, &root, dialect, limit),
                 Gen3Dialect::Halo4 => sweep_techniques(&mut sweep, &root, limit),
@@ -574,6 +693,28 @@ fn a_loop_is_bounded_by_a_number_in_its_test() {
     let open = "for (; (i < count); i++)\nfor (;;) {\nwhile (f(b))\nfor (bool first = true; ; first = false) {\n} while (going);\n";
     assert_eq!(loops_without_bound(open), 5);
     assert_eq!(loops_without_bound("float for_2 = 1.0;\nforward(2);\n"), 0);
+}
+
+#[test]
+fn a_light_written_through_its_counter_is_found() {
+    for line in [
+        "l_data.lights[l_data.light_component_count] = l_light;",
+        "    l_s.common.lights[int(l_s.common.light_component_count)].xyz += l_light;",
+    ] {
+        assert_eq!(written_by_light_counter(&format!("void f1_add() {{\n{line}\n}}\n")), Some(line.trim()));
+    }
+    let harmless = "l_data.lights[0] = l_light;\n\
+        l_data.light_component_count = (l_data.light_component_count + 1);\n\
+        vec4 l_light = l_data.lights[l_data.light_component_count];\n\
+        if (l_data.lights[l_data.light_component_count] == l_light) {\n\
+        for (int l_i = 0; (l_i < l_data.light_component_count); (++l_i)) {\n";
+    assert_eq!(written_by_light_counter(harmless), None);
+}
+
+#[test]
+fn a_kept_return_names_its_function() {
+    let source = format!("vec4 f1_main_ps() {{\n{KEPT_RETURN}main_ps: why\nreturn a;\n}}\n");
+    assert_eq!(kept_returns(&source).collect::<Vec<_>>(), ["main_ps: why"]);
 }
 
 #[test]

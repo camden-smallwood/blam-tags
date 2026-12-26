@@ -248,7 +248,7 @@ fn lone_object(key: &TagKey, game: Option<GameId>, tags: &Tags) -> LevelObjects 
         variant: String::new(),
         transform: IDENTITY_TRANSFORM,
     };
-    objects.add_made(&[made], tags);
+    objects.add_made(&[made], None, tags);
     if let Some(root) = objects.objects.first_mut() {
         root.origin = ObjectOrigin::Opened;
         root.roll = VariantRoll::Likeliest;

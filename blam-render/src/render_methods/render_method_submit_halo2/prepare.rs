@@ -18,7 +18,7 @@ use blam_sim::render::render_globals_dx9::{DEFAULT_DIRECT_VECTOR, DEFAULT_INDIRE
 use blam_sim::render::render_layers_dx9::Dx9Layer;
 use blam_sim::render_methods::material_rules::ConstantPrecision;
 use blam_sim::render_methods::render_method_definitions_halo2::passes::{
-    ACTIVE_CAMO_BUMP, CAMERA_FEEDS, FRAME_COPY, LIGHT_FALLOFF, LIGHT_GEL, TEXACCUM_TARGET, VECTOR_NORMALIZATION, WATER_REFLECTION, WATER_REFRACTION,
+    ACTIVE_CAMO_BUMP, CAMERA_FEEDS, FRAMEBUFFER_TARGET, FRAME_COPY, LIGHT_FALLOFF, LIGHT_GEL, TEXACCUM_TARGET, VECTOR_NORMALIZATION, WATER_REFLECTION, WATER_REFRACTION,
 };
 use blam_sim::render_methods::render_method_definitions_halo2::{ChannelMask, ComponentMask, Dx9ParameterValue, Dx9Pass, H2Extern, RegisterBank};
 use blam_sim::render_methods::render_method_forms::{BitmapUse, DefaultImage, ExternTexture};
@@ -27,6 +27,7 @@ use blam_tags::bitmap::{BitmapGroupFlags, BitmapHeader, SamplerKind};
 
 use crate::rasterizer::Filter;
 use crate::render::render_stages::CopyWhen;
+use crate::render::views::render_player_view_halo2::entries::SCREEN_EFFECT;
 use crate::render_methods::dx9_material::{Dx9Place, layer_entry};
 use crate::render_methods::render_method_submit::VertexKind;
 use crate::render_methods::render_method_submit_dx9::{DX9_TINT_REGISTERS, Dx9DrawPass, Dx9DrawTexture, Dx9Target, Dx9TextureSource, Dx9Tints, identity_rows};
@@ -39,9 +40,20 @@ const LIGHT_INDIRECT_REGISTER: i32 = 9;
 /// c202): [`Dx9Tints`] holds it and the five after it.
 const FIRST_TINT_REGISTER: i32 = 10;
 
-/// `zwriteout`, which every pixel shader of the kit multiplies its output by
-/// and no pass sets: the game keeps it at 1.
+/// `zwriteout`, which no pass sets: `render_scene` writes it once as (1, 0, far
+/// less near, 1) (tag_test `0x69EF35`). The shaders read its z alone, for the
+/// digits of the depth ([`writes_depth_digits`]), and those take it from the
+/// View row (`blam_shade`'s `translate_halo2.rs`).
 const Z_WRITE_OUT_REGISTER: u32 = 16;
+const Z_WRITE_OUT: [f32; 4] = [1.0, 0.0, 1.0, 1.0];
+
+/// Whether the passes of `layer` write the depth as digits to a second target.
+/// The game takes that variant of its shaders for render layers 1, 3 and 5 and
+/// binds the target only beside the picture (tag_test `0x69F09D`, `0x9222C0`),
+/// which leaves out layer 1: it draws into the texaccum target.
+fn writes_depth_digits(layer: Dx9Layer) -> bool {
+    matches!(layer, Dx9Layer::Lightmap | Dx9Layer::ObjectLightmap | Dx9Layer::LightmapPerPixel | Dx9Layer::LightmapPerVertex | Dx9Layer::Prt)
+}
 
 /// `bumpenv1` to `bumpenv3`, registers 0 to 2 of the kit's water shaders.
 const CARRIED_BUMPS: u8 = 3;
@@ -73,6 +85,7 @@ pub(super) fn draw_pass(pass: &Dx9Pass, layer: Dx9Layer, place: Dx9Place) -> Dx9
         ].map(|(name, value)| (Box::<str>::from(name), value)).into(),
         alpha_test: pass.alpha_test,
         og_xbox_mip_slots: 0,
+        depth_target: writes_depth_digits(layer),
     };
     let mut draw = Dx9DrawPass::new(layer_entry(layer), layer, request, pass.depth);
     draw.blend = pass.blend;
@@ -86,12 +99,12 @@ pub(super) fn draw_pass(pass: &Dx9Pass, layer: Dx9Layer, place: Dx9Place) -> Dx9
 
 pub(crate) fn vertex_for(pass: &Dx9Pass, place: Dx9Place, kind: VertexKind, classification: Option<u8>) -> Halo2Vertex {
     const FIELDS: [&str; 12] = [
-        "geometry classifications dx9[0]/code", "geometry classifications dx9[1]/code",
-        "geometry classifications dx9[2]/code", "geometry classifications dx9[3]/code",
-        "geometry classifications dx9[4]/code", "geometry classifications dx9[5]/code",
-        "geometry classifications dx9[6]/code", "geometry classifications dx9[7]/code",
-        "geometry classifications dx9[8]/code", "geometry classifications dx9[9]/code",
-        "geometry classifications dx9[10]/code", "geometry classifications dx9[11]/code",
+        "geometry classifications dx11[0]/code", "geometry classifications dx11[1]/code",
+        "geometry classifications dx11[2]/code", "geometry classifications dx11[3]/code",
+        "geometry classifications dx11[4]/code", "geometry classifications dx11[5]/code",
+        "geometry classifications dx11[6]/code", "geometry classifications dx11[7]/code",
+        "geometry classifications dx11[8]/code", "geometry classifications dx11[9]/code",
+        "geometry classifications dx11[10]/code", "geometry classifications dx11[11]/code",
     ];
     if place == Dx9Place::Hud {
         return Halo2Vertex::Screen;
@@ -101,10 +114,10 @@ pub(crate) fn vertex_for(pass: &Dx9Pass, place: Dx9Place, kind: VertexKind, clas
         return match kind {
             VertexKind::World => Halo2Vertex::World,
             VertexKind::Rigid => Halo2Vertex::Rigid,
-            VertexKind::Skinned => Halo2Vertex::Skinned,
+            VertexKind::Skinned | VertexKind::SkinnedBlendshaped => Halo2Vertex::Skinned,
         };
     }
-    let default = match kind { VertexKind::World => 0, VertexKind::Rigid => 1, VertexKind::Skinned => 6 };
+    let default = match kind { VertexKind::World => 0, VertexKind::Rigid => 1, VertexKind::Skinned | VertexKind::SkinnedBlendshaped => 6 };
     let field = classification.and_then(|index| FIELDS.get(usize::from(index)).copied()).unwrap_or(FIELDS[default]);
     let name = if raw.contains('\\') { raw } else { format!("rasterizer\\vertex_shaders_dx9\\{raw}") };
     Halo2Vertex::Translated(ShaderFile::Tag { group: *b"vrtx", name, field })
@@ -349,7 +362,7 @@ fn fill_constants(draw: &mut Dx9DrawPass, pass: &Dx9Pass, bindings: &[ConstantBi
         }
     }
     if !constants.iter().any(|(register, _)| *register == Z_WRITE_OUT_REGISTER) {
-        constants.push((Z_WRITE_OUT_REGISTER, [1.0; 4]));
+        constants.push((Z_WRITE_OUT_REGISTER, Z_WRITE_OUT));
     }
     draw.carried_bumps = unfilled_water_bumps(pass, bindings);
     constants.retain(|(register, _)| !draw.carried_bumps.iter().any(|(carried, _)| carried == register));
@@ -481,6 +494,8 @@ fn extern_picture(
         },
         VECTOR_NORMALIZATION => Dx9TextureSource::Normalization,
         TEXACCUM_TARGET => Dx9TextureSource::Texaccum,
+        // Its stage makes the copy (`Halo2ScreenEffects`).
+        FRAMEBUFFER_TARGET if draw.entry == SCREEN_EFFECT => Dx9TextureSource::FrameCopy,
         LIGHT_FALLOFF => Dx9TextureSource::Falloff,
         LIGHT_GEL => Dx9TextureSource::Gel,
         LIGHTMAP => Dx9TextureSource::Bitmap { bitmap: BitmapUse::Extern(ExternTexture::LightmapIntensity), image: 0 },
@@ -502,6 +517,7 @@ fn copy_of_the_frame(name: &str) -> Option<CopyWhen> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render_methods::render_method_submit_dx9::Dx9Cull;
 
     /// `Vn10` to `Vn15` are the six tint registers; the kit's vertex shaders
     /// read no other `Vn`.
@@ -538,6 +554,20 @@ mod tests {
         let distortion = extern_picture(&mut draw, &pass, PARTICLE_DISTORTION, &no_bitmap).expect("distortion");
         assert!(matches!(distortion, Dx9TextureSource::FrameCopy));
         assert_eq!(draw.copies_frame, Some(CopyWhen::EachDraw));
+    }
+
+    /// Only a screen effect's own stage copies the picture for it.
+    #[test]
+    fn the_framebuffer_is_read_by_screen_effects_alone() {
+        let pass = Dx9Pass::default();
+        let mut draw = draw_pass(&pass, Dx9Layer::Transparent, Dx9Place::Effect);
+        let no_bitmap = |_: &str| panic!("the framebuffer is a frame target");
+        assert!(extern_picture(&mut draw, &pass, FRAMEBUFFER_TARGET, &no_bitmap).is_err());
+
+        let mut draw = super::super::screen_effect_pass(&pass);
+        let picture = extern_picture(&mut draw, &pass, FRAMEBUFFER_TARGET, &no_bitmap).expect("the picture");
+        assert!(matches!(picture, Dx9TextureSource::FrameCopy));
+        assert_eq!((draw.copies_frame, draw.cull, draw.blend, draw.channels), (None, Dx9Cull::None, None, [true; 4]));
     }
 
     #[test]

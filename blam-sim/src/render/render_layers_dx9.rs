@@ -43,6 +43,12 @@ pub enum Dx9Layer {
     Hologram,
     /// Takes over from every other opaque layer while camo is on.
     ActiveCamo,
+    /// Render layer 16 with the planar fog and the atmospheric fog.
+    FogPlanar,
+    /// The atmospheric fog alone.
+    FogAtmosphericOnly,
+    /// The planar fog alone.
+    FogPlanarOnly,
     /// The shore, whose alpha the water that is drawn next blends by.
     WaterEdgeBlend,
     Transparent,
@@ -56,7 +62,7 @@ pub enum Dx9Layer {
     ShadowApply,
 }
 
-pub const DX9_LAYER_COUNT: usize = 27;
+pub const DX9_LAYER_COUNT: usize = 30;
 
 impl Dx9Layer {
     pub const ALL: [Self; DX9_LAYER_COUNT] = [
@@ -81,6 +87,9 @@ impl Dx9Layer {
         Self::LightSpecular,
         Self::Hologram,
         Self::ActiveCamo,
+        Self::FogPlanar,
+        Self::FogAtmosphericOnly,
+        Self::FogPlanarOnly,
         Self::WaterEdgeBlend,
         Self::Transparent,
         Self::Bloom,

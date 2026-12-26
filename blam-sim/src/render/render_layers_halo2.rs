@@ -24,6 +24,7 @@ impl Dx9Layer {
             Self::LightSpecular => "specular",
             Self::Hologram => "hologram",
             Self::ActiveCamo => "active camo",
+            Self::FogPlanar | Self::FogAtmosphericOnly | Self::FogPlanarOnly => "fog",
             Self::WaterEdgeBlend => "water edge blend",
             Self::Bloom => "bloom",
             Self::ShadowCaster => "shadow generate",
@@ -53,7 +54,7 @@ impl Dx9Layer {
         }
     }
     /// The implementation of its pass that this layer draws. The lightmap
-    /// pass's four are layers of their own here; see
+    /// pass's four and the fog pass's three are layers of their own here; see
     /// `rasterizer_shader_get_implementation_index`.
     pub fn implementation(self) -> usize {
         match self {
@@ -67,6 +68,8 @@ impl Dx9Layer {
             | Self::LightDiffuseVeryLow => H2_SPHERE_LIGHT_DIFFUSE_IMPLEMENTATION,
             Self::LightGel => H2_GEL_LIGHT_DIFFUSE_IMPLEMENTATION,
             Self::ActiveCamo => H2_FULL_ACTIVE_CAMO_IMPLEMENTATION,
+            Self::FogAtmosphericOnly => H2_ATMOSPHERIC_FOG_IMPLEMENTATION,
+            Self::FogPlanarOnly => H2_PLANAR_FOG_IMPLEMENTATION,
             _ => 0,
         }
     }
@@ -88,6 +91,10 @@ const H2_FALLBACK_LIGHTMAP_IMPLEMENTATION: usize = 3;
 const H2_OBJECT_LIGHTMAP_IMPLEMENTATION: usize = 2;
 /// "amount=1 (no blending, requires no opaque render)".
 const H2_FULL_ACTIVE_CAMO_IMPLEMENTATION: usize = 1;
+/// `_fog_implementation_atmospheric_only` of `fog_planar`; 0 is both fogs.
+const H2_ATMOSPHERIC_FOG_IMPLEMENTATION: usize = 1;
+/// `_fog_implementation_planar_only`.
+const H2_PLANAR_FOG_IMPLEMENTATION: usize = 2;
 /// `render_light_get_diffuse_implementation_index` for a light of type sphere.
 const H2_SPHERE_LIGHT_DIFFUSE_IMPLEMENTATION: usize = 1;
 /// The same for a frustum with neither specular nor a shadow.

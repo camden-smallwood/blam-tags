@@ -133,6 +133,12 @@ impl SeamMap {
         Some((other, usize::try_from(edge).ok()?))
     }
 
+    /// Whether `seam` joins two active BSPs (its bit in the game's mask of
+    /// active seams, Halo 3 Sapien `0x140617DA0`).
+    pub fn is_connected(&self, seam: usize) -> bool {
+        self.seams.get(seam).is_some_and(|mapping| mapping.bsps.iter().all(Option::is_some))
+    }
+
     /// The seams between `bsps` (given in activation order, lowest index
     /// first), checked against the `stse` tag's identifiers when given.
     pub fn build(bsps: &[SeamBspInput], stse_identifiers: Option<&[[i32; 4]]>) -> SeamMap {

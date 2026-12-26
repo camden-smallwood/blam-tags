@@ -7,25 +7,26 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use super::{
-    ConstantFamily, ContentHash, ContentHasher, DEFINITION_FIELD, FileList, FileSeen, Gen3Dialect, PassRequest, PassResult, PassScope,
+    ComputeProgram, ComputeShader, ConstantFamily, ContentHash, ContentHasher, DEFINITION_FIELD, FileList, FileSeen, Gen3Dialect, PassRequest, PassResult, PassScope,
     ShaderFault, ShaderFaultKind, ShaderFile, ShaderLibrary, ShaderSources, SourceError, SourceText, TechniquesResult,
     TranslatedPass, lock, source_patches,
 };
+use crate::hlsl::atomics;
 use crate::hlsl::emit::{self, LinkStage, ScreenCoordinates, Stage, TranslateOptions};
 use crate::hlsl::parse::{Program, parse};
 use crate::hlsl::pre::{DefinesRead, Lines, Preprocessor, Token};
 use crate::interface::{MAX_SAMPLERS, WgpuInterface};
 use crate::link_dx9::{Dx9LinkRules, link_dx9};
 use crate::shader_compiler::material_shader_halo4::{EmbeddedFiles, H4_DEFINES, effect_stage, technique_names, technique_recipe};
-use crate::shader_compiler::shader_compile_gen3::{Method, engine_recipe, method_recipe};
+use crate::shader_compiler::shader_compile_gen3::{Method, compute_recipe, engine_recipe, method_recipe};
 use crate::shader_compiler::shader_define_gen3::CompiledDefinition;
 use crate::shader_compiler::shader_include_gen3::include_tag;
 use crate::shader_library::engine_shaders::RASTERIZER_GLOBALS;
 use crate::shader_compiler::{Entry, PassRecipe, StageEntry, StageRecipe, StageText, global_shaders_halo4};
-use crate::stage::ShaderStage;
+use crate::stage::{ShaderStage, StageSource};
 use crate::translate::Dx9Pixel;
 use crate::translate::translate_halo1::translate_halo1;
-use crate::translate::translate_halo2::translate_halo2_with_mip_bias;
+use crate::translate::translate_halo2::{Halo2Variant, translate_halo2_with};
 
 #[cfg(feature = "test-support")]
 static FILE_CHECKS: AtomicUsize = AtomicUsize::new(0);
@@ -80,6 +81,7 @@ const HALO1_EFFECTS: &str = "shaders\\fx\\";
 /// Makes the [`ShaderStage`] of a text; `true`: a fragment stage.
 type StageMaker<'a> = dyn Fn(Arc<str>, bool) -> Arc<ShaderStage> + 'a;
 type Reflection = Result<Arc<WgpuInterface>, Arc<ShaderFault>>;
+type ComputeResult = Result<Arc<ComputeProgram>, Arc<ShaderFault>>;
 
 /// A job's view of the library. Clones share what they read and what they were
 /// answered. Drop it with the job: a file is read once in its life.
@@ -92,6 +94,7 @@ struct Asked {
     passes: Window<PassRequest, PassResult>,
     reflections: Window<PassRequest, Reflection>,
     techniques: Window<String, TechniquesResult>,
+    compute: Window<ComputeShader, ComputeResult>,
 }
 
 impl ShaderSession {
@@ -102,7 +105,15 @@ impl ShaderSession {
             passes: Window::new(REQUESTS_KEPT),
             reflections: Window::new(REQUESTS_KEPT),
             techniques: Window::new(AUXILIARY_KEPT),
+            compute: Window::new(AUXILIARY_KEPT),
         }))
+    }
+
+    /// A compute shader of the engine. The games have a handful of a few lines
+    /// each, so a job translates them itself and nothing is kept on disk.
+    pub fn compute(&self, shader: &ComputeShader) -> Result<Arc<ComputeProgram>, Arc<ShaderFault>> {
+        let Asked { job, compute, .. } = &*self.0;
+        compute.get(shader, || job.compute(shader))
     }
 
     pub fn pass(&self, request: &PassRequest) -> PassResult {
@@ -241,7 +252,7 @@ impl<K: Clone + Eq + Hash, V: Clone> Window<K, V> {
     }
 }
 
-/// A file as this job found it, changed by its [`source_patches`].
+/// A file as this job found it.
 #[derive(Clone)]
 struct Read {
     /// What an answer's list of files holds of it. `None`: there is no such
@@ -251,15 +262,9 @@ struct Read {
 }
 
 impl Read {
-    fn of(file: &ShaderFile, found: Result<Arc<SourceText>, SourceError>) -> Self {
+    fn of(found: Result<Arc<SourceText>, SourceError>) -> Self {
         match found {
-            Ok(source) => {
-                let as_found = source.hash;
-                match source_patches::patched(file, source) {
-                    Ok(source) => Self { hash: Some(source.hash), text: Ok(source) },
-                    Err(why) => Self { hash: Some(as_found), text: Err(SourceError::Unreadable(why.into())) },
-                }
-            }
+            Ok(source) => Self { hash: Some(source.hash), text: Ok(source) },
             Err(SourceError::Missing) => Self { hash: None, text: Err(SourceError::Missing) },
             // Not the same as a file that is not there, and not the same as
             // one that cannot be read for another reason.
@@ -328,7 +333,7 @@ impl Job {
     }
 
     fn read(&self, file: &ShaderFile) -> Read {
-        self.files.get(file, || Read::of(file, self.sources.file(file)))
+        self.files.get(file, || Read::of(self.sources.file(file)))
     }
 
     /// Reads `file` for an answer: it is in the answer's list, there or not.
@@ -430,11 +435,12 @@ impl Job {
                     Ok((vertex, pixel))
                 })
             }
-            PassRequest::Halo2 { vertex, file, cases, alpha_test, og_xbox_mip_slots } => {
+            PassRequest::Halo2 { vertex, file, cases, alpha_test, og_xbox_mip_slots, depth_target } => {
                 self.classic(request.scope(), &vertex.link_rules(), stage, seen, |reader| {
                     let vertex = vertex.text(reader).map_err(inner)?;
                     let source = reader.open(file)?;
-                    let pixel = translate_halo2_with_mip_bias(&source.text, cases, *alpha_test, *og_xbox_mip_slots).map_err(inner)?;
+                    let variant = Halo2Variant { og_xbox_mip_slots: *og_xbox_mip_slots, depth_target: *depth_target };
+                    let pixel = translate_halo2_with(&source.text, cases, *alpha_test, variant).map_err(inner)?;
                     Ok((vertex, pixel))
                 })
             }
@@ -451,7 +457,7 @@ impl Job {
         seen: &mut Vec<ShaderFile>,
     ) -> Result<(PassRecipe, Option<&'a [u8]>), ShaderFaultKind> {
         let recipe = match request {
-            PassRequest::Method { dialect, definition, options, entry, vertex, own_albedo, lod_bias } => {
+            PassRequest::Method { dialect, definition, options, entry, vertex, own_albedo, lod_bias, shared_samplers } => {
                 let file = ShaderFile::Tag { group: *b"rmdf", name: definition.clone(), field: DEFINITION_FIELD };
                 let text = self.open(&file, seen)?;
                 let compiled = self.definition(&text)?;
@@ -464,7 +470,7 @@ impl Job {
                     own_albedo: *own_albedo,
                     lod_bias: *lod_bias,
                 };
-                (method_recipe(&compiled, &method)?, None)
+                (method_recipe(&compiled, &method)?, shared_samplers.as_deref())
             }
             PassRequest::Technique { shader, technique, vertex, vertex_from, lod_bias, shared_samplers } => {
                 (technique_recipe(shader, technique, *vertex, vertex_from.as_deref(), *lod_bias), shared_samplers.as_deref())
@@ -476,20 +482,7 @@ impl Job {
                 let recipe = match shader.row().dialect {
                     Gen3Dialect::Halo3 | Gen3Dialect::Reach => engine_recipe(*shader, *case),
                     Gen3Dialect::Halo4 => {
-                        // The game's own place for it (Ares `rasterizer_global_shaders.cpp`
-                        // loads the explicit shaders from `rasterizer_globals`).
-                        let path = match shader.row().explicit {
-                            Some(field) => {
-                                let named = ShaderFile::Tag { group: *b"rasg", name: RASTERIZER_GLOBALS.to_owned(), field };
-                                let text = self.open(&named, seen)?;
-                                let path = text.text.trim();
-                                if path.is_empty() {
-                                    return Err(ShaderFaultKind::MissingFile(named));
-                                }
-                                path.to_owned()
-                            }
-                            None => include_tag(Gen3Dialect::Halo4, shader.row().file),
-                        };
+                        let path = self.explicit_path(shader.row().explicit, shader.row().file, seen)?;
                         global_shaders_halo4::engine_recipe(*shader, *case, &path)
                     }
                 };
@@ -498,6 +491,20 @@ impl Job {
             PassRequest::Halo1 { .. } | PassRequest::Halo2 { .. } => return Err(ShaderFaultKind::NoSuchEntry),
         };
         Ok(recipe)
+    }
+
+    /// The material shader of an explicit shader of Halo 4: the game's own
+    /// place for it (Ares `rasterizer_global_shaders.cpp` loads the explicit
+    /// shaders from `rasterizer_globals`), else `file`.
+    fn explicit_path(&self, field: Option<&'static str>, file: &str, seen: &mut Vec<ShaderFile>) -> Result<String, ShaderFaultKind> {
+        let Some(field) = field else { return Ok(include_tag(Gen3Dialect::Halo4, file)) };
+        let named = ShaderFile::Tag { group: *b"rasg", name: RASTERIZER_GLOBALS.to_owned(), field };
+        let text = self.open(&named, seen)?;
+        let path = text.text.trim();
+        if path.is_empty() {
+            return Err(ShaderFaultKind::MissingFile(named));
+        }
+        Ok(path.to_owned())
     }
 
     fn reflect(&self, request: &PassRequest) -> Reflection {
@@ -551,6 +558,27 @@ impl Job {
         })
     }
 
+    fn compute(&self, shader: &ComputeShader) -> ComputeResult {
+        let made = || -> Result<_, ShaderFaultKind> {
+            let mut seen = Vec::new();
+            let path = match shader.dialect {
+                Gen3Dialect::Halo3 | Gen3Dialect::Reach => String::new(),
+                Gen3Dialect::Halo4 => self.explicit_path(shader.explicit, shader.file, &mut seen)?,
+            };
+            let stage = self.stage(&compute_recipe(shader, &path), Stage::Compute, PassScope::Screen, &mut seen, false)?;
+            let linked = stage.ok_or(ShaderFaultKind::NoSuchEntry)?.link(None, None).map_err(ShaderFaultKind::Link)?;
+            let source = match atomics::finished(&linked.vertex).map_err(ShaderFaultKind::Translate)? {
+                Some(wgsl) => StageSource::Wgsl(wgsl.into()),
+                None => StageSource::Compute(linked.vertex),
+            };
+            Ok(Arc::new(ComputeProgram {
+                stage: ShaderStage::new(shader.file, source, "main"),
+                interface: Arc::new(linked.interface),
+            }))
+        };
+        made().map_err(|why| Arc::new(ShaderFault { what: format!("{} {}", shader.file, shader.entry), why }))
+    }
+
     /// One stage of `recipe`; `None`: the pass has no such stage.
     fn stage(
         &self,
@@ -574,19 +602,24 @@ impl Job {
                 return Err(match &own.entry {
                     // The family says it has the entry, so its source is wrong.
                     StageEntry::Function(name) => ShaderFaultKind::Translate(format!("no function {name}")),
-                    StageEntry::Vertex { .. } | StageEntry::Pixel { .. } => ShaderFaultKind::NoSuchEntry,
+                    StageEntry::Vertex { .. } | StageEntry::Pixel { .. } | StageEntry::Compute { .. } => ShaderFaultKind::NoSuchEntry,
                 });
             }
         };
         // What only the other stage looks at is not in this one's key.
         let screen = match recipe.screen {
             ScreenCoordinates::SourceRows if of_pixel => ScreenCoordinates::Native,
-            ScreenCoordinates::FlippedHalfResolution { .. } | ScreenCoordinates::FlippedAtan2Y if !of_pixel => ScreenCoordinates::Native,
+            ScreenCoordinates::FlippedHalfResolution { .. }
+            | ScreenCoordinates::FlippedScreen { .. }
+            | ScreenCoordinates::FlippedImage { .. }
+            | ScreenCoordinates::FlippedAtan2Y
+                if !of_pixel => ScreenCoordinates::Native,
             screen => screen,
         };
         let options = TranslateOptions {
             arguments,
             integer_inputs: own.integer_inputs,
+            instance_vertices: own.instance_vertices,
             lod_bias: recipe.lod_bias && of_pixel,
             constants: family(recipe.dialect),
             scope,
@@ -689,7 +722,7 @@ impl Job {
         let mut include = |name: &str, includer: &str| -> Option<(Arc<str>, Arc<Lines>)> {
             let (path, file) = match &effect {
                 None => {
-                    if let Some(text) = source_patches::whole_file(key.dialect, name) {
+                    if let Some(text) = source_patches::whole_file(key.dialect, name, includer) {
                         return Some((name.into(), self.lines(&SourceText::of(text))));
                     }
                     let tag = include_tag(key.dialect, name);
@@ -843,6 +876,7 @@ mod tests {
                 .map(|(name, value)| (name.to_owned(), value.to_owned())).collect(),
             entry: StageEntry::Function(String::new()),
             integer_inputs: &[],
+            instance_vertices: None,
         };
         let first = job.program(Gen3Dialect::Reach, &recipe("1", "41", None));
         let same = job.program(Gen3Dialect::Reach, &recipe("1", "42", None));

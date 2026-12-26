@@ -25,7 +25,7 @@ use crate::effects::effect_world::{CarriedNow, PartKey, PartLocation, RunningPar
 use crate::effects::effects::definition::EffectPartKind;
 use crate::effects::effect_lightprobe::{effect_light, halo3_effect_tint};
 use crate::effects::effects::started::EffectHost;
-use crate::effects::particles::shader::{ParticleCorner, ParticleDraw};
+use crate::effects::strips::StripFrame;
 use crate::effects::strips::field::{RunningStrip, StripMoment};
 use crate::effects::strips::load::{H2BeamDefinition, StripDefinition, StripKind, read_strips};
 use crate::game::game_clock::{SimClock, StepPolicy};
@@ -105,6 +105,15 @@ pub struct TrailQuad {
     pub corners: [[f32; 5]; 4],
     pub colors: [[f32; 4]; 4],
     pub image: [u16; 2],
+}
+
+impl TrailQuad {
+    /// A contrail's quads by marker: each marker's line is drawn and sorted
+    /// alone (CE Sapien `0x6745E0`, halo2_tag_test `0x6D2220`). Within one, a
+    /// quad starts where the last ended.
+    pub fn lines(quads: &[Self]) -> impl Iterator<Item = &[Self]> {
+        quads.chunk_by(|quad, next| quad.corners[1] == next.corners[0])
+    }
 }
 
 /// A particle that carries trails, for [`TrailWorld::follow`].
@@ -203,6 +212,8 @@ struct TrailRun {
     /// it fades.
     lost: bool,
     location: PartLocation,
+    /// It has stood in a cluster.
+    entered: bool,
     bounds: BoundingSphere,
     /// Its effect can be seen through walls.
     through_walls: bool,
@@ -248,6 +259,7 @@ impl TrailRun {
             end: None,
             lost: false,
             location: PartLocation::Unknown,
+            entered: false,
             bounds: BoundingSphere::default(),
             through_walls: false,
             sampled_tint: None,
@@ -318,6 +330,12 @@ impl TrailRun {
         }
     }
 
+    /// The location whose PVS row decides whether a view draws it.
+    fn pvs_location(&self) -> PartLocation {
+        let contrail = matches!(&*self.definition, TrailDefinition::Strip(strip) if !strip.is_beam());
+        trail_pvs_location(contrail && self.entered, self.location)
+    }
+
     /// Whether nothing of it will be drawn again.
     fn is_over(&self) -> bool {
         self.lost
@@ -354,6 +372,16 @@ impl TrailRun {
             | (TrailDefinition::Halo2Beam(_), Running::Classic(_) | Running::Strip(_)) => false,
         }
     }
+}
+
+/// `c_contrail_system::submit_all` (Halo 3 Sapien 0x1406E3970, Reach
+/// 0x1409325F0) queues every contrail that has profiles, wherever its effect
+/// stands by now and whichever way the view looks: what a projectile left in
+/// sight stays when it goes round a corner. Only a contrail that never was in
+/// a cluster has none (Reach's request passes over an effect without a
+/// location).
+fn trail_pvs_location(entered_contrail: bool, location: PartLocation) -> PartLocation {
+    if entered_contrail { PartLocation::Unknown } else { location }
 }
 
 /// The first `PartKey::run` of what no effect started: attachments by their
@@ -481,7 +509,7 @@ impl TrailWorld {
             held.frame = part.left.unwrap_or(held.frame);
             let end = part.end.map(|end| place_of(&cx.started.frame(part.run, &end, cx.states)));
             let location = match &part.run.host {
-                EffectHost::Object(at) => cx.states.effect_location(at.object),
+                EffectHost::Object(at) => cx.started.strip_location(at.object, cx.states),
                 EffectHost::World { cluster: Some(cluster), .. } => PartLocation::Cluster(*cluster),
                 EffectHost::World { cluster: None, .. } | EffectHost::Flight { .. } => PartLocation::found(cx.around.cluster(held.place())),
             };
@@ -515,6 +543,7 @@ impl TrailWorld {
                 Source::Event => {}
                 Source::Particle => run.location = PartLocation::found(cx.around.cluster(run.held.place())),
             }
+            run.entered |= run.location.cluster().is_some();
             let tint = contrail_tint(cx, *key, run);
             run.step(cx, tint);
             !run.is_over()
@@ -532,18 +561,20 @@ impl TrailWorld {
             key: *key,
             definition: &run.definition,
             now: run.held.now(),
-            location: run.location,
+            location: run.pvs_location(),
             bounds: run.bounds,
             through_walls: run.through_walls,
         })
     }
 
-    /// Halo 3, ODST and Reach: the triangles of part `key`, put after what
-    /// `out` holds.
-    pub fn vertices(&self, key: PartKey, draw: &ParticleDraw<'_>, out: &mut Vec<ParticleCorner>) {
-        let Some(run) = self.runs.get(&key) else { return };
-        if let (TrailDefinition::Strip(strip), Running::Strip(running)) = (&*run.definition, &run.running) {
-            running.vertices(strip, &run.moment(), draw, out);
+    /// Halo 3, ODST and Reach: what the vertex shader of part `key` reads.
+    /// `lighting`: the lighting constants of the effect's sample, Halo 3's and
+    /// ODST's `ravi_constants` or Reach's packed light probe.
+    pub fn frame(&self, key: PartKey, lighting: &[[f32; 4]; 10]) -> Option<StripFrame> {
+        let run = self.runs.get(&key)?;
+        match (&*run.definition, &run.running) {
+            (TrailDefinition::Strip(strip), Running::Strip(running)) => running.frame(strip, &run.moment(), lighting),
+            _ => None,
         }
     }
 
@@ -569,7 +600,19 @@ mod tests {
     use crate::game::world_clock::WorldClock;
     use crate::objects::object_states::{ObjectMoment, ObjectStates};
     use crate::render::rasterizer_performance_throttles::LevelThrottles;
+    use crate::structures::structure_bsp_constants::ClusterReference;
     use crate::tag_files::test_kits;
+
+    /// A contrail that has been in the level is the PVS's no more, where its
+    /// effect has gone on to; the controls, a beam and a contrail that never
+    /// was in a cluster, go by where they stand.
+    #[test]
+    fn a_contrail_outlasts_its_effects_cluster() {
+        for stands in [PartLocation::Cluster(ClusterReference { bsp: 0, cluster: 3 }), PartLocation::Outside] {
+            assert_eq!(trail_pvs_location(true, stands), PartLocation::Unknown);
+            assert_eq!(trail_pvs_location(false, stands), stands);
+        }
+    }
 
     /// With `BLAM_TEST_H3EK`: a contrail a particle carries (the battle rifle
     /// bullet's) lays itself along where its particle went, is still there

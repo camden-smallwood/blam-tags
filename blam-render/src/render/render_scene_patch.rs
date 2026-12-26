@@ -31,13 +31,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use blam_sim::animations::clip_poses::ObjectClips;
+use blam_sim::cubemaps::cubemap::{ObjectCubemap, ObjectCubemaps};
 use blam_sim::effects::surroundings::{StructureGround, Surroundings};
 use blam_sim::objects::carried::CarriedThings;
 use blam_sim::objects::object_definitions::{FarModelKind, ObjectModel};
 use blam_sim::objects::object_placement::{LevelObjects, ObjectIndex, ObjectOrigin, placed_object_transform};
 use blam_sim::objects::object_states::{ObjectLight, ObjectStateEdit, ObjectStates, PreparedObjectRows};
 use blam_sim::objects::objects::{OBJECT_BOUNDING_SPHERE_MOTION_DISTANCE, sphere_contact_cluster};
-use blam_sim::render::render_objects_static_lighting::{MovedLight, ObjectLighter};
+use blam_sim::render::render_objects_static_lighting::ObjectLighter;
 use blam_sim::scenario::level_edit::{LevelUpdate, PlacedKind, ScenarioChange};
 use blam_sim::scenario::scenario::Placement;
 use blam_sim::scenario::scenario_constants::{BspIndex, PlacementSlot};
@@ -60,19 +61,18 @@ use crate::render::render_instance::{DrawableTags, Instance, InstanceHandle, Ins
 use crate::render::render_layer_filter::Layer;
 use crate::render::render_lightmap_shadows::edit_caster_rules;
 use crate::render::render_lightmap_shadows_halo4::sun::mark_floating_shadow_sources;
-use crate::render::render_mesh::{MeshDesc, MeshId};
-use crate::render::render_object_imposters::ImposterBuilder;
+use crate::render::render_mesh::MeshId;
+use crate::render::render_object_imposters::{EditedImposter, ImposterBuilder};
 use crate::render::render_object_layer::{ObjectLayer, ObjectSlots, complete_slots, place_object};
 use crate::render::render_object_model::{ModelMeshes, ModelRules, ObjectModelBuilder, RegionOrder, WantedParts};
 use crate::render::render_rules::RenderRules;
 use crate::render::render_scene_sink::SceneSink;
-use crate::render::render_shadow_pass::{EditStandIns, is_posed, solid_caster_pass};
-use crate::render::render_shields::ShieldBuilder;
+use crate::render::render_shadow_pass::EditStandIns;
+use crate::render::render_shields::{Covered, ShieldBuilder};
 use crate::render::render_sky::skies_of;
 use crate::render::render_world::LevelAssets;
 use crate::render_methods::material_build::MaterialBuild;
 use crate::render_methods::render_method_submit::{MaterialEntry, MaterialId};
-use crate::render_methods::shader_pass::ShaderPass;
 
 // ------------------------------------------------------------------ the edit
 
@@ -245,12 +245,11 @@ pub trait WorldEditor: Send + Sync {
     /// The dragged objects at new places, for every frame of a drag: on the UI
     /// thread, with no tag and no build.
     ///
-    /// Light only where [`ObjectLighter::moved_light`] is `WhileMoving`, which
-    /// is Halo 2 Anniversary alone (SA `0x14274DE44` skips the velocity test).
-    /// In every other game an edit gives an object no velocity, so Sapien does
-    /// not sample it again while it is in view (Halo 4 S `0x140BD64BC`): it
-    /// keeps the light and the shadow direction it shows until `prepare` at the
-    /// end of the drag.
+    /// What moves is lit as the game lights an object that moves: sampled
+    /// again on the way, its shown light stepping after the samples
+    /// ([`ObjectLighter::blend`]). Sapien's own edits give an object no speed,
+    /// so there it keeps its old light; a drag here counts as movement. Back
+    /// at the place it left, it has the light it had there.
     fn moved(&self, world: &EditView, places: &[(PlacementSlot, PlacementPose)]) -> WorldEdit;
 }
 
@@ -714,21 +713,29 @@ impl<R: ModelRules> LevelEditor<R> {
     fn states(&self, job: &Job<'_>) -> Result<Vec<(ObjectIndex, ObjectStateEdit)>, EditRefused> {
         let plan = &job.plan;
         // Children take their root's light and are not sampled themselves.
-        let mut lights: BTreeMap<ObjectIndex, ObjectLight> = BTreeMap::new();
-        for seat in plan.seats.iter().filter(|seat| root_of(&plan.objects, seat.object) == seat.object) {
+        let mut lights: BTreeMap<ObjectIndex, (ObjectLight, ObjectCubemaps)> = BTreeMap::new();
+        let assembly = &job.change.level.assembly;
+        for (seat, found) in plan.seats.iter().zip(&plan.found).filter(|(seat, _)| root_of(&plan.objects, seat.object) == seat.object) {
             if job.tags.is_cancelled() {
                 return Err(EditRefused::Cancelled);
             }
-            lights.insert(seat.object, job.change.level.lighter.light_one(&plan.objects, seat.object, &seat.to));
+            let cubemap = found.at.and_then(|at| {
+                let lists = assembly.bsp(at.bsp)?.cubemaps.as_ref()?;
+                ObjectCubemap::nearest(self.game, lists, at, seat.sphere.center)
+            });
+            let light = job.change.level.lighter.light_one(&plan.objects, seat.object, &seat.to);
+            lights.insert(seat.object, (light, ObjectCubemaps::at_rest(cubemap)));
         }
         let mut edits = BTreeMap::new();
         for (seat, found) in plan.seats.iter().zip(&plan.found) {
             let root = root_of(&plan.objects, seat.object);
             let made = seat.why == Why::Made;
             // A child that moved on its own shows its root's light already.
-            let light = lights.get(&root).cloned().or_else(|| made.then(|| plan.states.row(root).light.clone()));
+            let light = lights.get(&root).cloned().or_else(|| made.then(|| (plan.states.row(root).light.clone(), plan.states.row(root).cubemaps)));
+            let (light, cubemaps) = light.unzip();
             let edit = ObjectStateEdit {
                 light,
+                cubemaps,
                 cluster: Some(found.at),
                 shown: made.then(|| plan.states.row(seat.object).shown),
                 ..ObjectStateEdit::default()
@@ -763,11 +770,8 @@ impl<R: ModelRules> LevelEditor<R> {
         let mut imposters = ImposterBuilder::new(cx);
         // Shadow stand-ins as the level's load makes them (`CasterSet::load`),
         // so a made object casts at once with all its parts.
-        let game = self.game;
-        let solid: &mut dyn FnMut(&MeshDesc) -> Result<Arc<ShaderPass>, String> =
-            &mut |desc: &MeshDesc| solid_caster_pass(Some(game), desc.layout_id(), is_posed(desc)).build();
         let (meshes, materials) = (job.world.assets.meshes.as_slice(), job.world.assets.materials.as_slice());
-        let mut stand_ins = edit_caster_rules(game).map(move |rules| EditStandIns::new(rules, solid, table, meshes, materials));
+        let mut stand_ins = edit_caster_rules(self.game).map(|rules| EditStandIns::new(rules, table, meshes, materials));
         let skies: BTreeMap<_, _> = skies_of(&job.change.level, &plan.objects)
             .into_iter()
             .flat_map(|(sky, objects)| objects.into_iter().map(move |object| (object, sky)))
@@ -808,7 +812,9 @@ impl<R: ModelRules> LevelEditor<R> {
             let same_definition = old_definition.zip(definition).is_some_and(|(old, new)| Arc::ptr_eq(old, new));
             let keep_imposter = layer != Layer::Sky
                 && same_definition
-                && hung.iter().any(|&slot| table.get(slot).tags.intersects(DrawableTags::IMPOSTER));
+                && hung.iter().any(|&slot| table.get(slot).tags.intersects(DrawableTags::IMPOSTER))
+                // A shield over it is made with it.
+                && !shields.as_mut().zip(definition).is_some_and(|(shields, definition)| shields.covers_imposter(object, definition));
             let same = own.len() == fresh.len()
                 && own.iter().zip(&fresh).all(|(&slot, row)| {
                     let old = table.get(slot);
@@ -828,15 +834,6 @@ impl<R: ModelRules> LevelEditor<R> {
                 && same_definition
                 && matches!(self.game, GameId::HaloCe | GameId::Halo3 | GameId::Halo3Odst)
                 && hung.iter().any(|&slot| table.get(slot).tags.intersects(DrawableTags::SHIELD));
-            if let Some(shields) = &mut shields
-                && !keep_shield
-            {
-                slots.shields = Some(if layer == Layer::Sky {
-                    Vec::new()
-                } else {
-                    shields.object(&mut edit.added, &plan.objects, &plan.states, object, &slots, near)
-                });
-            }
             if let Some(imposters) = &mut imposters
                 && layer != Layer::Sky
                 && !keep_imposter
@@ -845,6 +842,16 @@ impl<R: ModelRules> LevelEditor<R> {
                     Ok(imposter) => slots.imposter = imposter,
                     Err(why) => edit.notes.push(format!("object {} without its imposter: {why}", object.0)),
                 }
+            }
+            if let Some(shields) = &mut shields
+                && !keep_shield
+            {
+                slots.shields = Some(if layer == Layer::Sky {
+                    Vec::new()
+                } else {
+                    let imposter = slots.imposter.as_ref().map(EditedImposter::over);
+                    shields.object(&mut edit.added, &plan.objects, &plan.states, object, &Covered { slots: &slots, near, imposter })
+                });
             }
             let auxiliary = std::mem::take(&mut edit.added.scene.instances);
             // The rows kept in their slots keep their stand-ins (`hung`); new
@@ -858,7 +865,6 @@ impl<R: ModelRules> LevelEditor<R> {
             } else {
                 if let Some(stand_ins) = &mut stand_ins {
                     casters = (making.next..).zip(&fresh).filter_map(|(slot, row)| stand_ins.stand_in(&mut edit.added, slot, row)).collect();
-                    edit.notes.extend(stand_ins.take_notes());
                 }
                 edit.rows.extend(own.iter().map(|&slot| RowEdit::Retire { slot }));
                 making.next += fresh.len() as u32;
@@ -1046,16 +1052,8 @@ fn has_decorators(change: &ScenarioChange, bsp: BspIndex, set: u16) -> bool {
 /// Objects of a drag that are looked for in the clusters in one call.
 const LOCATED_A_CALL: usize = 64;
 
-/// Halo 2 Anniversary's intervals (SA `0x140BD5630`, the rule of Halo 4 S
-/// `0x140BD6120`): no new sample before the sixth frame, and only once the
-/// object has moved. The longer intervals for small and far objects only save
-/// time.
-const CALLS_BETWEEN_SAMPLES: u32 = 6;
+/// New light samples in one call.
 const SAMPLES_A_CALL: usize = 8;
-
-fn far_enough(moved: f32, calls: u32, radius: f32) -> bool {
-    moved > 0.05f32.max(0.05f32.max(0.2 / calls.max(1) as f32) * radius)
-}
 
 /// What a drag keeps from call to call.
 #[derive(Default)]
@@ -1075,6 +1073,9 @@ struct Drag {
 }
 
 struct DragLight {
+    /// Where the drag began, and what the family showed there.
+    began: [f32; 3],
+    before: Vec<(ObjectIndex, ObjectLight, ObjectCubemaps)>,
     /// The newest sample; the shown light is the object's row.
     sampled: ObjectLight,
     /// The center it was taken at.
@@ -1145,6 +1146,8 @@ impl Drag {
             let (seat, family) = &roots[at];
             let row = states.row(seat.object);
             let light = self.lights.entry(seat.object).or_insert_with(|| DragLight {
+                began: row.sphere.center,
+                before: family.iter().map(|&object| (object, states.row(object).light.clone(), states.row(object).cubemaps)).collect(),
                 sampled: row.light.clone(),
                 at: row.sphere.center,
                 calls: 0,
@@ -1152,10 +1155,37 @@ impl Drag {
             });
             light.calls += 1;
             let sphere = &seat.sphere;
-            if light.calls >= CALLS_BETWEEN_SAMPLES && samples < SAMPLES_A_CALL && far_enough(distance(sphere.center, light.at), light.calls, sphere.radius) {
-                *light = DragLight { sampled: level.lighter.light_one(objects, seat.object, &seat.to), at: sphere.center, calls: 0, reached: false };
+            if distance(sphere.center, light.began) < 1e-4 {
+                // Not moved yet, or put back: a canceled drag has no edit that
+                // would light it.
+                if light.at != light.began || !light.reached {
+                    for (object, before, cubemaps) in &light.before {
+                        let edit = edits.entry(*object).or_default();
+                        (edit.light, edit.cubemaps) = (Some(before.clone()), Some(*cubemaps));
+                    }
+                    (light.at, light.calls, light.reached) = (light.began, 0, true);
+                }
+                continue;
+            }
+            let mut cubemaps = row.cubemaps;
+            if samples < SAMPLES_A_CALL && level.lighter.sample_due(distance(sphere.center, light.at), light.calls, sphere.radius) {
+                if let Some(at) = level.cluster_at(sphere.center)
+                    && let Some(lists) = level.assembly.bsp(at.bsp).and_then(|bsp| bsp.cubemaps.as_ref())
+                {
+                    cubemaps.search(objects.game, lists, at, sphere.center);
+                }
+                light.sampled = level.lighter.light_one(objects, seat.object, &seat.to);
+                (light.at, light.calls, light.reached) = (sphere.center, 0, false);
                 samples += 1;
                 self.light_turn = (at + 1) % roots.len();
+            }
+            if cubemaps.blend < 1.0 {
+                cubemaps.step(level.lighter.cubemap_step(light.reached, 0.0, sphere.radius));
+            }
+            if cubemaps != row.cubemaps {
+                for object in family {
+                    edits.entry(*object).or_default().cubemaps = Some(cubemaps);
+                }
             }
             if light.reached {
                 continue;
@@ -1169,7 +1199,7 @@ impl Drag {
                 shown
             };
             for object in family {
-                edits.entry(*object).or_default().light = Some(shown.clone());
+                edits.entry(*object).or_default().light = Some(ObjectLighter::inherited(&states.row(*object).light, &shown));
             }
         }
     }
@@ -1256,7 +1286,7 @@ impl<R: ModelRules> WorldEditor for LevelEditor<R> {
         let mut whole = Vec::new();
         for (object, row) in objects.iter() {
             let Some(definition) = objects.definition_of(object) else { continue };
-            let order = RegionOrder::of(self.game, definition, definition.variant(&row.variant));
+            let order = RegionOrder::of(tags, self.game, definition, definition.variant(&row.variant));
             let mut meshes = [None, None];
             for (model, of) in models_of(objects, object).into_iter().zip(&mut meshes) {
                 let Some(model) = model else { continue };
@@ -1320,10 +1350,7 @@ impl<R: ModelRules> WorldEditor for LevelEditor<R> {
         let mut found = vec![None; seats.len()];
         if let Some(level) = &world.level {
             drag.find(self.game, level, &self.groups(states, &seats), &mut found);
-            match ObjectLighter::moved_light(self.game) {
-                MovedLight::WhileMoving => drag.light(level, states, &seats, &mut edits),
-                MovedLight::AtEnd => {}
-            }
+            drag.light(level, states, &seats, &mut edits);
         }
         for (seat, found) in seats.iter().zip(&found) {
             if let Some(found) = found {
@@ -1439,14 +1466,5 @@ mod tests {
         let turned = compose(&pose(9.0, 1.9).matrix(), &offset);
         let origin = transform_point(&turned, [0.0; 3]);
         assert!(distance(origin, [9.0, 2.0, 3.5]) < 1e-4, "{origin:?}");
-    }
-
-    #[test]
-    fn a_dragged_object_is_sampled_again_once_it_has_moved() {
-        assert!(!far_enough(0.05, 6, 0.5));
-        assert!(far_enough(0.06, 6, 0.5));
-        // A large object has to move a share of its size.
-        assert!(!far_enough(0.4, 6, 10.0));
-        assert!(far_enough(0.51, 6, 10.0));
     }
 }

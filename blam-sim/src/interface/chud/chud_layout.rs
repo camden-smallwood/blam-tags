@@ -485,6 +485,8 @@ pub const AT_REST: &[&str] = &[
     "s.f. buffered theta",
     "s.f. curr. pos. theta",
     "s.f. record start theta",
+    // Halo CE's flashlight, which a scope's night vision follows.
+    super::hud_interfaces_halo1::FLASHLIGHT,
     // Halo 2's widget inputs: the time since a shield was depleted or a
     // weapon overheated among them.
     "UNIT autoaimed",
@@ -751,13 +753,8 @@ pub fn lay_out(
                 widget.base.sort_layer
             };
             if widget.base.fills_screen {
-                let RealVector2d { i: width, j: height } = curvature.virtual_size;
-                let across = height * 4.0 / 3.0;
-                let transform = Affine {
-                    across: RealVector2d { i: across, j: 0.0 },
-                    down: RealVector2d { i: 0.0, j: height },
-                    position: RealPoint2d { x: 0.5 * (width - across), y: 0.0 },
-                };
+                let WidgetKind::Bitmap { bitmap: Some(path), .. } = &widget.kind else { continue };
+                let transform = super::hud_interfaces_halo1::scope_mask_place(path, size, curvature);
                 quads.push(LaidOut {
                     collection: collection_index,
                     widget: widget_index,
@@ -766,7 +763,7 @@ pub fn lay_out(
                     share: RealVector2d::ONE,
                     alpha: 1.0,
                     texture: None,
-                    extend: [[true, true], [false, false]],
+                    extend: [[true; 2]; 2],
                     sort_layer,
                 });
                 continue;

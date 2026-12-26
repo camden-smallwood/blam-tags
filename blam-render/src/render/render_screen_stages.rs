@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use blam_shade::stage::{ShaderId, ShaderStage};
 
@@ -43,6 +43,8 @@ pub(crate) struct ScreenStages {
     groups: Vec<KeptGroup>,
     /// By the destination's format and whether the stencil is copied too.
     copies: HashMap<(wgpu::TextureFormat, bool), CopyPipelines>,
+    /// Copies between targets of two sizes, by format.
+    scaled: Mutex<HashMap<wgpu::TextureFormat, Arc<wgpu::util::TextureBlitter>>>,
     #[cfg(debug_assertions)]
     texture_names: HashMap<ShaderId, Vec<(u32, Box<str>)>>,
 }
@@ -66,7 +68,6 @@ pub(crate) struct TexelReads {
 impl TexelReads {
     pub fn check(&self, stage: &str, size: [u32; 2]) {
         use std::collections::HashSet;
-        use std::sync::{Mutex, PoisonError};
 
         type Warning = (ShaderId, Box<str>, [u32; 2], [u32; 2]);
         static WARNED: LazyLock<Mutex<HashSet<Warning>>> = LazyLock::new(Mutex::default);
@@ -166,6 +167,7 @@ impl ScreenStages {
     pub fn new() -> Self {
         Self {
             app_frame: 0, layouts: HashMap::new(), groups: Vec::new(), copies: HashMap::new(),
+            scaled: Mutex::default(),
             #[cfg(debug_assertions)]
             texture_names: HashMap::new(),
         }
@@ -464,6 +466,19 @@ impl ScreenStages {
         let [width, height, _] = to.size;
         let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
         encoder.copy_texture_to_texture(from.texture.as_image_copy(), to.texture.as_image_copy(), size);
+    }
+
+    /// `CopyBefore` between targets of one format and two sizes: a filtered
+    /// quad over the whole of `to`, as Halo 2 copies its picture for the water
+    /// (Sapien `0xA69F10`).
+    pub fn copy_color_scaled(&self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, from: &GpuTexture, to: &GpuTexture) {
+        let blitter = {
+            let mut scaled = self.scaled.lock().unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(scaled.entry(to.format).or_insert_with(|| {
+                Arc::new(wgpu::util::TextureBlitterBuilder::new(&gpu.device, to.format).sample_type(wgpu::FilterMode::Linear).build())
+            }))
+        };
+        blitter.copy(&gpu.device, encoder, &from.view, &to.view);
     }
 
     /// Once an app frame, before the first view: lets go of the bind groups

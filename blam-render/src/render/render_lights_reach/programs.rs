@@ -1,35 +1,51 @@
-//! The shader of a Reach light over the finished picture: the kit's
-//! `lights\light_apply*.hlsl` in WGSL, one text for every kind. The game's
-//! eight pixel shaders (`99 + combination`, table `0x1423C7E00`: frustum,
-//! highlight, gel) and the one with a shadow (`0x140B98A90`) differ by what the
-//! light has, which stands in the block of the draw.
+//! The shaders of a Reach light over the finished picture: the kit's eight
+//! `lights\light_apply*.hlsl` (`99 + combination`, table `0x1423C7E00`: 1
+//! frustum, 2 highlight, 4 gel), a frustum with a map through their
+//! `active_camo` entry (`0x140B98A90`). A light of the structure can name a
+//! shader (8), whose surface `lights\light_expensive_apply*.hlsl` take in place
+//! of the usual one. No light of the kit does.
 //!
-//! Point lights use the shared sphere mesh. For a frustum the vertex shader
-//! shapes a cube into the pyramid that holds its rectangular projection
-//! (`0x140B98A90`). Nothing outside the analytic light receives color.
+//! The shaders light whatever lies behind the back of the volume, so a volume
+//! that is cut (a frustum, a clip box) is first marked in the stencil by
+//! explicit 52 or 115, `shadows\shadow_geometry[_projective].hlsl`: its far
+//! faces with mode 2, its near ones with mode 3. The light then draws where the
+//! marks are and takes them away (mode 6). The game marks a whole ball, too;
+//! the shader gives nothing outside of one, so ours are drawn without.
 
 use std::sync::Arc;
 
-use blam_shade::engine_constants::DRAW_WGSL;
 use blam_shade::interface::TextureKind;
-use blam_shade::stage::ShaderStage;
+use blam_shade::shader_library::engine_shaders::{
+    EngineShaderId, REACH_LIGHT_APPLY, REACH_LIGHT_APPLY_FRUSTUM, REACH_LIGHT_APPLY_FRUSTUM_ACTIVE_CAMO, REACH_LIGHT_APPLY_FRUSTUM_GEL,
+    REACH_LIGHT_APPLY_FRUSTUM_GEL_ACTIVE_CAMO, REACH_LIGHT_APPLY_FRUSTUM_SPECULAR, REACH_LIGHT_APPLY_FRUSTUM_SPECULAR_ACTIVE_CAMO,
+    REACH_LIGHT_APPLY_FRUSTUM_SPECULAR_GEL, REACH_LIGHT_APPLY_FRUSTUM_SPECULAR_GEL_ACTIVE_CAMO, REACH_LIGHT_APPLY_GEL, REACH_LIGHT_APPLY_SPECULAR,
+    REACH_LIGHT_APPLY_SPECULAR_GEL, REACH_LIGHT_EXPENSIVE_APPLY, REACH_LIGHT_EXPENSIVE_APPLY_FRUSTUM, REACH_LIGHT_EXPENSIVE_APPLY_FRUSTUM_GEL,
+    REACH_LIGHT_EXPENSIVE_APPLY_FRUSTUM_SPECULAR, REACH_LIGHT_EXPENSIVE_APPLY_FRUSTUM_SPECULAR_GEL, REACH_LIGHT_EXPENSIVE_APPLY_GEL,
+    REACH_LIGHT_EXPENSIVE_APPLY_SPECULAR, REACH_LIGHT_EXPENSIVE_APPLY_SPECULAR_GEL, REACH_SHADOW_GEOMETRY, REACH_SHADOW_GEOMETRY_PROJECTIVE,
+};
 use blam_shade::uniform_writer::UniformValue;
-use blam_sim::render::render_view::{MAT4_IDENTITY, View, invert, look_along, reversed_projection};
-use blam_tags::math::real_math::BoundingSphere;
+use blam_sim::render::render_lights_reach::ReachScreenLight;
+use blam_sim::render::render_view::{Mat4, View, look_along, mat_mul, reversed_projection};
+use blam_sim::structures::structure_lighting_info_reach::ScreenSpaceLightShaderOverride;
+use blam_tags::math::real_math::{BoundingSphere, minus};
 
 use crate::rasterizer::rasterizer_dynamic_buffer::BindingWriter;
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
+use crate::rasterizer::rasterizer_states::{CullKey, PassState};
+use crate::rasterizer::rasterizer_stencil_modes::reach_stencil_mode;
 use crate::rasterizer::rasterizer_vertex_definitions::position_layout;
-use crate::rasterizer::rasterizer_wgsl::{TO_CLIP_WGSL, WORLD_AT_WGSL};
 use crate::render::render_frame_ids::TargetId;
 use crate::render::render_light_patterns::LightImage;
 use crate::render::render_lights_screen::{InlineLights, screen_light_state};
+use crate::render::render_shadow_pass::turn_depth;
 use crate::render::render_stages::TargetRef;
 use crate::render::render_view_features::view_exposures;
+use crate::render_methods::material_build::MaterialBuild;
 use crate::render_methods::render_method_submit::{
     DrawContext, EntryFacts, EntryName, MaterialEntry, MaterialPasses, MaterialTexture, PassRef, VertexKind, next_revision,
 };
 use crate::render_methods::shader_pass::{DrawSlots, ShaderPass};
+use crate::sky_atm::atmosphere_fog_reach::shader_matrix;
 
 /// The entry of a light's volume.
 pub(super) const LIGHT: EntryName = EntryName("reach_screen_light");
@@ -48,9 +64,6 @@ pub(super) struct LampShadow {
     pub strength: f32,
     /// Texels of the map's used square.
     pub side: u32,
-    /// How far the light itself stands before the tip of its frustum: nothing
-    /// nearer casts.
-    pub tip: f32,
 }
 
 /// What a light's volume is drawn with. It travels in the view's
@@ -62,9 +75,25 @@ pub(super) struct LightRecord {
     /// Its place in [`Gels`].
     pub gel: Option<u32>,
     pub shadow: Option<LampShadow>,
+    /// How far the light itself stands before the tip of its frustum: nothing
+    /// nearer is lit, nor casts.
+    pub tip: f32,
     /// It belongs to an object or an effect, not to the level.
     pub moves: bool,
     pub scissor: [u32; 4],
+    /// [`shader_rows`] of the shader it names.
+    pub shader: Option<[[f32; 4]; 3]>,
+}
+
+/// `specular_color_normal`, `specular_color_gazing` and `material_coeff` of the
+/// kit's shaders.
+pub(super) fn shader_rows(shader: &ScreenSpaceLightShaderOverride) -> [[f32; 4]; 3] {
+    let (normal, gazing) = (shader.specular_color_normal, shader.specular_color_gazing);
+    [
+        [normal.red, normal.green, normal.blue, shader.specular_steepness],
+        [gazing.red, gazing.green, gazing.blue, shader.specular_coeff],
+        [shader.diffuse_coeff, shader.roughness_offset, shader.albedo_blend, 0.0],
+    ]
 }
 
 /// Rows of [`InlineLights`] a [`LightRecord`] takes.
@@ -77,11 +106,13 @@ impl LightRecord {
         let first = into.rows.len() as u32;
         let [a, b, c, d, e, f, g, h] = self.rows;
         // -1 where there is no gel or no map: both count from 0.
-        let gel = [self.gel.map_or(-1.0, |gel| gel as f32), if self.moves { 1.0 } else { 0.0 }, 0.0, 0.0];
-        let shadow = self.shadow.map_or([-1.0, 0.0, 0.0, 0.0], |shadow| [shadow.strength, shadow.side as f32, shadow.tip, 0.0]);
+        let gel = [self.gel.map_or(-1.0, |gel| gel as f32), if self.moves { 1.0 } else { 0.0 }, self.tip, 0.0];
+        let shadow = self.shadow.map_or([-1.0, 0.0, 0.0, 0.0], |shadow| [shadow.strength, shadow.side as f32, 0.0, 0.0]);
         into.rows.push([a, b, c, d, e]);
         into.rows.push([f, g, h, gel, shadow]);
-        into.rows.push([self.scissor.map(|pixel| pixel as f32), [0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4]]);
+        let named = if self.shader.is_some() { 1.0 } else { 0.0 };
+        let [normal, gazing, coefficients] = self.shader.unwrap_or_default();
+        into.rows.push([self.scissor.map(|pixel| pixel as f32), normal, gazing, coefficients, [named, 0.0, 0.0, 0.0]]);
         into.by_slot.push((instance, first, RECORD_ROWS));
     }
 
@@ -95,12 +126,15 @@ impl LightRecord {
         let first = first as usize;
         let [a, b, c, d, e] = *lights.rows.get(first)?;
         let [f, g, h, gel, shadow] = *lights.rows.get(first + 1)?;
+        let [scissor, normal, gazing, coefficients, [named, ..]] = *lights.rows.get(first + 2)?;
         Some(Self {
             rows: [a, b, c, d, e, f, g, h],
             gel: (gel[0] >= 0.0).then_some(gel[0] as u32),
-            shadow: (shadow[0] >= 0.0).then_some(LampShadow { strength: shadow[0], side: shadow[1] as u32, tip: shadow[2] }),
+            shadow: (shadow[0] >= 0.0).then_some(LampShadow { strength: shadow[0], side: shadow[1] as u32 }),
+            tip: gel[2],
             moves: gel[1] > 0.5,
-            scissor: lights.rows.get(first + 2)?[0].map(|pixel| pixel as u32),
+            scissor: scissor.map(|pixel| pixel as u32),
+            shader: (named > 0.5).then_some([normal, gazing, coefficients]),
         })
     }
 
@@ -110,11 +144,30 @@ impl LightRecord {
         BoundingSphere { center: [x, y, z], radius: end }
     }
 
+    pub fn volume(&self) -> VolumeKind {
+        if self.rows[5][2] > 0.5 {
+            VolumeKind::Frustum
+        } else if self.rows[6][3] > 0.5 {
+            VolumeKind::Clipped
+        } else {
+            VolumeKind::Ball
+        }
+    }
+
+    /// The parts of its mesh ([`volume_ways`]) that draw it.
+    pub fn ways(&self) -> Arc<[u16]> {
+        let combination = u16::from(self.rows[5][3] > 0.5) | if self.gel.is_some() { 2 } else { 0 } | if self.shader.is_some() { 4 } else { 0 };
+        match self.volume() {
+            VolumeKind::Ball => Arc::new([combination]),
+            VolumeKind::Clipped | VolumeKind::Frustum => Arc::new([0, 1, 2 + combination]),
+        }
+    }
+
     /// The camera a shadow map of this light is drawn from (`0x140B99580`): at
     /// the tip of the frustum, out to the light's end, and no nearer than the
     /// light itself. `None`: it has no map.
     pub fn camera(&self) -> Option<View> {
-        let LampShadow { side, tip, .. } = self.shadow?;
+        let side = self.shadow?.side;
         let xyz = |row: [f32; 4]| [row[0], row[1], row[2]];
         let [position, forward, _, up, _, frustum, ..] = self.rows;
         let end = position[3];
@@ -126,7 +179,7 @@ impl LightRecord {
         if half_angle * 2.0 >= 3.1414928 {
             return None;
         }
-        let near = tip.max(end / 100.0).min(end * 0.99);
+        let near = self.tip.max(end / 100.0).min(end * 0.99);
         Some(View {
             position: xyz(position),
             view: look_along(xyz(position), xyz(forward), xyz(up)),
@@ -139,223 +192,273 @@ impl LightRecord {
 }
 
 // ---------------------------------------------------------------------------
-// The shader
+// The shaders
 
-/// The block of a draw, `light` in the shader; offsets in bytes.
-const LIGHT_WGSL: &str = r"
-struct Light {
-    inverse_view_projection: mat4x4<f32>, // 0
-    position: vec4<f32>,                  // 64: w the end
-    forward: vec4<f32>,                   // 80: w 1 / (end - start)
-    left: vec4<f32>,                      // 96: w cosine of the cutoff
-    up: vec4<f32>,                        // 112: w ratio of the cone's falloff
-    color: vec4<f32>,                     // 128: exposed; w power of the cone's falloff
-    frustum: vec4<f32>,                   // 144: tangent to the left, times that upward, is a frustum, has a highlight
-    clip_half: vec4<f32>,                 // 160: w has a clip box
-    clip_center: vec4<f32>,               // 176
-    gel: vec4<f32>,                       // 192: x 0 none, 1 flat, 2 cube
-    shadow: vec4<f32>,                    // 208: x strength, y side in texels, 0 without a map
-    shadow_matrix: mat4x4<f32>,           // 224: world to clip space of the map
-};                                        // 288
-@group(3) @binding(3) var<uniform> light: Light;
-@group(1) @binding(0) var depth_buffer: texture_2d<f32>;
-@group(1) @binding(2) var albedo_buffer: texture_2d<f32>;
-@group(1) @binding(4) var normal_buffer: texture_2d<f32>;
-@group(1) @binding(6) var gel_flat: texture_2d<f32>;
-@group(1) @binding(7) var gel_flat_sampler: sampler;
-@group(1) @binding(8) var gel_cube: texture_cube<f32>;
-@group(1) @binding(9) var gel_cube_sampler: sampler;
-@group(1) @binding(10) var shadow_map: texture_2d<f32>;
+/// The scene's depth while its stencil is written.
+pub(in crate::render) const DEPTH_COPY: TargetRef = TargetRef::Frame(TargetId::ShadowDepth);
 
-struct Volume {
-    @builtin(position) position: vec4<f32>,
-    @location(0) @interpolate(flat) fade: f32,
-};
+/// The stencil bit of what lies in a light's volume or a shadow's box (modes 2,
+/// 3 and 6).
+pub(in crate::render) const INSIDE: u32 = 0x80;
 
-@vertex
-fn vs_light(@location(0) p: vec3<f32>, @builtin(instance_index) i: u32) -> Volume {
-    let end = light.position.w;
-    var world = light.position.xyz + p * end;
-    if (light.frustum.z > 0.5) {
-        let along = (p.x + 1.0) * 0.5 * end;
-        let across = along * light.frustum.x;
-        world = light.position.xyz
-            + light.forward.xyz * along
-            + light.left.xyz * (p.y * across)
-            + light.up.xyz * (p.z * across * light.frustum.y);
-    }
-    var out: Volume;
-    out.position = to_clip(view.view_projection * vec4<f32>(world, 1.0));
-    // What of the volume lies past the far plane is still behind the picture.
-    out.position.z = max(out.position.z, 0.0);
-    out.fade = instances[i].fade;
-    return out;
+/// What a light's volume is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum VolumeKind {
+    /// Shines all round.
+    Ball,
+    /// Shines all round, and only in its clip box.
+    Clipped,
+    Frustum,
 }
 
-// `sample_percentage_closer_hq_PCF`: 8 x 8 texels, 7 x 7 of them between. The
-// sixth offset repeats the fourth, in the kit's text as here.
-fn unshadowed(world: vec3<f32>) -> f32 {
-    let s = light.shadow_matrix * vec4<f32>(world, 1.0);
-    let depth = s.z / s.w;
-    if (s.w <= 0.0 || depth > 1.0 || depth < 0.0) {
-        return 1.0;
-    }
-    let side = light.shadow.y;
-    let p = (s.xy / s.w * 0.5 + vec2<f32>(0.5)) * side;
-    let blend = fract(p + vec2<f32>(0.5));
-    let last = side - 1.0;
-    var offsets = array<f32, 8>(-3.5, -2.5, -1.5, -0.5, 0.5, -0.5, 2.5, 3.5);
-    // Taken from the far corner of a texel: farther out, more.
-    var bias = array<f32, 3>(0.001, 0.0011180340, 0.002);
-    var sum = 0.0;
-    for (var row = 0; row < 8; row++) {
-        let row_weight = select(select(1.0, blend.y, row == 7), 1.0 - blend.y, row == 0);
-        let row_edge = select(0, 1, row == 0 || row == 7);
-        let y = i32(clamp(floor(p.y + offsets[row]), 0.0, last));
-        for (var column = 0; column < 8; column++) {
-            let weight = row_weight * select(select(1.0, blend.x, column == 7), 1.0 - blend.x, column == 0);
-            let edge = row_edge + select(0, 1, column == 0 || column == 7);
-            let x = i32(clamp(floor(p.x + offsets[column]), 0.0, last));
-            let stored = textureLoad(shadow_map, vec2<i32>(x, y), 0).x;
-            sum += weight * select(0.0, 1.0, depth + bias[edge] >= stored);
+impl VolumeKind {
+    pub fn of(light: &ReachScreenLight) -> Self {
+        match (light.frustum, light.clip) {
+            (Some(_), _) => Self::Frustum,
+            (None, Some(_)) => Self::Clipped,
+            (None, None) => Self::Ball,
         }
     }
-    return sum / 49.0;
 }
 
-@fragment
-fn fs_light(in: Volume) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(in.position.xy);
-    let depth = textureLoad(depth_buffer, pixel, 0).x;
-    let world = world_at(light.inverse_view_projection, in.position.xy, depth);
-    let from_light = world - light.position.xyz;
-    let along = dot(from_light, light.forward.xyz);
-    let across = dot(from_light, light.left.xyz);
-    let high = dot(from_light, light.up.xyz);
-    // The gel picks its level by the neighbors, so it is read before any pixel
-    // is left out.
-    var color = light.color.rgb;
-    if (light.gel.x > 1.5) {
-        color *= textureSample(gel_cube, gel_cube_sampler, vec3<f32>(high, across, along)).rgb;
-    } else if (light.gel.x > 0.5) {
-        let reach = max(along, 1e-6) * light.frustum.x;
-        let uv = vec2<f32>(across / reach, high / (reach * light.frustum.y));
-        color *= textureSample(gel_flat, gel_flat_sampler, vec2<f32>(0.5) - 0.5 * uv).rgb;
-    }
-
-    // What the light cannot reach goes by the depth alone.
-    let away = length(from_light);
-    if (depth <= 0.0 || away <= 0.0 || away >= light.position.w) {
-        discard;
-    }
-    if (light.frustum.z > 0.5) {
-        let reach = along * light.frustum.x;
-        if (along <= 0.0 || abs(across) > reach || abs(high) > reach * light.frustum.y) {
-            discard;
-        }
-    }
-    if (light.clip_half.w > 0.5 && any(abs(vec3<f32>(along, across, high) - light.clip_center.xyz) > light.clip_half.xyz)) {
-        discard;
-    }
-    var falloff = clamp((light.position.w - away) * light.forward.w, 0.0, 1.0);
-    falloff *= falloff;
-    let cone = clamp((along / away - light.left.w) * light.up.w, 0.0, 1.0);
-    if (cone <= 0.0) {
-        discard;
-    }
-    falloff *= pow(cone, light.color.w) * in.fade;
-
-    let l = from_light / away;
-    let normal = textureLoad(normal_buffer, pixel, 0) * 2.0 - 1.0;
-    let n = normal.xyz;
-    var albedo = textureLoad(albedo_buffer, pixel, 0);
-    albedo.w = albedo.w * albedo.w;
-    let cosine_lobe = clamp(dot(-l, n) + 0.06, 0.0, 1.0);
-    var specular_lobe = vec3<f32>(0.0);
-    if (light.frustum.w > 0.5 && normal.w < 1.0) {
-        let power = 50.0 - (50.0 - 8.0) * normal.w / 0.66;
-        let view_dir = -normalize(world - view.eye.xyz);
-        let reflected = dot(view_dir, n) * n * 2.0 - view_dir;
-        let s = max(clamp(dot(-l, reflected), 0.0, 1.0), 1e-8);
-        specular_lobe = pow(s, power) * (1.0 + power) * albedo.rgb;
-    }
-    if (normal.w > 0.9) {
-        albedo = vec4<f32>(0.09, 0.09, 0.09, 0.0);
-    }
-    let lobes = cosine_lobe / 3.14159265 * albedo.rgb + specular_lobe * albedo.w;
-    if (light.shadow.y > 0.5) {
-        falloff *= mix(1.0, unshadowed(world), light.shadow.x);
-    }
-    return vec4<f32>(color * falloff * lobes, 0.0);
+/// Where a light's shader takes the surface and the shadow from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shading {
+    Usual,
+    /// [`Self::Usual`] under the light's map.
+    Shadowed,
+    /// The shader the light names. The kit's have no entry with a map.
+    OfShader,
 }
-";
 
-/// The textures of [`LIGHT_WGSL`] in binding order.
-const TEXTURES: &[TextureKind] = &[TextureKind::D2, TextureKind::D2, TextureKind::D2, TextureKind::D2, TextureKind::Cube, TextureKind::D2];
+/// The combinations in the order of [`LightRecord::ways`]: plain, highlight,
+/// gel, both; then the same of lights that name a shader.
+const ROUND: [EngineShaderId; 4] = [REACH_LIGHT_APPLY, REACH_LIGHT_APPLY_SPECULAR, REACH_LIGHT_APPLY_GEL, REACH_LIGHT_APPLY_SPECULAR_GEL];
+const FRUSTUM: [EngineShaderId; 4] =
+    [REACH_LIGHT_APPLY_FRUSTUM, REACH_LIGHT_APPLY_FRUSTUM_SPECULAR, REACH_LIGHT_APPLY_FRUSTUM_GEL, REACH_LIGHT_APPLY_FRUSTUM_SPECULAR_GEL];
+const SHADOWED: [EngineShaderId; 4] = [
+    REACH_LIGHT_APPLY_FRUSTUM_ACTIVE_CAMO,
+    REACH_LIGHT_APPLY_FRUSTUM_SPECULAR_ACTIVE_CAMO,
+    REACH_LIGHT_APPLY_FRUSTUM_GEL_ACTIVE_CAMO,
+    REACH_LIGHT_APPLY_FRUSTUM_SPECULAR_GEL_ACTIVE_CAMO,
+];
 
-/// What a draw gives, in the order [`write_light`] sets them.
-const DRAWN: &[&str] = &["light", "gel_flat", "gel_cube"];
+const ROUND_OF_SHADER: [EngineShaderId; 4] =
+    [REACH_LIGHT_EXPENSIVE_APPLY, REACH_LIGHT_EXPENSIVE_APPLY_SPECULAR, REACH_LIGHT_EXPENSIVE_APPLY_GEL, REACH_LIGHT_EXPENSIVE_APPLY_SPECULAR_GEL];
+const FRUSTUM_OF_SHADER: [EngineShaderId; 4] = [
+    REACH_LIGHT_EXPENSIVE_APPLY_FRUSTUM,
+    REACH_LIGHT_EXPENSIVE_APPLY_FRUSTUM_SPECULAR,
+    REACH_LIGHT_EXPENSIVE_APPLY_FRUSTUM_GEL,
+    REACH_LIGHT_EXPENSIVE_APPLY_FRUSTUM_SPECULAR_GEL,
+];
 
-/// The block's rows ([`LIGHT_WGSL`]).
-type LightRows = [[f32; 4]; 18];
+const DEPTH: &str = "depth_sampler";
+const ALBEDO: &str = "albedo_sampler";
+const NORMAL: &str = "normal_sampler";
+const SHADOW_MAP: &str = "shadow_depth_map_1";
 
-fn light_rows(record: &LightRecord, exposure: [f32; 4], view: &View, gel: Option<&LightImage>) -> LightRows {
-    let mut rows = [[0.0; 4]; 18];
-    rows[..4].copy_from_slice(&invert(&view.view_projection()).unwrap_or(MAT4_IDENTITY));
-    rows[4..12].copy_from_slice(&record.rows);
-    // `render_cheap_screenspace_lights` takes the exposure whole, all other
-    // lights `g_exposure.r`.
-    let exposed = if record.rows[7][3] > 0.5 { exposure[2] } else { exposure[0] };
-    for channel in &mut rows[8][..3] {
-        *channel *= exposed;
-    }
-    rows[12][0] = match gel {
-        None => 0.0,
-        Some(LightImage::Flat(_)) => 1.0,
-        Some(LightImage::Cube(_)) => 2.0,
+/// What a draw gives, by the names of the kit's shaders and in the order
+/// [`write_volume`] and [`write_light`] set them: the volume's place, the
+/// light, then what only some of the shaders have.
+macro_rules! light_values {
+    ($($own:literal),*) => {
+        &[
+            "Nodes", "Position_Compression_Scale", "Position_Compression_Offset",
+            "screen_to_relative_world", "light_colour_falloff_power", "light_attenuation", "camera_to_light", "light_rotation", "material_coeff",
+            $($own),*
+        ]
     };
-    if let (Some(shadow), Some(camera)) = (record.shadow, record.camera()) {
-        rows[13] = [shadow.strength, shadow.side as f32, 0.0, 0.0];
-        rows[14..].copy_from_slice(&camera.view_projection());
+}
+const VOLUME_VALUES: &[&str] = &["Nodes", "Position_Compression_Scale", "Position_Compression_Offset"];
+const OWN: usize = 9;
+
+fn light_values(volume: VolumeKind, gel: bool, shading: Shading) -> &'static [&'static str] {
+    let flat = volume == VolumeKind::Frustum;
+    match (shading, gel, flat) {
+        (Shading::Usual, false, _) => light_values!(),
+        (Shading::Usual, true, false) => light_values!("gel_sampler_cube"),
+        (Shading::Usual, true, true) => light_values!("gel_sampler"),
+        (Shading::Shadowed, false, _) => light_values!("screen_light_shadow_matrix", "screen_light_shadow_aux_constant_1"),
+        (Shading::Shadowed, true, false) => light_values!("screen_light_shadow_matrix", "screen_light_shadow_aux_constant_1", "gel_sampler_cube"),
+        (Shading::Shadowed, true, true) => light_values!("screen_light_shadow_matrix", "screen_light_shadow_aux_constant_1", "gel_sampler"),
+        (Shading::OfShader, false, _) => light_values!("specular_color_normal", "specular_color_gazing"),
+        (Shading::OfShader, true, false) => light_values!("specular_color_normal", "specular_color_gazing", "gel_sampler_cube"),
+        (Shading::OfShader, true, true) => light_values!("specular_color_normal", "specular_color_gazing", "gel_sampler"),
     }
-    rows
 }
 
-fn write_light(gels: &[LightImage], draw: &DrawContext<'_>, slots: &mut DrawSlots<'_>) {
-    let Some(record) = draw.frame.game.reach().and_then(|view| LightRecord::of(&view.lights.inline, draw.instance)) else { return };
-    let gel = record.gel.and_then(|gel| gels.get(gel as usize));
-    slots.set(0, UniformValue::Rows(&light_rows(&record, view_exposures(draw.frame).exposure, draw.view, gel)));
-    match gel {
-        Some(LightImage::Flat(texture)) => slots.texture(1, texture.clone()),
-        Some(LightImage::Cube(texture)) => slots.texture(2, texture.clone()),
-        None => {}
+/// What a world's lights share.
+#[derive(Clone)]
+pub(super) struct LightLook {
+    pub gels: Gels,
+    /// `cheap albedo blend` of `rasterizer_globals`: how far the surface colors
+    /// the highlight.
+    pub albedo_blend: f32,
+    /// Texels each way of the target that holds a lamp's map.
+    pub map_side: u32,
+    /// Whether any of them names a shader.
+    pub names_shaders: bool,
+}
+
+/// The volume in the world. A frustum's mesh runs from the light to its end,
+/// and the vertex shader widens it by how far it lies from the tip
+/// (`0x140B97EA0`).
+fn volume_rows(record: &LightRecord) -> ([[f32; 4]; 3], [f32; 4], [f32; 4]) {
+    let [position, forward, left, up, _, frustum, half, center] = record.rows;
+    let nodes = std::array::from_fn(|axis| [forward[axis], left[axis], up[axis], position[axis]]);
+    if record.volume() == VolumeKind::Frustum {
+        let [tangent, aspect, ..] = frustum;
+        let along = 0.5 * (position[3] - record.tip).max(0.0);
+        (nodes, [along, tangent, aspect * tangent, 1.0], [along + record.tip, 0.0, 0.0, 0.0])
+    } else {
+        (nodes, [half[0], half[1], half[2], 1.0], [center[0], center[1], center[2], 0.0])
     }
 }
 
-fn light_source() -> String {
-    format!("{DRAW_WGSL}{TO_CLIP_WGSL}{WORLD_AT_WGSL}{LIGHT_WGSL}")
+fn write_volume(record: &LightRecord, slots: &mut DrawSlots<'_>) {
+    let (nodes, scale, offset) = volume_rows(record);
+    slots.set(0, UniformValue::Rows(&nodes));
+    slots.set(1, UniformValue::Vec4(scale));
+    slots.set(2, UniformValue::Vec4(offset));
 }
 
-/// The material of the lights' volumes. One that reads the shadow map is
-/// another material than one that does not: a stage may only read a target it
-/// names, and most lights have no map.
-pub(super) fn light_material(gels: &Gels, shadowed: bool) -> Result<MaterialEntry, String> {
+/// `render_cheap_screenspace_lights` takes the exposure whole, all other lights
+/// `g_exposure.r`.
+fn exposed_color(record: &LightRecord, exposure: [f32; 4]) -> [f32; 4] {
+    let [r, g, b, power] = record.rows[4];
+    let exposed = if record.rows[7][3] > 0.5 { exposure[2] } else { exposure[0] };
+    [r * exposed, g * exposed, b * exposed, power]
+}
+
+/// Columns to the axes a gel is looked up by: up, left and along the light. For
+/// a frustum the first two are the place in its picture, once divided by the
+/// third.
+fn light_rotation(record: &LightRecord) -> [[f32; 4]; 3] {
+    let [_, forward, left, up, _, [tangent, aspect, ..], ..] = record.rows;
+    std::array::from_fn(|axis| {
+        let along = forward[axis];
+        if record.volume() == VolumeKind::Frustum {
+            let part = |across: f32, reach: f32| 0.5 * (along - across / reach.max(1e-6));
+            [part(up[axis], tangent * aspect), part(left[axis], tangent), along, 0.0]
+        } else {
+            [up[axis], left[axis], along, 0.0]
+        }
+    })
+}
+
+/// The world to the place in the map: across it 0 to 1 over the whole target,
+/// of which the light has the first `side` texels, and its depth, which rises
+/// away from the light ([`map_view`]).
+fn shadow_matrix(camera: &View, map_side: u32) -> Mat4 {
+    let used = 0.5 * camera.size[0] as f32 / map_side.max(1) as f32;
+    map_view(*camera).view_projection().map(|[x, y, z, w]| [used * (x + w), used * (y + w), z, w])
+}
+
+/// `camera` with its depth the game's way round: 0 near the light, 1 at its end.
+fn map_view(mut camera: View) -> View {
+    turn_depth(&mut camera.projection);
+    camera
+}
+
+fn write_light(look: &LightLook, volume: VolumeKind, shading: Shading, draw: &DrawContext<'_>, slots: &mut DrawSlots<'_>) {
+    let Some(record) = record_of(draw) else { return };
+    write_volume(&record, slots);
+    let view = draw.view;
+    let [x, y, z, end] = record.rows[0];
+    // By way of the eye, so that it keeps its precision far out.
+    let [dx, dy, dz] = minus(view.position, [x, y, z]);
+    let from_eye = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [dx, dy, dz, 1.0]];
+    slots.set(3, UniformValue::Matrix(&shader_matrix(&mat_mul(&from_eye, &view.relative_world()))));
+    slots.set(4, UniformValue::Vec4(exposed_color(&record, view_exposures(draw.frame).exposure)));
+    slots.set(5, UniformValue::Vec4([end, record.rows[1][3], record.rows[2][3], record.rows[3][3]]));
+    slots.set(6, UniformValue::Vec4([-dx, -dy, -dz, 0.0]));
+    slots.set(7, UniformValue::Rows(&light_rotation(&record)));
+    let [normal, gazing, coefficients] = record.shader.unwrap_or_default();
+    slots.set(8, UniformValue::Vec4(if shading == Shading::OfShader { coefficients } else { [look.albedo_blend, 0.0, 0.0, 0.0] }));
+    let own = match shading {
+        Shading::Usual => OWN,
+        Shading::Shadowed => {
+            if let Some((shadow, camera)) = record.shadow.zip(record.camera()) {
+                let texel = 1.0 / look.map_side.max(1) as f32;
+                slots.set(OWN, UniformValue::Matrix(shadow_matrix(&camera, look.map_side).as_flattened().first_chunk().unwrap_or(&[0.0; 16])));
+                slots.set(OWN + 1, UniformValue::Vec4([texel, texel, 0.0, shadow.strength]));
+            }
+            OWN + 2
+        }
+        Shading::OfShader => {
+            slots.set(OWN, UniformValue::Vec4(normal));
+            slots.set(OWN + 1, UniformValue::Vec4(gazing));
+            OWN + 2
+        }
+    };
+    match (record.gel.and_then(|gel| look.gels.get(gel as usize)), volume) {
+        (Some(LightImage::Flat(texture)), VolumeKind::Frustum) | (Some(LightImage::Cube(texture)), VolumeKind::Ball | VolumeKind::Clipped) => {
+            slots.texture(own, texture.clone());
+        }
+        (Some(LightImage::Flat(_)), VolumeKind::Ball | VolumeKind::Clipped) | (Some(LightImage::Cube(_)), VolumeKind::Frustum) | (None, _) => {}
+    }
+}
+
+fn record_of(draw: &DrawContext<'_>) -> Option<LightRecord> {
+    LightRecord::of(&draw.frame.game.reach()?.lights.inline, draw.instance)
+}
+
+/// The stencil alone, the faces that `cull` leaves tested against the scene
+/// without a write (S `0x140BA8230`: depth mode 1, color writes 0).
+pub(in crate::render) fn mark_state(cull: CullKey, mode: u8) -> PassState {
+    PassState { cull, stencil: reach_stencil_mode(mode), depth_write: false, write_mask: [0; 4], ..PassState::default() }
+}
+
+/// The parts of a volume's mesh: the two marks, which a [`VolumeKind::Ball`]
+/// has not, then the light by its combination. `shadowed`: they read the map. It
+/// is a material of its own, as a stage may only read a target it names and most
+/// lights have no map.
+pub(super) fn volume_ways(cx: &MaterialBuild<'_>, volume: VolumeKind, shadowed: bool, look: &LightLook) -> Result<Vec<MaterialEntry>, String> {
     let point = SamplerState::point_clamp();
-    let source: Arc<str> = light_source().into();
-    let stage = |entry: &str| ShaderStage::wgsl("reach screen light", source.clone(), entry);
-    let mut pass = ShaderPass::wgsl(stage("vs_light"), Some(stage("fs_light")), TEXTURES)
-        .entry(LIGHT)
-        .layout(position_layout().id())
-        .state(screen_light_state(false))
-        .texture("depth_buffer", MaterialTexture::frame(TargetRef::Depth, point))
-        .texture("albedo_buffer", MaterialTexture::frame(TargetRef::Frame(TargetId::Albedo), point))
-        .texture("normal_buffer", MaterialTexture::frame(TargetRef::Frame(TargetId::Normal), point));
-    if shadowed {
-        pass = pass.texture("shadow_map", MaterialTexture::frame(TargetRef::Frame(TargetId::LightShadowMap), point));
+    let entry = |pass: Arc<ShaderPass>| MaterialEntry {
+        passes: Arc::new(LightPasses { revision: next_revision(), pass }),
+        origin: None,
+        wants_scope_camera: false,
+    };
+    let on_volume = |shader: EngineShaderId| Ok::<_, String>(ShaderPass::engine(cx, shader, 0)?.entry(LIGHT).layout(position_layout().id()));
+    let mut ways = Vec::with_capacity(10);
+    let (mark, lights, of_shader) = match volume {
+        VolumeKind::Ball => (None, ROUND, ROUND_OF_SHADER),
+        VolumeKind::Clipped => (Some(REACH_SHADOW_GEOMETRY), ROUND, ROUND_OF_SHADER),
+        VolumeKind::Frustum => (Some(REACH_SHADOW_GEOMETRY_PROJECTIVE), if shadowed { SHADOWED } else { FRUSTUM }, FRUSTUM_OF_SHADER),
+    };
+    // Few worlds need the shaders for the surface of a named one.
+    let of_shader = of_shader.into_iter().enumerate().filter(|_| look.names_shaders && !shadowed).map(|(at, shader)| (Shading::OfShader, at, shader));
+    let usual = if shadowed { Shading::Shadowed } else { Shading::Usual };
+    let lights = lights.into_iter().enumerate().map(|(at, shader)| (usual, at, shader)).chain(of_shader);
+    if let Some(mark) = mark {
+        for (cull, mode) in [(CullKey::FRONT, 2), (CullKey::BACK, 3)] {
+            let write = Arc::new(|draw: &DrawContext<'_>, slots: &mut DrawSlots<'_>| {
+                if let Some(record) = record_of(draw) {
+                    write_volume(&record, slots);
+                }
+            });
+            ways.push(entry(on_volume(mark)?.state(mark_state(cull, mode)).draw_values(VOLUME_VALUES, write).build()?));
+        }
     }
-    let gels = gels.clone();
-    let pass = pass.draw_values(DRAWN, Arc::new(move |draw, slots| write_light(&gels, draw, slots))).build()?;
-    Ok(MaterialEntry { passes: Arc::new(LightPasses { revision: next_revision(), pass }), origin: None, wants_scope_camera: false })
+    let (state, depth) = match volume {
+        VolumeKind::Ball => (screen_light_state(false), TargetRef::Depth),
+        VolumeKind::Clipped | VolumeKind::Frustum => (PassState { stencil: reach_stencil_mode(6), ..screen_light_state(false) }, DEPTH_COPY),
+    };
+    for (shading, combination, shader) in lights {
+        let mut pass = on_volume(shader)?
+            .state(state.clone())
+            .texture(DEPTH, MaterialTexture::frame(depth, point))
+            .texture(ALBEDO, MaterialTexture::frame(TargetRef::Frame(TargetId::Albedo), point))
+            .texture(NORMAL, MaterialTexture::frame(TargetRef::Frame(TargetId::Normal), point));
+        if shadowed {
+            pass = pass.texture(SHADOW_MAP, MaterialTexture::frame(TargetRef::Frame(TargetId::LightShadowMap), point));
+        }
+        let look = look.clone();
+        let write = Arc::new(move |draw: &DrawContext<'_>, slots: &mut DrawSlots<'_>| write_light(&look, volume, shading, draw, slots));
+        ways.push(entry(pass.draw_values(light_values(volume, combination & 2 != 0, shading), write).build()?));
+    }
+    Ok(ways)
 }
 
 /// A light's pass, held to the pixels the light can cover: another rectangle
@@ -383,7 +486,7 @@ impl MaterialPasses for LightPasses {
     }
 
     fn bind_draw(&self, entry: EntryName, draw: &DrawContext<'_>, out: &mut BindingWriter<'_>) {
-        if let Some(record) = draw.frame.game.reach().and_then(|view| LightRecord::of(&view.lights.inline, draw.instance)) {
+        if let Some(record) = record_of(draw) {
             out.scissor(record.scissor);
         }
         self.pass.bind_draw(entry, draw, out);
@@ -400,7 +503,14 @@ impl MaterialPasses for LightPasses {
 
 #[cfg(test)]
 mod tests {
+    use blam_shade::shader_library::{PassRequest, ShaderLibrary, ShaderLibraryConfig};
+    use blam_sim::render::render_view::mat_vec;
+    use blam_sim::render_methods::shader_files::TagShaderFiles;
+    use blam_sim::tag_files::test_kits;
+    use blam_tags::game::GameId;
+
     use super::*;
+    use crate::render_methods::shader_pass::named_texture;
 
     fn record(frustum: [f32; 4], shadow: Option<LampShadow>) -> LightRecord {
         LightRecord {
@@ -416,38 +526,98 @@ mod tests {
             ],
             gel: None,
             shadow,
+            tip: 0.0,
             moves: false,
             scissor: [10, 20, 30, 40],
+            shader: None,
         }
     }
 
-    /// The text only meets a compiler when a level is loaded, and nothing else
-    /// compares the block with the rows.
+    /// The kit's shaders hold every name that a light sets.
     #[test]
-    fn the_shader_is_valid_and_its_block_is_as_long_as_its_rows() {
-        let gels: Gels = Arc::from(Vec::new());
-        for shadowed in [false, true] {
-            if let Err(why) = light_material(&gels, shadowed) {
-                panic!("{why}");
+    fn the_kits_light_shaders_name_what_a_light_sets() {
+        let shaders = ShaderLibrary::new(ShaderLibraryConfig::default());
+        let Some(kit) = test_kits::kit(GameId::HaloReach) else { return };
+        let tags = kit.tags();
+        let session = shaders.session(TagShaderFiles::new(&tags));
+        let check = |shader: EngineShaderId, names: &[&str], textures: &[&str]| {
+            let file = shader.row().file;
+            let pass = session.pass(&PassRequest::Engine { shader, case: 0 }).unwrap_or_else(|fault| panic!("{file}: {fault:?}"));
+            for name in names.iter().filter(|name| !name.starts_with("gel_sampler")) {
+                assert!(pass.interface.members().any(|(_, member)| member.name == *name), "{file}: {name}");
+            }
+            for name in names.iter().filter(|name| name.starts_with("gel_sampler")).chain(textures) {
+                assert!(named_texture(&pass.interface, name).is_some(), "{file}: {name}");
+            }
+        };
+        for shader in [REACH_SHADOW_GEOMETRY, REACH_SHADOW_GEOMETRY_PROJECTIVE] {
+            check(shader, VOLUME_VALUES, &[]);
+        }
+        for (volume, shading, lights) in [
+            (VolumeKind::Ball, Shading::Usual, ROUND),
+            (VolumeKind::Frustum, Shading::Usual, FRUSTUM),
+            (VolumeKind::Frustum, Shading::Shadowed, SHADOWED),
+            (VolumeKind::Ball, Shading::OfShader, ROUND_OF_SHADER),
+            (VolumeKind::Frustum, Shading::OfShader, FRUSTUM_OF_SHADER),
+        ] {
+            for (combination, shader) in lights.into_iter().enumerate() {
+                let textures: &[&str] = if shading == Shading::Shadowed { &[DEPTH, ALBEDO, NORMAL, SHADOW_MAP] } else { &[DEPTH, ALBEDO, NORMAL] };
+                check(shader, light_values(volume, combination & 2 != 0, shading), textures);
             }
         }
-        let source = light_source();
-        let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
-            .validate(&module)
-            .unwrap_or_else(|error| panic!("{error:?}"));
-        let block = module.types.iter().find(|(_, ty)| ty.name.as_deref() == Some("Light")).map(|(_, ty)| &ty.inner);
-        let Some(naga::TypeInner::Struct { span, .. }) = block else { panic!("the block is a struct") };
-        assert_eq!(*span as usize, size_of::<LightRows>());
+    }
+
+    /// A frustum's mesh runs from the light, not from the tip behind it, to its
+    /// end; a clip box is where the tag says.
+    #[test]
+    fn a_volume_holds_what_its_light_reaches() {
+        let corner = |record: &LightRecord, p: [f32; 3]| -> [f32; 3] {
+            let (nodes, scale, offset) = volume_rows(record);
+            let mut p: [f32; 3] = std::array::from_fn(|axis| p[axis] * scale[axis] + offset[axis]);
+            if record.volume() == VolumeKind::Frustum {
+                (p[1], p[2]) = (p[1] * p[0], p[2] * p[0]);
+            }
+            nodes.map(|row| row[0] * p[0] + row[1] * p[1] + row[2] * p[2] + row[3])
+        };
+        let frustum = LightRecord { tip: 2.0, ..record([0.5, 2.0, 1.0, 0.0], None) };
+        assert_eq!(corner(&frustum, [-1.0, 1.0, 1.0]), [3.0, 3.0, 5.0]);
+        assert_eq!(corner(&frustum, [1.0, -1.0, 1.0]), [11.0, -3.0, 13.0]);
+        assert_eq!(&*frustum.ways(), [0, 1, 2]);
+        let mut clipped = record([1.0, 1.0, 0.0, 1.0], None);
+        clipped.rows[6] = [1.0, 2.0, 3.0, 1.0];
+        clipped.rows[7] = [0.5, 0.0, 0.0, 0.0];
+        assert_eq!(corner(&clipped, [1.0, 1.0, -1.0]), [2.5, 4.0, 0.0]);
+        assert_eq!(&*clipped.ways(), [0, 1, 3]);
+        assert_eq!(&*record([1.0, 1.0, 0.0, 1.0], None).ways(), [1]);
+        // One that names a shader takes the second four.
+        let named = LightRecord { shader: Some([[1.0; 4]; 3]), ..clipped };
+        assert_eq!(&*named.ways(), [0, 1, 7]);
+    }
+
+    /// The light's own share of the target, and depth that rises.
+    #[test]
+    fn a_place_in_the_map_is_a_share_of_the_target() {
+        let shadow = LampShadow { strength: 1.0, side: 256 };
+        let camera = LightRecord { tip: 0.5, ..record([0.5, 2.0, 1.0, 0.0], Some(shadow)) }.camera().expect("a frustum with a map");
+        let matrix = shadow_matrix(&camera, 1024);
+        let place = |p: [f32; 3]| {
+            let [x, y, z, w] = mat_vec(&matrix, [p[0], p[1], p[2], 1.0]);
+            [x / w, y / w, z / w]
+        };
+        let near = place([1.5, 2.0, 3.0]);
+        assert!((near[0] - 0.125).abs() < 1e-4 && (near[1] - 0.125).abs() < 1e-4 && near[2].abs() < 1e-4, "{near:?}");
+        // The left and upper edge at the light's end.
+        let far = place([11.0, 7.0, 13.0]);
+        assert!(far[0].abs() < 1e-4 && (far[1] - 0.25).abs() < 1e-4 && (far[2] - 1.0).abs() < 1e-4, "{far:?}");
     }
 
     #[test]
     fn a_record_comes_back_from_the_table() {
         let mut lights = InlineLights::default();
         lights.rows.push([[7.0; 4]; 5]);
-        let shadow = LampShadow { strength: 0.0, side: 512, tip: 0.25 };
-        let first = LightRecord { gel: Some(0), moves: true, ..record([1.0, 1.0, 1.0, 0.0], Some(shadow)) };
-        let second = record([1.0, 1.0, 0.0, 1.0], None);
+        let shadow = LampShadow { strength: 0.0, side: 512 };
+        let first = LightRecord { gel: Some(0), tip: 0.25, moves: true, ..record([1.0, 1.0, 1.0, 0.0], Some(shadow)) };
+        let second = LightRecord { shader: Some([[0.5; 4], [0.25; 4], [1.0, -5.0, 0.0, 0.0]]), ..record([1.0, 1.0, 0.0, 1.0], None) };
         first.put(9, &mut lights);
         second.put(4, &mut lights);
         lights.by_slot.sort_unstable();
@@ -460,8 +630,8 @@ mod tests {
     /// the light itself to its end, with the left half on the left.
     #[test]
     fn the_shadow_camera_sees_the_frustum() {
-        let shadow = LampShadow { strength: 1.0, side: 256, tip: 0.5 };
-        let camera = record([0.5, 2.0, 1.0, 0.0], Some(shadow)).camera().expect("a frustum with a map");
+        let shadow = LampShadow { strength: 1.0, side: 256 };
+        let camera = LightRecord { tip: 0.5, ..record([0.5, 2.0, 1.0, 0.0], Some(shadow)) }.camera().expect("a frustum with a map");
         let ndc = |along: f32, across: f32, high: f32| {
             let c = camera.clip([1.0 + along, 2.0 + across, 3.0 + high]);
             [c[0] / c[3], c[1] / c[3], c[2] / c[3]]
@@ -475,20 +645,17 @@ mod tests {
 
     /// A cheap light's color takes the view's exposure whole, a light of a tag
     /// or of the structure the scene's share (Sapien 0x140B96D36..0x140B96D50
-    /// hands `render_cheap_light` its own exposure). Nothing else of the
-    /// record is exposed.
+    /// hands `render_cheap_light` its own exposure). The cone's power, beside
+    /// the color, is not exposed.
     #[test]
-    fn screen_lights_take_the_gl_previews_exposure_and_fade() {
+    fn a_cheap_light_takes_the_exposure_whole() {
         let exposure = [0.25, 0.0, 2.0, 0.0];
         let color = |cheap: bool| {
             let mut light = record([1.0, 1.0, 0.0, 0.0], None);
             light.rows[7][3] = if cheap { 1.0 } else { 0.0 };
-            let rows = light_rows(&light, exposure, &View::default(), None);
-            assert_eq!(rows[4..8], light.rows[..4], "only the color is exposed");
-            assert_eq!(rows[8][3], light.rows[4][3]);
-            [rows[8][0], rows[8][1], rows[8][2]]
+            exposed_color(&light, exposure)
         };
-        assert_eq!(color(true), [8.0, 10.0, 12.0], "the cheap light's exposure");
-        assert_eq!(color(false), [1.0, 1.25, 1.5], "the scene's share");
+        assert_eq!(color(true), [8.0, 10.0, 12.0, 1.0], "the cheap light's exposure");
+        assert_eq!(color(false), [1.0, 1.25, 1.5, 1.0], "the scene's share");
     }
 }

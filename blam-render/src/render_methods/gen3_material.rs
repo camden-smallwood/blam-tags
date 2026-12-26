@@ -29,6 +29,7 @@ use blam_shade::interface::{
 use blam_shade::shader_library::{PassRequest, PassResult, ShaderFault, ShaderFaultKind, TranslatedPass};
 use blam_shade::uniform_writer::{UniformValue, UniformWriter};
 use blam_sim::bitmaps::bitmap_images::LodBias;
+use blam_sim::cubemaps::cubemap::{ObjectCubemap, ObjectCubemaps};
 use blam_sim::objects::object_functions::names::{FunctionName, FunctionsAt};
 use blam_sim::objects::object_placement::ObjectIndex;
 use blam_sim::render::parameter_animation::{AnimationOwner, Gen3Animated, Gen3Animation, Gen3Clock, LevelOwner, level_phase};
@@ -56,7 +57,7 @@ use crate::render::render_object_model::PrtKind;
 use crate::render::render_rules::RenderRules;
 use crate::render::render_structure::LightKind;
 use crate::render_methods::engine_rows::{light_texture, view_texture};
-use crate::render_methods::gen3_entries::{EntryForm, FogRule, LodBiasRule, SamplerSlots, ShaderEntry, StateRule, halo4, two_sided};
+use crate::render_methods::gen3_entries::{self, EntryForm, FogRule, LodBiasRule, ShaderEntry, StateRule, halo4, two_sided};
 use crate::render_methods::material_build::{MaterialBuild, SurfaceInputs, Unmade, baked_sampler, fault_text, request_ahead, shared_samplers, sharpen_falloff};
 use crate::render_methods::material_pass_rules::{Gen3Rules, MaterialPassRules};
 use crate::render_methods::render_method_submit::{
@@ -129,6 +130,8 @@ pub struct EntryPlan {
     pub facts: EntryFacts,
     /// The `Material` block with everything that never moves already in it.
     fixed: Box<[u8]>,
+    #[cfg(test)]
+    fixed_names: Vec<String>,
     /// What the clock, an object or the view moves in the `Material` block.
     animated: Box<[(UniformMember, ValueSource)]>,
     /// The `Draw` block's members that the material has a value for.
@@ -250,6 +253,13 @@ impl Gen3Material {
 
     pub fn finished(&self) -> &SurfaceShader {
         &self.form
+    }
+
+    /// Whether `entry`'s pass gets the engine's picture `role`.
+    #[cfg(test)]
+    pub(super) fn entry_reads(&self, entry: EntryName, vertex: VertexKind, role: ExternTexture) -> bool {
+        let plan = self.entry(entry, vertex).unwrap_or_else(|| panic!("no {entry:?}"));
+        plan.textures.iter().any(|slot| matches!(slot, TextureSlotPlan::Extern(own, _) if *own == role))
     }
 
     pub fn entry(&self, entry: EntryName, vertex: VertexKind) -> Option<&EntryPlan> {
@@ -430,6 +440,13 @@ impl EntryPlan {
         self.textures.iter().map(first_picture).collect()
     }
 
+    /// Whether the material has a value for this member of its own block or the
+    /// `Draw` block.
+    #[cfg(test)]
+    pub(crate) fn gives(&self, member: &str) -> bool {
+        self.fixed_names.iter().any(|known| known == member) || self.animated.iter().chain(&self.draw).any(|(known, _)| known.name == member)
+    }
+
     fn same_textures(&self, old: &Self) -> bool {
         let stand_ins = || self.stand_ins.iter().zip(&old.stand_ins);
         self.probe.as_ref().map(|p| &p.texture.key) == old.probe.as_ref().map(|p| &p.texture.key)
@@ -550,6 +567,7 @@ impl<'a> Surface<'a> {
                 vertex,
                 own_albedo: *own_albedo,
                 lod_bias,
+                shared_samplers,
             }),
             (Self::Material(material), ShaderEntry::Technique { name, vertex_from }) => Ok(PassRequest::Technique {
                 shader: material.shader.name.to_string(),
@@ -559,7 +577,17 @@ impl<'a> Surface<'a> {
                 lod_bias,
                 shared_samplers,
             }),
-            (Self::Method(_), ShaderEntry::Technique { .. }) | (Self::Material(_), ShaderEntry::Method { .. }) => {
+            (Self::Method(method), ShaderEntry::Effect { entry, .. }) => Ok(PassRequest::Method {
+                dialect: method.definition.dialect,
+                definition: method.form.definition.name.to_string(),
+                options: method.form.options.clone(),
+                entry: Box::from(*entry),
+                vertex,
+                own_albedo: false,
+                lod_bias,
+                shared_samplers,
+            }),
+            (Self::Method(_), ShaderEntry::Technique { .. }) | (Self::Material(_), ShaderEntry::Method { .. } | ShaderEntry::Effect { .. }) => {
                 Err(format!("{}: an entry of another kind of shader", spec.entry.0))
             }
         }
@@ -695,13 +723,12 @@ struct Builder<'a> {
 }
 
 impl Builder<'_> {
-    /// Asks again for a pass with more textures than a stage has samplers, now
-    /// that the states are known that may share one (Halo 4).
+    /// Asks again for a pass that samples more textures than a stage has
+    /// samplers, now that the states are known that may share one.
     fn with_shared_samplers(&mut self, spec: &'static EntrySpec, form: &EntryForm, fault: Arc<ShaderFault>) -> PassResult {
         let interface = match &fault.why {
-            ShaderFaultKind::TooManySamplers { interface } if self.rules.samplers == SamplerSlots::SharedAbove16 => Arc::clone(interface),
-            ShaderFaultKind::TooManySamplers { .. }
-            | ShaderFaultKind::MissingFile(_)
+            ShaderFaultKind::TooManySamplers { interface } => Arc::clone(interface),
+            ShaderFaultKind::MissingFile(_)
             | ShaderFaultKind::Translate(_)
             | ShaderFaultKind::Link(_)
             | ShaderFaultKind::NoSuchEntry => return Err(fault),
@@ -755,7 +782,7 @@ impl Builder<'_> {
         let (textures, stand_ins): (Vec<TextureSlotPlan>, Vec<StandIn>) = slots.into_iter().map(|slot| (slot.plan, slot.stand_in)).unzip();
         let object = match spec.vertex {
             VertexKind::World | VertexKind::Rigid => ObjectRows::Rigid,
-            VertexKind::Skinned => ObjectRows::Skinned,
+            VertexKind::Skinned | VertexKind::SkinnedBlendshaped => ObjectRows::Skinned,
         };
         let pass = if form.pixel {
             self.cx.passes.pass(translated, form.layout, form.state, object)
@@ -768,6 +795,8 @@ impl Builder<'_> {
             pass,
             facts: EntryFacts { sharing: need.sharing, animates: need.animates, variant: self.variant(spec), copies_frame: None, instanced: false },
             fixed: fixed_bytes(interface.block(BlockLifetime::Material), &fixed),
+            #[cfg(test)]
+            fixed_names: fixed.iter().map(|(member, _)| member.name.to_string()).collect(),
             animated: animated.into_boxed_slice(),
             draw: draw.into_boxed_slice(),
             textures: textures.into_boxed_slice(),
@@ -897,7 +926,7 @@ impl Builder<'_> {
             return Some(match of_the_place.map(|rows| &**rows) {
                 // An object's cube decides, which the material does not know.
                 None | Some([]) if self.cx.game == GameId::HaloReach => Known::Moves(ValueSource::Engine(constant), Need::INSTANCE),
-                None | Some([]) => Known::Still(Gen3Value::Floats((self.rules.environment_blend)(None))),
+                None | Some([]) => Known::Still(Gen3Value::Floats((self.rules.environment_blend)([None; 2], 1.0))),
                 Some([row]) => Known::Still(Gen3Value::Floats(*row)),
                 // One row for each cubemap of the place.
                 Some(_) => Known::Moves(ValueSource::Engine(constant), Need::INSTANCE),
@@ -997,7 +1026,7 @@ impl Builder<'_> {
             // A cluster's parts each have a number of their own.
             VertexKind::World if copy => Need { sharing: Sharing::Draw, animates: on_level },
             VertexKind::World => Need { sharing: Sharing::Stage, animates: on_level },
-            VertexKind::Rigid | VertexKind::Skinned => {
+            VertexKind::Rigid | VertexKind::Skinned | VertexKind::SkinnedBlendshaped => {
                 let sharing = if copy || named { Sharing::Object } else { Sharing::Stage };
                 Need::of_a_thing(sharing, on_object, on_level)
             }
@@ -1016,7 +1045,7 @@ impl Builder<'_> {
             && name == "depth_map"
             && bitmap.is_none_or(|bitmap| matches!(bitmap.bitmap, BitmapUse::Empty(_)));
         if soft_fade {
-            return self.role(spec, state, binding, ExternTexture::Depth, None, None);
+            return self.role(spec, state, binding, ExternTexture::SoftFadeDepth, None, None);
         }
         if let (Some(parameter), Some(bitmap)) = (parameter, bitmap) {
             let sampler = baked_sampler(bitmap.sampler, Some(self.cx.game), self.cx.anisotropy_level);
@@ -1048,6 +1077,11 @@ impl Builder<'_> {
         let camouflage = matches!(spec.state, StateRule::Camouflage | StateRule::CamouflageOpaque | StateRule::CamouflageDepth);
         match engine_role(name, binding.kind).filter(|_| origin != TextureOrigin::UserParameter) {
             Some(ExternTexture::SceneColor) if camouflage => self.role(spec, state, binding, ExternTexture::CamoSource, None, None),
+            // Halo 4's calm water names the slope only behind its `interaction`,
+            // which its technique passes as false.
+            Some(ExternTexture::RippleSlope) if matches!(spec.entry, gen3_entries::WATER | gen3_entries::WATER_DEPTH) => {
+                Slot::own(self.empty_picture(binding.kind, SamplerState::wrap()), false)
+            }
             Some(role) => self.role(spec, state, binding, role, None, None),
             None => Slot::own(self.empty_picture(binding.kind, SamplerState::wrap()), false),
         }
@@ -1089,8 +1123,11 @@ impl Builder<'_> {
         own_sampler: Option<SamplerState>,
     ) -> Slot {
         let kind = binding.kind;
-        // A bitmap that shows what is behind the surface keeps its sampler.
-        let screen_map = parameter.is_some_and(|parameter| self.extern_mode(&parameter.name) == Some(RenderMethodBitmapExternMode::Screen));
+        // A bitmap that shows what is behind the surface keeps its sampler, a
+        // material's whatever it shows (Halo 4 Sapien `0x140C279A0`).
+        let screen_map = parameter.is_some_and(|parameter| {
+            matches!(self.surface, Surface::Material(_)) || self.extern_mode(&parameter.name) == Some(RenderMethodBitmapExternMode::Screen)
+        });
         let sampler = own_sampler.filter(|_| screen_map).or_else(|| role_sampler(role)).or(own_sampler).unwrap_or(SamplerState::wrap());
         let black = || TextureTable::constant(kind, [0, 0, 0, 255], sampler);
         let null = || TextureTable::constant(kind, [0; 4], sampler);
@@ -1102,7 +1139,7 @@ impl Builder<'_> {
             ExternTexture::TableC78d78 => return self.table(r"rasterizer\c78d78", kind, sampler),
             // A pass that writes depth cannot read it, and an opaque surface
             // takes its fog from the screen pass.
-            ExternTexture::Depth | ExternTexture::FogTable => {
+            ExternTexture::Depth | ExternTexture::SoftFadeDepth | ExternTexture::FogTable => {
                 (self.empty_picture(kind, sampler), !state.depth_write && self.is_blended(spec))
             }
             ExternTexture::LightmapDirection | ExternTexture::LightmapIntensity | ExternTexture::LightmapAnalytic
@@ -1139,8 +1176,7 @@ impl Builder<'_> {
             | ExternTexture::CamoSource
             | ExternTexture::AnalyticGobo
             | ExternTexture::SunGel
-            | ExternTexture::CloudTexture
-            | ExternTexture::WetnessRipples => (self.empty_picture(kind, sampler), true),
+            | ExternTexture::CloudTexture => (self.empty_picture(kind, sampler), true),
         };
         Slot {
             plan: TextureSlotPlan::Extern(role, sampler),
@@ -1276,7 +1312,7 @@ pub(super) fn mask_unwritten_targets(state: &mut PassState, fragment: Option<&bl
                 }
             }
         }
-        Some(StageSource::Wgsl(_)) => {}
+        Some(StageSource::Compute(_) | StageSource::Wgsl(_)) => {}
         None => state.write_mask = [0; 4],
     }
 }
@@ -1369,9 +1405,11 @@ pub(super) fn engine_role(name: &str, kind: TextureKind) -> Option<ExternTexture
         _ if name.starts_with("psDepthSampler") => ExternTexture::Depth,
         "vs_atmosphere_fog_table" => ExternTexture::FogTable,
         _ if kind == TextureKind::D2 && name.ends_with("atm_fog_table") => ExternTexture::FogTable,
-        "tex_ripple_buffer_slope_height" | "ps_tex_ripple_buffer_slope_height" | "vs_tex_ripple_buffer_slope_height" => ExternTexture::RippleSlope,
+        "tex_ripple_buffer_slope_height" | "ps_tex_ripple_buffer_slope_height" | "vs_tex_ripple_buffer_slope_height"
+        | "tex_ripple_buffer_slope_height_ps" | "tex_ripple_buffer_slope_height_vs" => ExternTexture::RippleSlope,
         "analytical_gel" => ExternTexture::SunGel,
-        "k_ps_sampler_wet_rain_ripple" => ExternTexture::WetnessRipples,
+        // Only `calc_splash_slope_from_one_tile` samples it, which nothing calls.
+        "k_ps_sampler_wet_rain_ripple" => ExternTexture::Default(DefaultImage::Black),
         "k_vs_sampler_per_vertex_wetness" if kind == TextureKind::D2 => ExternTexture::VertexWetness,
         "lightprobe_texture_array" | "lightprobe_dir_and_bandwidth_ps" | "ps_bsp_lightprobe_dir_and_bandwidth" => ExternTexture::LightmapDirection,
         "lightprobe_hdr_color_ps" | "ps_bsp_lightprobe_hdr_color" => ExternTexture::LightmapIntensity,
@@ -1395,6 +1433,7 @@ pub(super) fn engine_role(name: &str, kind: TextureKind) -> Option<ExternTexture
 pub(super) fn role_sampler(role: ExternTexture) -> Option<SamplerState> {
     match role {
         ExternTexture::Depth
+        | ExternTexture::SoftFadeDepth
         | ExternTexture::Albedo
         | ExternTexture::Normal
         | ExternTexture::ShadowMask
@@ -1421,7 +1460,7 @@ pub(super) fn role_sampler(role: ExternTexture) -> Option<SamplerState> {
         | ExternTexture::TableDd0236
         | ExternTexture::TableC78d78 => Some(SamplerState::bilinear_clamp()),
         ExternTexture::LightmapDominant => Some(SamplerState { filter: Filter::Bilinear, ..SamplerState::wrap() }),
-        ExternTexture::DynamicCube0 | ExternTexture::DynamicCube1 | ExternTexture::WetnessRipples => {
+        ExternTexture::DynamicCube0 | ExternTexture::DynamicCube1 => {
             Some(SamplerState { filter: Filter::Trilinear, ..SamplerState::point_clamp() })
         }
         ExternTexture::ScopeCamera
@@ -1438,10 +1477,11 @@ pub(super) fn role_sampler(role: ExternTexture) -> Option<SamplerState> {
 /// clouds and a lamp's pattern move by the rows that go with them.
 fn follows_the_view(role: ExternTexture) -> bool {
     match role {
-        ExternTexture::ScopeCamera | ExternTexture::WetnessRipples | ExternTexture::VertexWetness => true,
+        ExternTexture::ScopeCamera | ExternTexture::VertexWetness => true,
         ExternTexture::SceneColor
         | ExternTexture::SceneCopy
         | ExternTexture::Depth
+        | ExternTexture::SoftFadeDepth
         | ExternTexture::Albedo
         | ExternTexture::Normal
         | ExternTexture::ShadowMask
@@ -1499,6 +1539,9 @@ fn share_states(interface: &WgpuInterface, slots: &mut [Slot]) {
         interface.textures.iter().zip(&*slots).map(|(binding, slot)| (binding.sampler_slot, sampler_of(&slot.plan), slot.real)).collect();
     for (slot, (shared, state, _)) in slots.iter_mut().zip(&own) {
         let members = || own.iter().filter(|(known, ..)| known == shared);
+        if members().nth(1).is_none() {
+            continue;
+        }
         let state = members().find(|(.., real)| *real).or_else(|| members().next()).map_or(*state, |(_, state, _)| *state);
         match &mut slot.plan {
             TextureSlotPlan::Own(texture) => texture.sampler = state,
@@ -1585,7 +1628,7 @@ impl Builder<'_> {
             match spec.vertex {
                 VertexKind::World if moving.follows_copy => Need { sharing: Sharing::Draw, animates: moving.on_level },
                 VertexKind::World => Need { sharing: Sharing::Stage, animates: moving.on_level },
-                VertexKind::Rigid | VertexKind::Skinned => {
+                VertexKind::Rigid | VertexKind::Skinned | VertexKind::SkinnedBlendshaped => {
                     let sharing = if moving.follows_object || moving.follows_copy { Sharing::Object } else { Sharing::Stage };
                     Need::of_a_thing(sharing, moving.on_object, moving.on_level)
                 }
@@ -1719,8 +1762,15 @@ impl Gen3Material {
             let rows = self.inputs.constants.iter().find(|(known, _)| *known == constant).map_or(&[][..], |(_, rows)| &**rows);
             let cubemap = draw.world.instance(draw.instance).cubemap;
             let row = cubemap.and_then(|cubemap| rows.get(usize::from(cubemap)).copied());
-            let of_object = || object_cubemap(draw).and_then(|(bsp, image)| draw.world.assets.cubes.choice(bsp, image));
-            writer.write(member, UniformValue::Vec4(row.unwrap_or_else(|| (self.rules.environment_blend)(of_object()))));
+            let of_object = || {
+                let cubemaps = object_cubemaps(draw).unwrap_or_default();
+                let choices = [cubemaps.current, cubemaps.last].map(|cubemap| {
+                    let (bsp, image) = cube_image(cubemap);
+                    draw.world.assets.cubes.choice(bsp, image)
+                });
+                (self.rules.environment_blend)(choices, cubemaps.blend)
+            };
+            writer.write(member, UniformValue::Vec4(row.unwrap_or_else(of_object)));
         } else if constant == EngineConstant::MaterialBlendConstant {
             writer.write(member, UniformValue::Vec4(blend_constant_in_view(plan.submit.blend, fog_is_on(draw))));
         } else if constant == EngineConstant::MaterialGenericParameters
@@ -1774,21 +1824,27 @@ impl Gen3Material {
     }
 }
 
-/// The object drawn and the image it has of its BSP's cubemap bitmap. `None`
-/// for level geometry, whose cubes are in the material's own pages.
-fn object_cubemap(draw: &DrawContext<'_>) -> Option<(BspIndex, Option<u16>)> {
-    let object = draw.world.instance(draw.instance).object?;
-    let cubemap = draw.world.objects.objects().get(object).and_then(|object| object.cubemap);
-    Some(cubemap.map_or((0, None), |cubemap| (cubemap.bsp, Some(cubemap.bitmap_index))))
+/// The cubemaps of the object drawn. `None` for level geometry, whose cubes are
+/// in the material's own pages.
+fn object_cubemaps(draw: &DrawContext<'_>) -> Option<ObjectCubemaps> {
+    draw.world.instance(draw.instance).object?;
+    Some(draw.world.object_of(draw.instance).map(|object| object.cubemaps).unwrap_or_default())
+}
+
+/// The image of its BSP's cubemap bitmap.
+fn cube_image(cubemap: Option<ObjectCubemap>) -> (BspIndex, Option<u16>) {
+    cubemap.map_or((0, None), |cubemap| (cubemap.bsp, Some(cubemap.bitmap_index)))
 }
 
 /// The cube an object reflects, as its BSP's scenario entry has it
 /// (`render_method_submit_dynamic_cubemap`).
 fn object_cube(role: ExternTexture, draw: &DrawContext<'_>) -> Option<MaterialTexture> {
-    if !matches!(role, ExternTexture::DynamicCube0 | ExternTexture::DynamicCube1) {
-        return None;
-    }
-    let (bsp, image) = object_cubemap(draw)?;
+    let of_role = match role {
+        ExternTexture::DynamicCube0 => |cubemaps: ObjectCubemaps| cubemaps.current,
+        ExternTexture::DynamicCube1 => |cubemaps: ObjectCubemaps| cubemaps.last,
+        _ => return None,
+    };
+    let (bsp, image) = cube_image(of_role(object_cubemaps(draw)?));
     draw.world.assets.cubes.texture(bsp, image).cloned()
 }
 

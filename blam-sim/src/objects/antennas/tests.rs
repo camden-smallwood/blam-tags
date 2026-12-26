@@ -68,9 +68,22 @@ fn reach_antenna(widths: [Option<f32>; 2]) -> AntennaDefinition {
         fade_pixels: 100.0,
         shader: None,
         classic: false,
+        chained: false,
         total_length: 0.4,
         constants: PhysicsConstants::of(GameId::HaloReach),
     }
+}
+
+/// Links that move on their own, as Halo 2's.
+pub(super) fn halo2_antenna() -> AntennaDefinition {
+    let mut antenna = reach_antenna([None, None]);
+    for vertex in &mut antenna.vertices {
+        vertex.offset = [0.0, 0.0, 0.2];
+    }
+    antenna.curve = None;
+    antenna.chained = true;
+    antenna.constants = PhysicsConstants::of(GameId::Halo2);
+    antenna
 }
 
 /// The same links with Halo 3's sizing: no `texel to world width scale`.
@@ -150,16 +163,19 @@ fn a_reach_antenna_bends_to_its_tip_and_skips_a_sprite_without_pixels() {
     assert_eq!(skipped[0].corners, resting[1].corners);
 }
 
-fn shown_run(definition: AntennaDefinition) -> AntennaRun {
-    let carried = Carried {
-        definition: Arc::new(definition),
-        at: MarkerAt { object: ObjectIndex(0), marker: None, node: 0, local: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0], follow: Follow::Node },
+pub(super) fn carried(definition: Arc<AntennaDefinition>, object: u32) -> Carried<AntennaDefinition> {
+    Carried {
+        definition,
+        at: MarkerAt { object: ObjectIndex(object), marker: None, node: 0, local: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0], follow: Follow::Node },
         scales: Scales { primary: FunctionName::NONE, secondary: FunctionName::NONE },
         change_color: None,
         source: CarriedSource::Widget { index: 0 },
         policy: AttachmentPolicy::default(),
-    };
-    let mut posed = PosedWidget::new(carried);
+    }
+}
+
+fn shown_run(definition: AntennaDefinition) -> AntennaRun {
+    let mut posed = PosedWidget::new(carried(Arc::new(definition), 0));
     posed.shown = true;
     AntennaRun { posed, chain: Default::default(), tip: None, sleep: Default::default(), points: Vec::new() }
 }

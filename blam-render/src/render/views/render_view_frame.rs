@@ -16,11 +16,13 @@ use blam_sim::render::camera_fx_settings::Measured;
 use blam_sim::render::render_view::{Mat4, View};
 use blam_sim::visibility::visibility_collection::CameraClusterState;
 
+use crate::rasterizer::rasterizer_occlusion_queries::FlareWatch;
 use crate::render::render::FrameStats;
 use crate::render::render_debug::OverlayInput;
 use crate::render::render_debug_label_occlusion::{LabelVisibility, ProbeRequest};
 use crate::render::render_debug_structure::DebugColor;
 use crate::render::render_frame_graph::GraphCaps;
+use crate::render::render_frame_ids::StageId;
 use crate::render::render_game_frame::ExposureRule;
 use crate::render::render_instance::InstanceTable;
 use crate::render::render_layer_filter::LevelLayers;
@@ -181,6 +183,14 @@ impl ViewState {
         *self = Self::new(self.id, self.owner, world);
     }
 
+    /// Take over what `pane` knows of the flares of its suns, for a picture of
+    /// one frame: it has none before it that could have counted them.
+    pub(crate) fn hold_suns_of(&mut self, pane: &Self) {
+        if let (Some(own), Some(known)) = (self.game.halo2_mut(), pane.game.halo2()) {
+            own.suns = known.suns.held();
+        }
+    }
+
     /// Let an idle or hidden pane release its all-clusters frame without
     /// building another view just to advance the warm-frame cache.
     pub fn retire_finished_warm_frame(&mut self) -> bool {
@@ -243,6 +253,20 @@ pub struct ViewFrame {
 }
 
 impl ViewFrame {
+    /// The flares whose counts the frame asks back. None where no stage counts,
+    /// as with the flares switched off.
+    pub(crate) fn flare_watches(&self) -> &[FlareWatch] {
+        match &self.game {
+            GameView::Halo2(view) if self.stages.stages.iter().any(|stage| stage.id == StageId::FlareCount) => &view.flares.flares.watches,
+            GameView::Halo1(_) | GameView::Halo2(_) | GameView::Halo3(_) | GameView::Reach(_) | GameView::Halo4(_) => &[],
+        }
+    }
+
+    /// Whether it was made before a count it goes by had come back.
+    pub(crate) fn waits_for_flares(&self) -> bool {
+        self.flare_watches().iter().any(|watch| !watch.known)
+    }
+
     /// How camouflaged `object` is, 0 to 1.
     pub fn camouflage(&self, object: &ObjectState) -> f32 {
         camouflage_shown(self.camouflaged, object)

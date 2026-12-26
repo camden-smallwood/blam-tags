@@ -10,29 +10,32 @@ use blam_sim::effects::light_volumes::{LightVolumeDefinition, VolumeFrame};
 use blam_sim::effects::particles::shader::SpriteShader;
 use blam_sim::effects::tracer_properties_halo4::{RANDOM_U_OFFSET, RANDOM_V_OFFSET};
 use blam_sim::effects::tracers_halo4::{TracerElement, TracerElementFrame, percentile_step};
+use blam_sim::game::game_rules::GameRules;
+use blam_sim::render::render_cameras::FirstPersonProjection;
+use blam_sim::render::render_view::View;
 use blam_tags::game::GameId;
-use blam_tags::math::real_math::{Aabb, Plane, SphereTest, length, minus, sphere_test, unit_or_unchanged};
-use blam_tags::render_method::AlphaBlendMode;
+use blam_tags::math::real_math::{Plane, SphereTest, minus, sphere_test, unit_or_unchanged};
 
-use crate::effects::effect_feed::{DefinitionId, EffectStage, carried_shown, kept_by_stored_pvs};
+use crate::effects::effect_feed::{DefinitionId, EffectStage, carried_shown, kept_by_stored_pvs, stage_with_effects};
 use crate::gpu_particle::light_volume_gpu_halo4::pack_profile_state;
 use crate::gpu_particle::particle_emitter_gpu_halo4::{
     EffectBatch, EffectRoute, NativeConstants, NativeEffect, billboard_indices, model_indices,
-    native_instance, owner_fade, part_seen, sort_key, storage_of,
+    native_instance, owner_shown, part_seen, sort_key, storage_of,
 };
 use crate::gpu_particle::tracer_gpu_halo4::pack_profile;
-use crate::gpu_particle::trail_material::TrailSource;
+use crate::gpu_particle::trail_material::{PROFILES, ProfileArena, ROWS, TrailSource, scalar, strip_rows, xyz};
 use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
+use crate::render::render_frame_ids::StageId;
+use crate::render::render_frame_slots::Halo4Slot;
 use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList};
 use crate::render::render_scene_sink::SceneSink;
+use crate::render::render_stages::{StageDesc, StageView, TargetRef, TargetSet};
+use crate::render::render_transparents::{TRANSPARENT_ENTRY, transparents_stage};
 use crate::render::views::game_views::Halo4Game;
 use crate::render::views::render_view_frame::GameView;
 use crate::render_methods::material_build::SurfaceInputs;
 use crate::render_methods::render_method_submit::StorageData;
 
-const PROFILES_PER_ROW: usize = 16;
-const ROWS: usize = 8;
-const PROFILES: usize = PROFILES_PER_ROW * ROWS;
 const STRIP_HEADER: usize = ROWS;
 
 #[derive(Clone)]
@@ -44,6 +47,43 @@ pub struct H4Trails {
 struct TrailDraw {
     instance: u32,
     route: EffectRoute,
+}
+
+/// The passes of a frame that draw strips.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StripPass {
+    Transparents,
+    Distortion,
+    FirstPerson,
+}
+
+impl StripPass {
+    /// Whether it draws an element that is or is not a distortion, of a system
+    /// that asks for the first-person pass or not (Halo 4 Sapien `0x1409BF380`
+    /// and `0x1409BF100`, Halo 2 Anniversary `0x1409BD920`). A distortion of a
+    /// system that asks is drawn by none.
+    fn draws(self, first_person: bool, distortion: bool) -> bool {
+        first_person == (self == Self::FirstPerson) && distortion == (self == Self::Distortion)
+    }
+}
+
+/// The transparents once more after the distortion, sorted among themselves,
+/// against the depth of the scene and through `own`'s projection. An object
+/// page looks through no game camera (`own` is `None`) and keeps its view's.
+fn first_person_stage(own: Option<View>, batch: Arc<EffectStage>) -> StageDesc {
+    let hdr = TargetSet { color: vec![TargetRef::Hdr], depth: Some(TargetRef::Depth), inputs: Vec::new() };
+    let mut stage = transparents_stage(StageId::FirstPersonEffects, hdr, TRANSPARENT_ENTRY);
+    stage.view = own.map(|view| Arc::new(StageView { view, visible: None, viewport: None }));
+    stage_with_effects(stage, batch)
+}
+
+/// The view of the first-person pass over a level.
+fn first_person_view(cx: &FrameContext<'_>) -> Option<View> {
+    if cx.input.studio.is_some() {
+        return None;
+    }
+    let game = cx.world.assets.game?;
+    Some(FirstPersonProjection::of(game)?.view(GameRules::of(Some(game)).camera, &cx.input.view))
 }
 
 /// Whether the view's stored PVS keeps a tracer. Every tracer belongs to an
@@ -104,7 +144,7 @@ impl H4Trails {
         self.looks.get(&(DefinitionId::of(shader), source)).map(|draw| draw.instance)
     }
 
-    fn gather(&self, cx: &FrameContext<'_>, distorting: bool) -> (EffectBatch, StorageData) {
+    fn gather(&self, cx: &FrameContext<'_>, pass: StripPass) -> (EffectBatch, StorageData) {
         let view = &cx.input.view;
         let frustum = view.frustum();
         let effects = &cx.sim.effects;
@@ -113,47 +153,44 @@ impl H4Trails {
         for part in effects.volumes.parts() {
             let LightVolumeDefinition::Later(definition) = &**part.definition else { continue };
             let Some(instance) = self.instance(&definition.shader, TrailSource::Volume) else { continue };
-            let fade = owner_fade(cx, part.now.object);
-            if definition.shader.distortion.is_some() != distorting || fade == 0.0 || sphere_test(&frustum, &part.bounds) == SphereTest::Outside || !part_seen(cx, &part) {
+            if !pass.draws(false, definition.shader.distortion.is_some()) || !owner_shown(cx, part.now.object) || sphere_test(&frustum, &part.bounds) == SphereTest::Outside || !part_seen(cx, &part) {
                 continue;
             }
-            let Some(mut frame) = effects.volumes.frame(part.key, view) else { continue };
+            let Some(frame) = effects.volumes.frame(part.key, view) else { continue };
             let profiles = frame.states.len().min(PROFILES);
             if profiles == 0 {
                 continue;
             }
-            let base_row = arena.append(frame.states.iter_mut().take(profiles).map(|state| {
-                fade_profile(definition.shader.blend, fade, &mut state.color);
-                pack_profile_state(state)
-            }));
+            #[cfg(test)]
+            crate::harness::drawn_parts::note(crate::harness::drawn_parts::DrawnKind::Volume, part.key);
+            let base_row = arena.append(frame.states.iter().take(profiles).map(pack_profile_state));
             let rows = volume_rows(base_row, &frame);
             let sort = sort_key(view, definition.shader.sort_layer, definition.sort.offset(), frame.origin);
             batch.add(instance, sort, part.now.object, rows, billboard_indices(profiles as u32));
         }
         for part in effects.tracers.parts() {
             let source = tracer_source(part.definition.point_to_point);
-            let fade = owner_fade(cx, part.now.object);
-            if fade == 0.0 || !carried_shown(cx.input, cx.world.objects, part.now.object) || !tracer_in_pvs(cx.game, &part) {
+            if !owner_shown(cx, part.now.object) || !carried_shown(cx.input, cx.world.objects, part.now.object) || !tracer_in_pvs(cx.game, &part) {
                 continue;
             }
-            // The running part's marker is not a bound on a connected beam or
-            // on profiles already left behind it. Cull from the live span.
             let Some(frame) = effects.tracers.frame(part.key, view) else { continue };
             for element in &frame.elements {
                 let Some(definition) = part.definition.tracers.get(usize::from(element.element)) else { continue };
                 let Some(instance) = self.instance(&definition.shader, source) else { continue };
-                if definition.shader.distortion.is_some() != distorting {
+                if !pass.draws(part.definition.first_person_pass, definition.shader.distortion.is_some()) {
                     continue;
                 }
                 let capacity = definition.most_profiles.clamp(0, PROFILES as i32) as usize;
-                if !tracer_seen(&frustum, element, capacity) {
+                if !tracer_seen(&frustum, element) {
                     continue;
                 }
-                let (profiles, padding) = tracer_profiles(element, capacity, fade, source, definition.shader.blend);
+                let (profiles, padding) = tracer_profiles(element, capacity, source);
                 let count = profiles.len().saturating_sub(usize::from(padding));
                 if count < 2 || definition.strips() == 0 {
                     continue;
                 }
+                #[cfg(test)]
+                crate::harness::drawn_parts::note(crate::harness::drawn_parts::DrawnKind::Tracer, part.key);
                 let first = profile_place(&profiles[0]);
                 let last = profile_place(&profiles[count - 1]);
                 let origin = [part.now.frame[9], part.now.frame[10], part.now.frame[11]];
@@ -169,7 +206,7 @@ impl H4Trails {
 
     /// Appended to the one distortion map before its copy and apply.
     pub(crate) fn distortion(&self, cx: &FrameContext<'_>) -> Option<Arc<EffectStage>> {
-        let (batch, storage) = self.gather(cx, true);
+        let (batch, storage) = self.gather(cx, StripPass::Distortion);
         batch.stage(cx, storage)
     }
 
@@ -204,8 +241,12 @@ impl LayerOutput for H4Trails {
 
 impl FrameFeature<Halo4Game> for H4Trails {
     fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo4Game>) {
-        let (batch, storage) = self.gather(cx, false);
+        let (batch, storage) = self.gather(cx, StripPass::Transparents);
         batch.push(cx, out, EffectRoute::Sorted, storage);
+        let (batch, storage) = self.gather(cx, StripPass::FirstPerson);
+        if let Some(batch) = batch.stage(cx, storage) {
+            out.push(Halo4Slot::FirstPersonEffects, first_person_stage(first_person_view(cx), batch));
+        }
     }
 
     fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo4Game>) {
@@ -214,26 +255,6 @@ impl FrameFeature<Halo4Game> for H4Trails {
         }
     }
 }
-
-#[derive(Default)]
-struct ProfileArena {
-    words: Vec<u32>,
-}
-
-impl ProfileArena {
-    /// The kit's `ProfileIndexToBufferIndex` uses rows of sixteen profiles.
-    /// Both native profile strides may index the same storage binding.
-    fn append<const WORDS: usize>(&mut self, records: impl IntoIterator<Item = [u32; WORDS]>) -> u32 {
-        let row_words = PROFILES_PER_ROW * WORDS;
-        let row = self.words.len().div_ceil(row_words);
-        self.words.resize(row * row_words, 0);
-        self.words.extend(records.into_iter().flatten());
-        row as u32
-    }
-}
-
-fn scalar(value: f32) -> [f32; 4] { [value, 0.0, 0.0, 0.0] }
-fn xyz([x, y, z]: [f32; 3]) -> [f32; 4] { [x, y, z, 0.0] }
 
 fn constants_for(strip: &str, overall: &str, members: &[&str], inputs: usize) -> NativeConstants {
     let mut constants = NativeConstants::empty();
@@ -250,10 +271,6 @@ fn constants_for(strip: &str, overall: &str, members: &[&str], inputs: usize) ->
     constants
 }
 
-fn rows_at(base: u32) -> Vec<[f32; 4]> {
-    (0..ROWS).map(|row| scalar((base + row as u32) as f32)).collect()
-}
-
 fn volume_constants() -> NativeConstants {
     constants_for("vs_lightVolumeStrip", "vs_lightVolumeOverallState", &[
         "appearanceFlags", "brightnessRatio", "offset", "numProfiles", "profileDistance", "profileLength", "origin", "direction",
@@ -261,7 +278,7 @@ fn volume_constants() -> NativeConstants {
 }
 
 fn volume_rows(base: u32, frame: &VolumeFrame) -> Vec<[f32; 4]> {
-    let mut rows = rows_at(base);
+    let mut rows: Vec<_> = strip_rows(base).collect();
     rows.extend([
         scalar(frame.appearance), scalar(frame.brightness_ratio), scalar(frame.offset), scalar(frame.profiles), scalar(frame.distance),
         scalar(frame.side_length), xyz(frame.origin), xyz(frame.direction),
@@ -285,7 +302,7 @@ fn tracer_rows(base: u32, profiles: usize, tracer: &TracerElement, frame: &Trace
     let [scroll_u, scroll_v] = tracer.uv_scroll;
     let [seed_u, seed_v] = frame.state.tracer_seeds;
     let random = |flag, seed| if tracer.appearance & flag != 0 { seed } else { 0.0 };
-    let mut rows = rows_at(base);
+    let mut rows: Vec<_> = strip_rows(base).collect();
     rows.extend([
         scalar(tracer.shape.shader_index()), scalar(tracer.ngon_sides as f32), scalar(tracer.appearance as f32), scalar(profiles as f32),
         scalar(percentile_step(frame.state.length, tracer.density.scalar(&frame.state))), scalar(frame.state.length), scalar(tracer.offset.scalar(&frame.state)),
@@ -302,33 +319,14 @@ fn profile_place(state: &[u32; 16]) -> [f32; 3] {
     [state[0], state[1], state[2]].map(f32::from_bits)
 }
 
-fn tracer_seen(planes: &[Plane], frame: &TracerElementFrame, capacity: usize) -> bool {
-    let mut live = frame.rows.iter().flatten().take(capacity)
-        .filter(|state| state.age < 1.0 && state.position.iter().all(|axis| axis.is_finite()));
-    let Some(first) = live.next() else { return false };
-    let mut bounds = Aabb { min: first.position, max: first.position };
-    let extent = |state: &blam_sim::effects::tracers_halo4::ProfileState| {
-        state.size.abs() * std::f32::consts::FRAC_1_SQRT_2 + length([state.offset[0], state.offset[1], 0.0])
-    };
-    let mut margin = extent(first);
-    for state in live {
-        margin = margin.max(extent(state));
-        for axis in 0..3 {
-            bounds.min[axis] = bounds.min[axis].min(state.position[axis]);
-            bounds.max[axis] = bounds.max[axis].max(state.position[axis]);
-        }
-    }
-    let mut sphere = bounds.sphere();
-    sphere.radius += margin;
-    sphere_test(planes, &sphere) != SphereTest::Outside
+/// The six planes against the tracer's own sphere, and no more (Halo 4 Sapien
+/// 0x1409BF100, Halo 2 Anniversary 0x1409BD6A0).
+fn tracer_seen(planes: &[Plane], frame: &TracerElementFrame) -> bool {
+    sphere_test(planes, &frame.bounds) != SphereTest::Outside
 }
 
-fn tracer_profiles(frame: &TracerElementFrame, capacity: usize, fade: f32, source: TrailSource, blend: AlphaBlendMode) -> (Vec<[u32; 16]>, bool) {
-    let mut profiles: Vec<_> = frame.rows.iter().flatten().take(capacity).map(|state| {
-        let mut state = *state;
-        fade_profile(blend, fade, &mut state.color);
-        pack_profile(&state)
-    }).collect();
+fn tracer_profiles(frame: &TracerElementFrame, capacity: usize, source: TrailSource) -> (Vec<[u32; 16]>, bool) {
+    let mut profiles: Vec<_> = frame.rows.iter().flatten().take(capacity).map(pack_profile).collect();
     let mut padding = false;
     if source == TrailSource::Trail && profiles.len() < capacity
         && let [.., before, last] = profiles.as_slice()
@@ -346,17 +344,6 @@ fn tracer_profiles(frame: &TracerElementFrame, capacity: usize, fade: f32, sourc
     (profiles, padding)
 }
 
-fn fade_profile(blend: AlphaBlendMode, fade: f32, color: &mut [f32; 4]) {
-    // fx_functions.fxh leaves additive RGB unpremultiplied; that blend
-    // equation does not use the profile's alpha.
-    color[3] *= fade;
-    if matches!(blend, AlphaBlendMode::Additive | AlphaBlendMode::AlphaBlendAdditiveTransparent) {
-        for channel in &mut color[..3] {
-            *channel *= fade;
-        }
-    }
-}
-
 fn tracer_indices(strips: u32, profiles: u32, padding: bool) -> impl Iterator<Item = u32> {
     let visible_vertices = 2 * profiles;
     let shader_stride = visible_vertices + 2 * u32::from(padding);
@@ -367,6 +354,36 @@ fn tracer_indices(strips: u32, profiles: u32, padding: bool) -> impl Iterator<It
 mod tests {
     use super::*;
     use blam_sim::effects::tracers_halo4::ProfileState;
+    use blam_tags::math::real_math::BoundingSphere;
+    use blam_tags::render_method::AlphaBlendMode;
+
+    /// A system flagged for the first-person pass leaves the transparents for
+    /// that pass, and its distortions are drawn nowhere (Halo 4 Sapien
+    /// `0x1409BF380`, `0x1409BF100`).
+    #[test]
+    fn a_first_person_tracer_is_drawn_after_the_distortion_alone() {
+        use crate::effects::effect_feed::EffectViewTerms;
+        use crate::gpu_particle::particle_emitter_gpu_halo4::storage_of;
+        use crate::render::render_stages::{DrawOrder, StageKind};
+        use StripPass::{Distortion, FirstPerson, Transparents};
+        let drawn = |first_person, distortion| {
+            [Transparents, Distortion, FirstPerson].map(|pass| pass.draws(first_person, distortion))
+        };
+        assert_eq!(drawn(false, false), [true, false, false]);
+        assert_eq!(drawn(false, true), [false, true, false]);
+        assert_eq!(drawn(true, false), [false, false, true]);
+        assert_eq!(drawn(true, true), [false; 3]);
+
+        let batch = || Arc::new(EffectStage::new(Vec::new(), Vec::new(), storage_of(&[0u32; 4]), Arc::new(EffectViewTerms::default())));
+        let own = View { fov_scale: 0.5, ..View::default() };
+        let stage = first_person_stage(Some(own), batch());
+        assert_eq!((stage.id, stage.targets.depth, stage.depth_read_only), (StageId::FirstPersonEffects, Some(TargetRef::Depth), true));
+        assert_eq!(stage.targets.color, [TargetRef::Hdr]);
+        assert_eq!(stage.view.as_ref().map(|view| view.view), Some(own));
+        let StageKind::Draw(draw) = &stage.kind else { panic!("a draw stage") };
+        assert_eq!((draw.order, draw.effects.len()), (DrawOrder::BackToFront, 1));
+        assert!(first_person_stage(None, batch()).view.is_none(), "an object page keeps its view");
+    }
 
     /// A tracer goes with its hidden effect, looping or not, as the light
     /// volumes do (Halo 4 Sapien 0x14065309F, 0x1409BEB7A; Halo 2 Anniversary
@@ -377,7 +394,6 @@ mod tests {
         use blam_sim::effects::effect_world::{CarriedNow, PartKey, PartLocation};
         use blam_sim::objects::object_functions::{FunctionValue, FunctionsAt};
         use blam_sim::structures::structure_bsp_constants::ClusterReference;
-        use blam_tags::math::real_math::BoundingSphere;
         use crate::render::views::game_views::Halo4View;
         let cluster = |cluster| ClusterReference { bsp: 0, cluster };
         let definition = Arc::new(());
@@ -408,14 +424,19 @@ mod tests {
         assert!(tracer_in_pvs(&bare, &part(PartLocation::Cluster(cluster(2)), false)), "no stored row");
     }
 
+    /// A tracer is seen by the sphere round its location, wherever its profiles
+    /// stand: one whose profiles have all left the view still draws, and one that
+    /// its offset carries into the view does not.
     #[test]
-    fn mixed_width_profiles_keep_their_own_shader_row_address() {
-        let mut arena = ProfileArena::default();
-        assert_eq!(arena.append([[17u32; 8]]), 0);
-        assert_eq!(arena.append([[29u32; 16]]), 1);
-        assert_eq!(arena.append([[41u32; 8]]), 3);
-        assert_eq!(arena.words[16 * 16], 29);
-        assert_eq!(arena.words[3 * 16 * 8], 41);
+    fn a_tracer_is_seen_by_the_sphere_round_its_location() {
+        let planes = [[1.0, 0.0, 0.0, 0.0]]; // outside where x > 0
+        let frame = |x, radius, at| TracerElementFrame {
+            element: 0, state: Default::default(), since: 0.0, live: true,
+            bounds: BoundingSphere { center: [x, 0.0, 0.0], radius },
+            rows: vec![vec![ProfileState { position: [at, 0.0, 0.0], ..ProfileState::default() }; 2]],
+        };
+        assert!(tracer_seen(&planes, &frame(3.0, 4.0, 3.0)), "the sphere reaches in");
+        assert!(!tracer_seen(&planes, &frame(3.0, 2.0, -1.0)), "the sphere stays out");
     }
 
     #[test]
@@ -435,15 +456,15 @@ mod tests {
     #[test]
     fn the_last_live_vertex_reads_a_terminal_tangent_without_drawing_the_dead_profile() {
         let state = |x| ProfileState { position: [x, 0.0, 0.0], color: [1.0; 4], initial_alpha: 1.0, ..ProfileState::default() };
-        let frame = TracerElementFrame { element: 0, state: Default::default(), since: 0.0, live: true, rows: vec![vec![state(2.0), state(5.0)]] };
-        let (profiles, padding) = tracer_profiles(&frame, PROFILES, 0.5, TrailSource::Trail, AlphaBlendMode::AlphaBlend);
+        let frame = TracerElementFrame { element: 0, state: Default::default(), since: 0.0, live: true, bounds: BoundingSphere::default(), rows: vec![vec![state(2.0), state(5.0)]] };
+        let (profiles, padding) = tracer_profiles(&frame, PROFILES, TrailSource::Trail);
         assert!(padding);
         assert_eq!(profile_place(&profiles[2]), [8.0, 0.0, 0.0]);
         assert_eq!(profiles[2][3], 1.0f32.to_bits());
-        assert_eq!(profiles[1][13] >> 24, 127);
+        assert_eq!(profiles[1][13] >> 24, 255);
         let indices: Vec<_> = tracer_indices(2, 2, padding).collect();
         assert_eq!(indices, [0, 1, 2, 1, 2, 3, 6, 7, 8, 7, 8, 9]);
-        assert!(!tracer_profiles(&frame, PROFILES, 1.0, TrailSource::PointToPoint, AlphaBlendMode::AlphaBlend).1);
+        assert!(!tracer_profiles(&frame, PROFILES, TrailSource::PointToPoint).1);
     }
 
     fn fixed_tracer_property(value: f32) -> blam_sim::effects::tracer_properties_halo4::TracerProperty {
@@ -500,7 +521,7 @@ mod tests {
             shader: Arc::new(SpriteShader::plain(AlphaBlendMode::AlphaBlend)),
         };
         let state = TracerState { length: 4.0, speed: 7.0, system_age: 1.5, effect_a: 0.25, ..TracerState::default() };
-        let frame = TracerElementFrame { element: 0, state, since: 0.75, live: true, rows: Vec::new() };
+        let frame = TracerElementFrame { element: 0, state, since: 0.75, live: true, bounds: BoundingSphere::default(), rows: Vec::new() };
         let constants = tracer_constants();
         let row_of = |name: &str| {
             let (_, rows) = constants.draw.iter().find(|(known, _)| known == name).unwrap_or_else(|| panic!("{name}"));

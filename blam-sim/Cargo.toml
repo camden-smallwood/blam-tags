@@ -25,7 +25,7 @@ test-support = ["blam-tags/test-kits"]
 iostore = ["blam-tags/iostore"]
 
 [dev-dependencies]
-blam-shade = { path = "../blam-shade", features = ["naga"] }
+blam-shade = { path = "../blam-shade", features = ["naga-check"] }
 # Kit gating (`test_kits::kit_tags`) for the kit tests.
 blam-tags = { path = "../blam-tags", features = ["test-kits"] }
 

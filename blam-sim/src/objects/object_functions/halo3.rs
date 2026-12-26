@@ -106,6 +106,7 @@ impl Exporters {
             }
             ObjectType::Creature => parts.push(CREATURE_REST),
             ObjectType::Machine | ObjectType::Control | ObjectType::Terminal => parts.push(DEVICE_REST),
+            ObjectType::Dispenser => parts.extend([DEVICE_REST, DISPENSER_EXTRA]),
             ObjectType::Scenery
             | ObjectType::SoundScenery
             | ObjectType::Crate
@@ -113,7 +114,6 @@ impl Exporters {
             | ObjectType::EffectScenery
             | ObjectType::LightFixture
             | ObjectType::ArgDevice
-            | ObjectType::Dispenser
             | ObjectType::Spawner
             | ObjectType::Garbage
             | ObjectType::Projectile
@@ -124,7 +124,7 @@ impl Exporters {
 
     /// Every name some type of the game exports, by number.
     fn known(self) -> &'static [FunctionName] {
-        const KINDS: [ObjectType; 12] = [
+        const KINDS: [ObjectType; 13] = [
             ObjectType::Biped,
             ObjectType::Vehicle,
             ObjectType::Weapon,
@@ -133,6 +133,7 @@ impl Exporters {
             ObjectType::Machine,
             ObjectType::Control,
             ObjectType::Terminal,
+            ObjectType::Dispenser,
             ObjectType::Creature,
             ObjectType::Giant,
             ObjectType::LightFixture,
@@ -538,6 +539,11 @@ const DEVICE_REST: ExportTable = &[
     ("loop", 1.0),
 ];
 
+/// What the device part adds for a dispenser (Halo 4 Sapien `0x1412BBD00`,
+/// H2A `0x1412BA6D0`): its cooldown, which starts as it is made, and whether
+/// that is over ([`FunctionInputs::set_cooldown`]).
+const DISPENSER_EXTRA: ExportTable = &[("cooldown", 0.0), ("ready", 0.0)];
+
 /// `creature_compute_function_value` (Ares `creatures/creatures.cpp:323`).
 const CREATURE_REST: ExportTable = &[("shooting", 0.0)];
 
@@ -647,6 +653,9 @@ impl TypeExports {
         }
         if let Some(timeout) = facts.mine_timeout.filter(|_| kind == ObjectType::Equipment) {
             rest.push((FunctionName::DEATH, mine_death(timeout, STILL_TIME)));
+        }
+        if game == GameId::Halo2Amp && kind.is_device() {
+            rest.push((FunctionName::POSITION_WITH_DIRECTION, 0.0));
         }
         // Stable, so the first part's stays the first of a name.
         rest.sort_by_key(|(name, _)| name.number());
@@ -987,7 +996,7 @@ mod tests {
     #[test]
     fn a_placement_gives_its_variant_device_and_random_constant() {
         use crate::devices::devices::DeviceRest;
-        let device = Some(DeviceRest { position: 1.0, power: 0.0, reversed: false });
+        let device = Some(DeviceRest { position: 1.0, power: 0.0, reversed: false, machine: None });
         let at = |object: u32, variant, device| FunctionInputs::at_rest(ObjectIndex(object), ObjectType::Machine, PlacedState::default(), variant, device, GameId::Halo3);
         let inputs = at(5, Some((1, 2)), device);
         let exports = test_exports(GameId::Halo3, ObjectType::Machine, 0);
@@ -996,8 +1005,21 @@ mod tests {
         assert_eq!(read(&exports, "locked", &inputs), Some(1.0), "unpowered");
         assert_eq!(read(&exports, "loop", &inputs), Some(0.0), "open past 0.9");
         let random = inputs.get(FunctionName::RANDOM_CONSTANT).expect("its random constant");
-        assert_eq!(random, ((1_664_525u32.wrapping_mul(5).wrapping_add(1_013_904_223)) >> 16) as f32 / 65_535.0);
+        assert_eq!(random, ((1_664_525u32.wrapping_mul(ObjectIndex(5).handle()).wrapping_add(1_013_904_223)) >> 16) as f32 / 65_535.0);
         assert_ne!(Some(random), at(6, None, None).get(FunctionName::RANDOM_CONSTANT));
+    }
+
+    /// A dispenser is a device with a cooldown, in the games that have one.
+    /// Only Halo 2 Anniversary's devices tell their direction.
+    #[test]
+    fn a_dispenser_exports_its_device_part_and_its_cooldown() {
+        let claims = |game, kind, name| test_exports(game, kind, 0).claims(FunctionName::of(name));
+        for name in ["position", "power", "locked", "cooldown", "ready"] {
+            assert!(claims(GameId::Halo4, ObjectType::Dispenser, name), "{name}");
+        }
+        assert!(!claims(GameId::Halo4, ObjectType::Machine, "cooldown"));
+        assert!(claims(GameId::Halo2Amp, ObjectType::Machine, "position_with_direction"));
+        assert!(!claims(GameId::Halo4, ObjectType::Machine, "position_with_direction"));
     }
 
     /// Reach's and Halo 4's object parts claim their own names: both claim

@@ -33,6 +33,9 @@ mod level_features;
 #[path = "render_level_light_tests.rs"]
 mod level_lights;
 
+#[path = "render_level_offscreen_tests.rs"]
+mod level_offscreen;
+
 const SIZE: [u32; 2] = [640, 360];
 const LSB: f32 = 1.0 / 255.0;
 const RIVERWORLD: &str = r"levels\multi\riverworld\riverworld";
@@ -285,6 +288,32 @@ fn a_halo3_camouflaged_object_is_one_element_of_the_see_through_sort() {
         assert!(ids.contains(&StageId::Camo), "{game}: {ids:?}");
         let parts = lists[0].parts.as_ref().expect("the object's own parts are left out of the list");
         assert!(!parts.0.is_empty() && parts.0.iter().all(|(_, parts)| parts.is_empty()));
+    }
+}
+
+/// Halo 4 and Halo 2 Anniversary sort a camouflaged object as one element at its
+/// middle (Halo 4 Sapien `0x140C9BFA0`), and each copies the picture as it is at
+/// its turn.
+#[test]
+fn a_halo4_camouflaged_object_is_one_element_of_the_see_through_sort() {
+    for (game, path) in [(GameId::Halo4, r"objects\vehicles\human\storm_warthog\storm_warthog"), (GameId::Halo2Amp, r"objects\vehicles\h2a_warthog\h2a_warthog")] {
+        let Some(mut shot) = WorldShot::object(game, (b"vehi", path)) else { continue };
+        let picture = over_backdrop(&mut shot, Backdrop::Theme([0.4; 3]), true, "camo-sort");
+        let stages = &picture.frame.stages.stages;
+        assert!(!stages.iter().any(|stage| stage.id == StageId::Camo), "{game}: the camouflage is a stage of its own");
+        let lists: Vec<_> = stages
+            .iter()
+            .filter_map(|stage| match &stage.kind {
+                StageKind::Draw(draw) if stage.id == StageId::Transparents && !draw.sorted_groups.is_empty() => Some(draw),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lists.len(), 1, "{game}");
+        for group in lists[0].sorted_groups.iter() {
+            let ids: Vec<StageId> = group.stages.iter().map(|stage| stage.id).collect();
+            assert_eq!(ids.first(), Some(&StageId::BehindCopy), "{game}: {ids:?}");
+            assert!(ids.contains(&StageId::Camo), "{game}: {ids:?}");
+        }
     }
 }
 
@@ -692,6 +721,7 @@ fn sanctuary_imposters_and_patchy_fog_keep_their_color() {
 
 #[test]
 fn jungle_water_rings_use_their_placements_light_without_tint_flags() {
+    use blam_sim::effects::particles::look::ParticleLighting;
     use blam_sim::objects::object_states::ObjectLight;
 
     let game = GameId::Halo3;
@@ -705,7 +735,7 @@ fn jungle_water_rings_use_their_placements_light_without_tint_flags() {
     let mut seen = [false; 2];
     for part in particles.parts() {
         let look = &part.definition.look;
-        if look.tint_from_lightmap || look.tint_from_diffuse || !look.shader.lit_pixels {
+        if look.tint_from_lightmap || look.tint_from_diffuse || look.shader.lighting != ParticleLighting::PerPixel {
             continue;
         }
         let mut live = Vec::new();
@@ -981,7 +1011,7 @@ fn m10_rolling_instance_queries_retest_hidden_geometry() {
         match state {
             FrameState::Whole => {
                 assert!(stats.pipelines_failed == 0, "m10: {:?}", stats.errors);
-                assert!(store.submit(gpu, &pool, encoders).expect("m10: frame submission"));
+                store.submit(gpu, &pool, encoders).expect("m10: frame submission");
                 let pixels = read_back_rgba8(gpu, &output.ldr);
                 assert_close(&control.ldr, &pixels, LSB, 0);
                 let rejected = frame.visible.set.instances.iter().filter(|(slot, _)| !store.history.keep(*slot, false)).count();
@@ -1416,4 +1446,340 @@ fn guardians_multilayer_hologram_is_lit() {
     let light = |texel: &[f32; 4]| texel[0] + texel[1] + texel[2];
     let lit = with.as_chunks::<4>().0.iter().zip(without.as_chunks::<4>().0).filter(|(a, b)| light(a) > light(b) + 0.01).count();
     assert!(lit > 5_000, "the hologram lights {lit} pixels of {}", SIZE[0] * SIZE[1]);
+}
+
+/// The water of Old Mombasa's beach blends by the picture's alpha, which the
+/// planar fog under it takes from the sea floor.
+#[test]
+fn old_mombasas_planar_fog_lets_its_water_cover_the_sea_floor() {
+    let scenario = r"scenarios\solo\03a_oldmombasa\03a_oldmombasa";
+    let Some(mut shot) = WorldShot::level(GameId::Halo2, scenario, Some(BspSelection::SingleBsp(1))) else { return };
+    let input = shot.input(view_at(GameId::Halo2, [-459.38, -545.05, -4.01], 0.8, -0.2, SIZE));
+    let whole = draw(&mut shot, &input, "beach");
+    // The sea in the middle of the picture, whose rows run up.
+    let sea = |picture: &Picture| {
+        let row = SIZE[0] as usize * 4;
+        let start = SIZE[1] as usize * 6 / 10 * row + row / 2;
+        picture.ldr[start..start + 100 * 4].as_chunks::<4>().0.to_vec()
+    };
+    let without = |shot: &mut WorldShot, ids: &[StageId]| shot.draw_changed(&input, |frame| frame.stages.stages.retain(|stage| !ids.contains(&stage.id)));
+    let under = without(&mut shot, &[StageId::Water, StageId::WaterEdgeBlend, StageId::Transparents]);
+    let dry = without(&mut shot, &[StageId::Water]);
+    assert!(sea(&under).iter().all(|&[.., alpha]| alpha < 32), "the fog leaves the sea floor's alpha: {:?}", sea(&under)[0]);
+    let changed = sea(&whole).iter().zip(sea(&dry)).filter(|(wet, dry)| (0..3).any(|at| wet[at].abs_diff(dry[at]) > 8)).count();
+    assert!(changed > 50, "the water changes {changed} of 100 pixels of the sea");
+}
+
+/// The shore's layer begins with a clear of the picture's alpha, so beyond its
+/// mesh the water covers the sea floor whole and no edge shows.
+#[test]
+fn old_mombasas_water_is_whole_beyond_the_shores_mesh() {
+    let scenario = r"scenarios\solo\03a_oldmombasa\03a_oldmombasa";
+    let Some(mut shot) = WorldShot::level(GameId::Halo2, scenario, Some(BspSelection::SingleBsp(1))) else { return };
+    let input = shot.input(view_at(GameId::Halo2, [-450.38, -576.18, -5.17], 1.25, -0.25, SIZE));
+    let shore = shot.draw_changed(&input, |frame| {
+        let stages = &mut frame.stages.stages;
+        let last = stages.iter().rposition(|stage| stage.id == StageId::WaterEdgeBlend).expect("the shore");
+        stages.truncate(last + 1);
+    });
+    // A row low in the picture: the shore's mesh at its left, the open sea at
+    // its right.
+    let alpha = |x: u32| shore.ldr[(SIZE[1] / 5 * SIZE[0] + x) as usize * 4 + 3];
+    assert!((0..SIZE[0] / 2).any(|x| alpha(x) > 128), "the shore writes its alpha");
+    let sea: Vec<u8> = (SIZE[0] * 3 / 4..SIZE[0]).map(alpha).collect();
+    assert!(sea.iter().all(|&alpha| alpha == 0), "the sea keeps {:?}", sea.iter().max());
+}
+
+/// Some rows of sky show below the water's far edge. The grid's shader reads
+/// the picture behind it by a place divided at each vertex, which over the
+/// grid's last, longest row falls below them, so the water has none of the sky
+/// in it (Sapien: a spread of 4 from the first row; 16 with the `dx9` code).
+#[test]
+fn zanzibars_water_has_no_sky_in_it_at_the_horizon() {
+    let Some(mut shot) = WorldShot::level(GameId::Halo2, r"scenarios\multi\zanzibar\zanzibar", None) else { return };
+    let size = [1624, 1023];
+    let input = shot.input(view_at(GameId::Halo2, [17.73, 28.49, 2.04], 2.46, -0.105, size));
+    let picture = draw(&mut shot, &input, "horizon");
+    // Rows from the top, over the open sea.
+    let row = |y: u32| {
+        let light = (size[0] * 11 / 20..size[0] * 19 / 20).map(|x| {
+            let at = ((size[1] - 1 - y) * size[0] + x) as usize * 4;
+            picture.ldr[at..at + 3].iter().map(|&value| f32::from(value)).sum::<f32>() / 3.0
+        });
+        let light: Vec<f32> = light.collect();
+        let mean = light.iter().sum::<f32>() / light.len() as f32;
+        (mean, (light.iter().map(|value| (value - mean).powi(2)).sum::<f32>() / light.len() as f32).sqrt())
+    };
+    let edge = (size[1] / 5..size[1] * 3 / 5).max_by(|&a, &b| {
+        let step = |y: u32| (row(y).0 - row(y + 2).0).abs();
+        step(a).total_cmp(&step(b))
+    });
+    let edge = edge.expect("the picture has rows");
+    let rows: Vec<(f32, f32)> = (2..14).map(|below| row(edge + below)).collect();
+    assert!(row(edge - 2).0 - rows[0].0 > 20.0, "the edge at {edge}: {rows:?}");
+    assert!(rows.iter().all(|&(_, spread)| spread < 6.0), "sky in the water below {edge}: {rows:?}");
+}
+
+/// Every group of this level's decorators stores cluster 0, which the beach
+/// does not see: the engine gathers them by the octree's leaves alone. The
+/// weeds on this beach are floating decals, laid where their rays meet it.
+#[test]
+fn old_mombasas_beach_has_its_decorators() {
+    use crate::render::render_instance::DrawableTags;
+    use crate::render::render_stages::StageKind;
+    let scenario = r"scenarios\solo\03a_oldmombasa\03a_oldmombasa";
+    let Some(mut shot) = WorldShot::level(GameId::Halo2, scenario, Some(BspSelection::SingleBsp(1))) else { return };
+    let input = shot.input(view_at(GameId::Halo2, [-450.38, -576.18, -5.17], 1.7, -0.4, SIZE));
+    let whole = draw(&mut shot, &input, "beach");
+    let bare = shot.draw_changed(&input, |frame| {
+        frame.stages.stages.retain(|stage| !matches!(&stage.kind, StageKind::Draw(draw) if draw.select.tags == DrawableTags::DECORATOR));
+    });
+    let differing = compare(&whole.ldr, &bare.ldr, 4.0 / 255.0).differing;
+    assert!(differing > 100, "the decorators change {differing} pixels");
+}
+
+/// New Mombasa's skyline stands before its glowing dome, in the sky and in the
+/// water that mirrors it: the sky's parts draw in the model's order. Behind
+/// them, the dome's added light washes the towers out.
+#[test]
+fn new_mombasas_towers_stand_before_the_sky_dome() {
+    use crate::render::render_stages::{DrawOrder, StageKind};
+    let scenario = r"scenarios\solo\03b_newmombasa\03b_newmombasa";
+    let Some(mut shot) = WorldShot::level(GameId::Halo2, scenario, Some(BspSelection::SingleBsp(1))) else { return };
+    let input = shot.input(view_at(GameId::Halo2, [482.44, 10.19, 1.71], -0.1, -0.2, SIZE));
+    let whole = draw(&mut shot, &input, "skyline");
+    for id in [StageId::Sky, StageId::WaterReflection] {
+        let stage = whole.frame.stages.stages.iter().find(|stage| stage.id == id).unwrap_or_else(|| panic!("no {id:?}"));
+        let StageKind::Draw(draw) = &stage.kind else { panic!("{id:?} draws nothing") };
+        assert_eq!(draw.order, DrawOrder::AsListed, "{id:?}");
+    }
+}
+
+/// The gizmo drags any placement of a level: the world takes the edit, the
+/// object goes along, the next frame draws, and it goes back where it was.
+#[test]
+fn every_placement_of_a_level_can_be_dragged() {
+    use crate::render::render_scene_patch::{EditView, PlacementPose};
+    let mut stuck = Vec::new();
+    for case in &LEVELS {
+        let Some(mut shot) = WorldShot::level(case.game, case.scenario, None) else { continue };
+        let input = opening_input(&shot);
+        let placements: Vec<_> = shot.preview.level.as_ref().expect("a level").scenario.placements.living().map(|(slot, row)| (slot, Arc::clone(row))).collect();
+        let mut dragged = 0;
+        for (slot, row) in placements {
+            let Some(object) = shot.preview.world.objects.objects().of_placement(slot.0) else { continue };
+            let what = format!("{}: {:?} {} at {:?}", case.key, row.kind, row.block_index, row.position);
+            let from = shot.preview.world.objects.row(object).transform;
+            let rides = shot.preview.world.objects.objects().get(object).is_some_and(|row| row.parent.is_some());
+            let start = PlacementPose::of(&row);
+            let mut away = start;
+            away.position[2] += 0.5;
+            for (pose, by) in [(away, 0.5), (start, 0.0)] {
+                let edit = {
+                    let world = &shot.preview.world;
+                    let view = EditView {
+                        assets: Arc::clone(&world.assets),
+                        instances: Arc::clone(&world.instances),
+                        objects: Arc::clone(&world.objects),
+                        level: shot.preview.level.clone(),
+                    };
+                    world.game.editor().expect("a level's editor").moved(&view, &[(slot, pose)])
+                };
+                if let Err(why) = shot.preview.world.edit(edit) {
+                    panic!("{what}: {why}");
+                }
+                let now = shot.preview.world.objects.row(object).transform;
+                if !rides && (now[11] - from[11] - by).abs() > 1e-3 {
+                    stuck.push(format!("{what}: {} instead of {by}", now[11] - from[11]));
+                }
+            }
+            shot.frame(&input);
+            dragged += 1;
+        }
+        println!("{}: {dragged} placements dragged", case.key);
+        assert!(dragged > 0, "{}", case.key);
+        draw(&mut shot, &input, case.key);
+    }
+    assert!(stuck.is_empty(), "{} stay: {stuck:#?}", stuck.len());
+}
+
+/// An object dragged to another cubemap of its level shows that one. Halo 3,
+/// ODST and Reach fade to it (map 0 is the new one, map 1 the old one) and the
+/// two have other pictures meanwhile. No scenario of the Halo 4 kit places one.
+#[test]
+fn a_dragged_object_takes_the_cubemap_of_its_new_place() {
+    use blam_sim::cubemaps::cubemap::ObjectCubemap;
+
+    use crate::render::render_scene_patch::{EditView, PlacementPose};
+    for (game, scenario) in [
+        (GameId::Halo3, r"levels\multi\guardian\guardian"),
+        (GameId::Halo3Odst, r"levels\atlas\sc100\sc100"),
+        (GameId::HaloReach, r"levels\multi\30_settlement\30_settlement"),
+    ] {
+        let Some(mut shot) = WorldShot::level(game, scenario, None) else { continue };
+        let level = shot.preview.level.clone().expect("a level");
+        let objects = shot.preview.world.objects.objects().clone();
+        // A free object, and a cubemap of another image that stands in its own
+        // cluster.
+        let found = level.scenario.placements.living().find_map(|(slot, row)| {
+            let object = objects.of_placement(slot.0)?;
+            objects.get(object).filter(|row| row.parent.is_none())?;
+            let state = shot.preview.world.objects.row(object);
+            let has = state.cubemaps.current.filter(|_| state.sphere.radius < 3.0)?;
+            level.assembly.bsps.iter().find_map(|bsp| {
+                let lists = bsp.cubemaps.as_ref()?;
+                lists.clusters.iter().flatten().find_map(|entry| {
+                    let at = entry.position.to_array();
+                    let cluster = level.cluster_at(at).filter(|cluster| cluster.bsp == bsp.index)?;
+                    let there = ObjectCubemap::nearest(game, lists, cluster, at)?;
+                    let differs = there.bitmap_index != 0 && (there.bsp, there.bitmap_index) != (has.bsp, has.bitmap_index);
+                    differs.then(|| (slot, PlacementPose::of(row), object, has, at, there))
+                })
+            })
+        });
+        let Some((slot, start, object, has, at, there)) = found else { panic!("{scenario}: no object to drag") };
+        let sphere = shot.preview.world.objects.row(object).sphere.center;
+        let mut away = start;
+        for axis in 0..3 {
+            away.position[axis] += at[axis] - sphere[axis];
+        }
+        let drag = |shot: &mut WorldShot, pose| {
+            let edit = {
+                let world = &shot.preview.world;
+                let view = EditView {
+                    assets: Arc::clone(&world.assets),
+                    instances: Arc::clone(&world.instances),
+                    objects: Arc::clone(&world.objects),
+                    level: shot.preview.level.clone(),
+                };
+                world.game.editor().expect("a level's editor").moved(&view, &[(slot, pose)])
+            };
+            shot.preview.world.edit(edit).expect("the drag");
+            shot.preview.world.objects.row(object).cubemaps
+        };
+        let mut half_way = 0;
+        let mut last = drag(&mut shot, away);
+        for _ in 0..200 {
+            last = drag(&mut shot, away);
+            if last.blend < 1.0 {
+                assert_eq!((last.current, last.last), (Some(there), Some(has)), "{scenario}");
+                half_way += 1;
+            }
+            if last.current == Some(there) && last.blend >= 1.0 {
+                break;
+            }
+        }
+        assert_eq!((last.current, last.blend), (Some(there), 1.0), "{scenario}: from {has:?}");
+        assert!(half_way > 0, "{scenario}: it did not fade");
+        println!("{scenario}: {has:?} to {there:?}, {half_way} frames");
+        let input = shot.input(view_at(game, [at[0] - 4.0, at[1], at[2] + 1.0], 0.0, -0.2, SIZE));
+        shot.frame(&input);
+        let back = drag(&mut shot, start);
+        assert_eq!((back.current, back.last, back.blend), (Some(has), Some(has), 1.0), "{scenario}: put back, it has the one it had");
+    }
+}
+
+/// Zanzibar's window shutters hang on arms whose shader draws nothing on an
+/// object: nothing near them is plain white.
+#[test]
+fn zanzibars_shutter_arms_are_not_white() {
+    let Some(mut shot) = WorldShot::level(GameId::Halo2, r"scenarios\multi\zanzibar\zanzibar", None) else { return };
+    let toward = [7.40f32 - 9.82, -22.75 + 20.40];
+    let input = shot.input(view_at(GameId::Halo2, [9.82, -20.40, 6.19], toward[1].atan2(toward[0]), -0.1, SIZE));
+    let picture = draw(&mut shot, &input, "shutters");
+    let white = picture.ldr.as_chunks::<4>().0.iter().filter(|&&[r, g, b, _]| r.min(g).min(b) > 240).count();
+    assert!(white < 10, "{white} white pixels");
+}
+
+/// Two Halo 4 levels' first pictures: m020's emitters run thousands of
+/// dispatches for a new view, and a distorting surface of ff82_scurve reads the
+/// fog's table.
+#[test]
+fn halo_4s_busiest_levels_draw() {
+    for scenario in [r"environments\solo\m020\m020", r"levels\firefight\ff82_scurve\ff82_scurve"] {
+        let Some(mut shot) = WorldShot::level(GameId::Halo4, scenario, None) else { continue };
+        let input = opening_input(&shot);
+        draw(&mut shot, &input, scenario);
+    }
+}
+
+/// Halo 3's main menu has a cluster effect that turns its hue: brown sand under
+/// a blue night. Turned the other way it is green.
+#[test]
+fn halo_3s_main_menu_is_blue() {
+    let Some(mut shot) = WorldShot::level(GameId::Halo3, r"levels\ui\mainmenu\mainmenu", None) else { return };
+    let input = opening_input(&shot);
+    let picture = draw(&mut shot, &input, "main menu");
+    let sum = |channel: usize| picture.ldr.as_chunks::<4>().0.iter().map(|pixel| u64::from(pixel[channel])).sum::<u64>();
+    let [red, green, blue] = [0, 1, 2].map(sum);
+    assert!(blue * 4 > green * 5 && blue * 4 > red * 5, "red {red}, green {green}, blue {blue}");
+}
+
+/// `20_sword_slayer`'s grav lift holds a tall blue light volume (as in Reach's
+/// Sapien from this camera), which is seen when it is inside the view.
+#[test]
+fn reachs_grav_lift_has_its_column_of_light() {
+    let game = GameId::HaloReach;
+    let Some(mut shot) = WorldShot::level(game, r"levels\multi\20_sword_slayer\20_sword_slayer", None) else { return };
+    let size = [1224, 542];
+    let view = view_at(game, [-128.11, 36.74, 23.07], 0.6, -0.03, size);
+    let [x, y, _, w] = view.clip([-123.86, 39.96, 23.9]);
+    let place = [(x / w + 1.0) * 0.5 * size[0] as f32, (y / w + 1.0) * 0.5 * size[1] as f32];
+    let input = shot.input(view);
+    let picture = draw(&mut shot, &input, "grav lift");
+    let at = |x: f32, y: f32| {
+        let at = (y as usize * size[0] as usize + x as usize) * 4;
+        [0, 1, 2].map(|channel| f32::from(picture.ldr[at + channel]))
+    };
+    let (column, beside) = (at(place[0], place[1]), at(place[0] + 160.0, place[1]));
+    assert!(column[2] > beside[2] + 40.0, "column {column:?}, beside {beside:?}");
+}
+
+/// s3d_turf's two water pipes drip from above the view. Their emitters have a
+/// `bounding radius override` of 5, so the water falls through the picture.
+#[test]
+fn turfs_water_falls_from_pipes_above_the_view() {
+    let game = GameId::Halo3;
+    let Some(mut shot) = WorldShot::level(game, r"levels\multi\s3d_turf\s3d_turf", None) else { return };
+    let view = view_at(game, [9.97, -7.75, 1.69], 1.5, -0.12, [1230, 784]);
+    let input = shot.input(view);
+    shot.frame(&input);
+    for time in [1.0, 2.0, 3.0] {
+        shot.advance_to(time);
+        shot.frame(&input);
+    }
+    let particles = &shot.preview.world.sim.effects.particles;
+    let mut live = Vec::new();
+    for part in particles.parts() {
+        particles.live(part.key, &view, &mut live);
+    }
+    for pipe in [[10.33, -5.21, 4.84], [9.86, -4.51, 4.53]] {
+        let [_, up, _, w] = view.clip(pipe);
+        assert!(up > w, "control: the pipe at {pipe:?} is above the view");
+        let falling = live.iter().flat_map(|emitter| &emitter.particles).filter(|particle| {
+            let [x, y, z] = particle.position;
+            (x - pipe[0]).hypot(y - pipe[1]) < 0.25 && (0.5..4.0).contains(&z)
+        });
+        assert!(falling.count() > 20, "water under the pipe at {pipe:?}");
+    }
+}
+
+/// It rains in h100's street. Over it lies the seam between two of its BSPs,
+/// 8 units up, which is no roof.
+#[test]
+fn it_rains_under_h100s_open_seam() {
+    let game = GameId::Halo3Odst;
+    let Some(mut shot) = WorldShot::level(game, r"levels\atlas\h100\h100", Some(BspSelection::ZoneSet(0))) else { return };
+    let view = view_at(game, [-33.96, -26.58, 7.53], 0.42, -0.23, SIZE);
+    let input = shot.input(view);
+    for time in [1.0, 1.5, 2.0] {
+        shot.advance_to(time);
+        shot.frame(&input);
+    }
+    let (input, mut dry) = (shot.input(view), shot.input(view));
+    dry.layers.set(Layer::Weather, false);
+    let [first, again, dry] = [&input, &input, &dry].map(|input| shot.draw(input).ldr);
+    let changed = |other: &[u8]| first.iter().zip(other).filter(|(a, b)| a != b).count();
+    assert_eq!(changed(&again), 0, "control: the same picture twice");
+    assert!(changed(&dry) > 100, "{} values changed by the rain", changed(&dry));
 }

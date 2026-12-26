@@ -63,11 +63,6 @@ impl VisrConstants {
     pub fn read(mode: &VisionMode, camera: VisrCamera, seconds: f64, amount: f32) -> Self {
         visr_constants(mode, camera, mode.phase(camera, seconds), amount)
     }
-
-    /// The same with every pixel of one class, for an object shown alone.
-    pub fn for_class(self, class: usize) -> Self {
-        Self { colors: [self.colors[class.min(NOTHING_CLASS)]; 5], ..self }
-    }
 }
 
 #[cfg(test)]
@@ -132,16 +127,6 @@ mod tests {
     fn the_amount_scales_the_alpha_but_not_the_dimming() {
         let half = VisrConstants::read(&vision(PING), VisrCamera::OnFoot, 0.0, 0.5);
         assert_eq!((half.colors[4][0][3], half.colors[4][1][3]), (0.25, 0.05));
-    }
-
-    /// One object is shown in its own class wherever it is.
-    #[test]
-    fn one_class_for_every_pixel() {
-        let constants = after(&vision(PING), 0.0);
-        let one = constants.for_class(1);
-        assert!(one.colors.iter().all(|colors| *colors == constants.colors[1]));
-        assert_eq!((one.ping, one.falloff), (constants.ping, constants.falloff));
-        assert_eq!(constants.for_class(9), constants.for_class(NOTHING_CLASS));
     }
 
     /// The picture is gone by the radius, and the ping lights what it has just

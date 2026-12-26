@@ -27,12 +27,14 @@ use crate::render::lighting_interface_reach::gel::ReachGel;
 use crate::render::render_frame_slots::{Halo1Slot, Halo2Slot, Halo3Slot, Halo4Slot, ReachSlot};
 use crate::render::render_game_frame::{FrameContext, FrameGame};
 use crate::render::render_object_layer::ObjectView;
+use crate::render::render_scope_screen::{ScopePicture, ScopeRequest};
 use crate::render::render_structure_halo1::surfaces::SurfaceRuns;
+use crate::render::render_sun_glow::SunAnswers;
 use crate::render::render_view_features::{
     CeFlaresView, CeLightViewState, CeLightsView, CeShadowsView, CeWeatherView, FeatureGame, FlaresView, Gen3WeatherView, GradingView, H2Bloom,
-    H2FlaresView, H2FogView, H2LightViewState, H2LightsView, H2Outside, H2PatchyView, H2ShadowsView, H2WeatherView, H4FogView, H4LightViewState,
+    H2FlaresView, H2FogView, H2LightViewState, H2LightsView, H2PatchyView, H2ShadowsView, H2WeatherView, H4FogView, H4LightViewState,
     H4LightsView, H4ShadowsView, H4VolumeFogView, Halo3LightViewState, Halo3LightsView, Halo3ShadowsView, LightShaftView, PatchyFogView,
-    PlanarFogSplit, ReachFogView, ReachLightViewState, ReachLightsView, ReachShadowsView, ReachWeatherView, ScreenEffectView, UnderwaterView, VisrView,
+    PlanarFogSplit, ReachFogView, ReachLightViewState, ReachLightsView, ReachShadowsView, ReachWeatherView, ScreenEffectView, VisrView,
 };
 use crate::render::render_visibility::VisibleLevel;
 use crate::render::render_visibility_reach::ReachInstanceOrder;
@@ -97,7 +99,6 @@ pub struct Halo1ViewState {
 pub struct Halo2View {
     pub objects: ObjectView,
     pub sky: Option<u16>,
-    pub outside: Option<H2Outside>,
     pub fog: Arc<H2FogView>,
     pub planar: PlanarFogSplit,
     pub patchy: H2PatchyView,
@@ -142,6 +143,7 @@ pub struct Halo2ViewState {
     pub objects: ObjectView,
     pub prt: Arc<[H2PrtRow]>,
     pub light: H2LightViewState,
+    pub(crate) suns: SunAnswers,
 }
 
 // ---------------------------------------------------------------------------
@@ -149,6 +151,8 @@ pub struct Halo2ViewState {
 
 #[derive(Default)]
 pub struct Halo3View {
+    /// The size of the whole picture in pixels, also for a tile of it.
+    pub picture: [u32; 2],
     pub objects: ObjectView,
     pub sky: Option<u16>,
     pub default_light: DefaultLight,
@@ -184,31 +188,7 @@ pub struct Halo3ViewState {
     pub light: Halo3LightViewState,
     pub(crate) visr_ping: crate::render::vision_mode_odst::Ping,
     pub(super) game_time: f64,
-    pub(super) scope_request: ScopeRequest,
-}
-
-/// Whether a scope target needs initialization before the opaque passes.
-pub(crate) struct ScopePicture {
-    pub(super) opaque_reader: bool,
-}
-
-/// ODST's current request and the one collected for the following picture.
-#[derive(Default)]
-pub(super) struct ScopeRequest {
-    frame: Option<u64>,
-    active: bool,
-    pending: bool,
-}
-
-impl ScopeRequest {
-    pub(super) fn collect(&mut self, frame: u64, requested: bool) -> bool {
-        if self.frame != Some(frame) {
-            self.active = self.pending;
-            self.frame = Some(frame);
-        }
-        self.pending = requested;
-        self.active
-    }
+    pub(crate) scope_request: ScopeRequest,
 }
 
 // ---------------------------------------------------------------------------
@@ -232,6 +212,7 @@ pub struct ReachView {
     pub wetness: Wetness,
     pub screen: ScreenEffectView,
     pub wind: WindView,
+    pub(crate) scope_screen: Option<ScopePicture>,
     /// The camera cluster's stored PVS row, which decides the effect parts that
     /// stand in a cluster instead of the portals
     /// (`effect_feed::effect_pvs_row`).
@@ -247,6 +228,7 @@ pub struct ReachViewState {
     pub imposters: ImposterView,
     pub wind: WindClock,
     pub light: ReachLightViewState,
+    pub(crate) scope_request: ScopeRequest,
 }
 
 // ---------------------------------------------------------------------------
@@ -266,7 +248,7 @@ pub struct Halo4View {
     pub flares: FlaresView,
     pub grading: GradingView,
     pub shafts: Option<LightShaftView>,
-    pub underwater: Option<UnderwaterView>,
+    pub water: crate::render::render_water::WaterView,
     pub screen: ScreenEffectView,
     pub wind: WindView,
     /// The camera cluster's stored PVS row, which decides the effect parts that
@@ -381,7 +363,8 @@ impl FeatureGame for Halo1Game {
         None
     }
     fn effect_terms(cx: &FrameContext<'_>) -> EffectViewTerms {
-        terms::<Self>(cx, |_, _| ParticleFog::None)
+        let vertex_fog = cx.game.halo1().map(|view| view.fog.vertex_constants());
+        EffectViewTerms { vertex_fog, ..terms::<Self>(cx, |_, _| ParticleFog::None) }
     }
 }
 
@@ -410,7 +393,7 @@ impl FeatureGame for Halo2Game {
         None
     }
     fn effect_terms(cx: &FrameContext<'_>) -> EffectViewTerms {
-        terms::<Self>(cx, |view, _| ParticleFog::Halo2(view.fog.atmosphere))
+        terms::<Self>(cx, |view, _| ParticleFog::Halo2(Arc::clone(&view.fog)))
     }
 }
 
@@ -503,9 +486,8 @@ impl FeatureGame for Halo4Game {
 
 /// `fog` is given the exposure too: Reach's particles read their fog under it.
 fn terms<G: FeatureGame>(cx: &FrameContext<'_>, fog: impl FnOnce(&G::View, ExposureStops) -> ParticleFog) -> EffectViewTerms {
-    let scale = cx.input.view.observer_scale;
     let Some(view) = G::view_of(cx.game) else {
-        return EffectViewTerms { scale, ..EffectViewTerms::default() };
+        return EffectViewTerms::default();
     };
     // Halo CE and Halo 2 have no camera effects, and no exposure with them:
     // the stops stay 0 whatever a screen effect asks.
@@ -517,7 +499,7 @@ fn terms<G: FeatureGame>(cx: &FrameContext<'_>, fog: impl FnOnce(&G::View, Expos
     // the default lighting of the others stands still (`studio_light`).
     let turns = matches!(cx.world.assets.game, Some(GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach));
     let toward = cx.input.studio.as_deref().filter(|_| turns).and_then(|studio| studio_light_direction(studio, &cx.input.view));
-    EffectViewTerms { exposure, fog: fog(view, exposure), scale, studio_lighting: studio_particle_lighting(toward) }
+    EffectViewTerms { exposure, fog: fog(view, exposure), vertex_fog: None, studio_lighting: studio_particle_lighting(toward) }
 }
 
 /// The table and the fog light a particle's vertex shader reads, under

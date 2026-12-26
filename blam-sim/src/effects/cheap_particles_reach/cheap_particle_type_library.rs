@@ -50,27 +50,6 @@ impl RuntimeTag for CheapTexels {
     }
 }
 
-impl CheapTexels {
-    /// `generate_random`: a point sample at `index · transform.xy +
-    /// transform.zw`, wrapped (sampler address mode 0).
-    pub fn generate(&self, index: f32, transform: [f32; 4]) -> [f32; 4] {
-        if self.width == 0 || self.height == 0 {
-            return [0.0; 4];
-        }
-        let (u, v) = (
-            index * transform[0] + transform[2],
-            index * transform[1] + transform[3],
-        );
-        let column =
-            ((u * self.width as f32).floor() as i64).rem_euclid(self.width as i64) as usize;
-        let row = ((v * self.height as f32).floor() as i64).rem_euclid(self.height as i64) as usize;
-        self.texels
-            .get(row * self.width + column)
-            .copied()
-            .unwrap_or([0.0; 4])
-    }
-}
-
 /// A `cheap_particle_type_library` type, as its tag has it.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 struct CheapTypeTag {
@@ -145,14 +124,14 @@ impl CheapTypeTag {
             rows[PHYSICS] = [self.drag, self.gravity, self.turbulence, self.depth_range];
             rows[COLLISION] = [0.0, self.elasticity, self.death, change];
             rows[FADE] = [0.0, 0.0, 0.0, fade];
-            return CheapType { rows, texture };
+            return CheapType { rows };
         }
         let turbulence = self.turbulence_type.unwrap_or(0).min(MOST_TURBULENCE_TYPES - 1);
         let array = (turbulence as f32 + 0.5) / MOST_TURBULENCE_TYPES as f32;
         rows[PHYSICS] = [self.drag, self.gravity, self.turbulence, array];
         rows[COLLISION] = [self.depth_range, self.elasticity, self.death, change];
         rows[FADE] = [self.size[0], self.size[1], 0.0, fade];
-        CheapType { rows, texture }
+        CheapType { rows }
     }
 }
 
@@ -160,56 +139,19 @@ impl CheapTypeTag {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CheapType {
     pub rows: [[f32; 4]; 5],
-    /// The render texture's layer. The shaders take `RENDER.x · count − 0.5`
-    /// through `vs_array_texture_parameters`, whose values were not read
-    /// [inferred: the layer `RENDER.x` was baked from].
-    pub texture: usize,
 }
 
 /// `CheapParticleTurbulenceType::k_maxTypes`, the layers of Halo 4's
 /// turbulence array.
-pub const MOST_TURBULENCE_TYPES: usize = 8;
+const MOST_TURBULENCE_TYPES: usize = 8;
 
-/// Halo 4's `cheap_particles_update.fx`: the turbulence type's array layer,
-/// `PHYSICS.w · layers − 0.5`, and its transform, `(int)(4 · PHYSICS.w)`.
-/// The two agree only for type 0; past it the transform is another type's
-/// (type 1 and 3 take 0 and 1), as the game has it.
-pub fn turbulence_of(place: f32) -> (usize, usize) {
-    let layer = (place * MOST_TURBULENCE_TYPES as f32 - 0.5)
-        .round()
-        .max(0.0) as usize;
-    (layer, (4.0 * place).max(0.0) as usize)
-}
-
-/// A kind of turbulence: the map its push is read from, and `turb du dt`,
-/// `turb dv dt`, `turb du dp` and `turb dv dp`.
-#[derive(Debug, PartialEq)]
-pub struct CheapTurbulence {
-    pub texels: Arc<CheapTexels>,
-    pub rates: [f32; 4],
-    /// Halo 4's push spans -1 to 1 of what the map holds
-    /// (`GenerateRandomInRange(…, -1, 1)`); Reach's is the map's own.
-    pub centered: bool,
-}
-
-impl CheapTurbulence {
-    fn read(cx: &BuildContext<'_>, holder: TagStruct<'_>, centered: bool) -> Result<Self, TagLoadError> {
-        Ok(Self {
-            texels: read_map(cx, holder, "turbulence")?,
-            rates: ["turb du dt", "turb dv dt", "turb du dp", "turb dv dp"].map(|name| holder.real(name)),
-            centered,
-        })
-    }
-
-    /// The push at ring slot `index`, by `transform`.
-    pub fn push(&self, index: usize, transform: [f32; 4]) -> [f32; 4] {
-        let sample = self.texels.generate(index as f32, transform);
-        if self.centered {
-            sample.map(|value| value * 2.0 - 1.0)
-        } else {
-            sample
-        }
-    }
+/// What the update pushes a particle by.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CheapTurbulenceMap {
+    /// Reach's `turbulence`.
+    One(Arc<CheapTexels>),
+    /// Halo 4's `turbulenceTexture`, a layer a kind.
+    Layers(TagImage),
 }
 
 /// The map `holder` names in `field`, which nothing runs without.
@@ -227,8 +169,10 @@ pub struct CheapLibrary {
     pub names: Vec<String>,
     pub types: Vec<CheapType>,
     pub random: Arc<CheapTexels>,
-    /// Reach's one turbulence; Halo 4's `turbulence types`.
-    pub turbulence: Vec<CheapTurbulence>,
+    /// Reach's one turbulence; Halo 4's `turbulence types`: `turb du dt`,
+    /// `turb dv dt`, `turb du dp` and `turb dv dp` of each.
+    pub turbulence: Vec<[f32; 4]>,
+    pub turbulence_map: CheapTurbulenceMap,
     /// `render_texture`, `globals\global_render_texture` in the kits: the array
     /// the pixel shader takes a type's layer of.
     pub render: Option<TagImage>,
@@ -251,24 +195,30 @@ impl RuntimeTag for CheapLibrary {
         let per_type = rules.cheap_turbulence_types;
         let textures = root.elements("textures").len();
         let types = root.elements("types");
-        // Halo 4 binds `turbulenceTexture`, an array the tool builds from
-        // these; the kit's is stale (8 layers for 4 types, none matching),
-        // so each type's own map stands in [inferred].
-        let turbulence = if per_type {
+        let rates = |holder: TagStruct<'_>| ["turb du dt", "turb dv dt", "turb du dp", "turb dv dp"].map(|name| holder.real(name));
+        let image = |field: &str| {
+            root.reference(field).map(|bitmap| TagImage {
+                bitmap: TagReference { group: Some(bitmap.group), path: bitmap.name.to_owned() },
+                image: 0,
+            })
+        };
+        // Halo 4 binds the array that the tool built (0x1406A7E60), also where
+        // it is older than the maps of the kinds, as the kit's is. More kinds
+        // than `k_maxTypes` have no place in the shader's transforms.
+        let (turbulence, turbulence_map) = if per_type {
+            let layers = image("turbulenceTexture").ok_or(TagLoadError::NoReference)?;
             let kinds = root.elements("turbulence types");
-            kinds.iter().map(|kind| CheapTurbulence::read(cx, *kind, true)).collect::<Result<_, _>>()?
+            (kinds.iter().take(MOST_TURBULENCE_TYPES).map(|kind| rates(*kind)).collect(), CheapTurbulenceMap::Layers(layers))
         } else {
-            vec![CheapTurbulence::read(cx, root, false)?]
+            (vec![rates(root)], CheapTurbulenceMap::One(read_map(cx, root, "turbulence")?))
         };
         Ok(Self {
             names: types.iter().map(|element| element.string_id("name").to_owned()).collect(),
             types: types.iter().enumerate().map(|(at, element)| CheapTypeTag::read(*element).compiled(at, textures, per_type)).collect(),
             random: read_map(cx, root, "random")?,
             turbulence,
-            render: root.reference("render_texture").map(|bitmap| TagImage {
-                bitmap: TagReference { group: Some(bitmap.group), path: bitmap.name.to_owned() },
-                image: 0,
-            }),
+            turbulence_map,
+            render: image("render_texture"),
             turbulence_per_type: per_type,
             type_offset: rules.cheap_type_offset,
         })
@@ -277,7 +227,7 @@ impl RuntimeTag for CheapLibrary {
     fn heap_bytes(&self) -> usize {
         self.names.iter().map(|name| size_of::<String>() + name.capacity()).sum::<usize>()
             + self.types.capacity() * size_of::<CheapType>()
-            + self.turbulence.capacity() * size_of::<CheapTurbulence>()
+            + self.turbulence.capacity() * size_of::<[f32; 4]>()
     }
 
     fn same(&self, old: &Self) -> bool {
@@ -291,20 +241,6 @@ impl CheapLibrary {
         let globals = tags.noted(tags.tag((b"rasg", "globals\\rasterizer_globals")))?;
         let library = globals.root().reference("Cheap Particle Type Library")?;
         tags.noted(tags.runtime(library, &()))
-    }
-
-    /// The type a packed type byte (or a spawn's sum of steps) stands for,
-    /// or none below the first.
-    pub fn type_index(&self, packed: i32) -> Option<usize> {
-        usize::try_from(packed + self.type_offset).ok()
-    }
-
-    /// Row `row` of type `kind`. The texture is 256 types wide, and a type
-    /// past the library's reads nothing.
-    pub fn row(&self, kind: usize, row: usize) -> [f32; 4] {
-        self.types
-            .get(kind)
-            .map_or([0.0; 4], |found| found.rows[row])
     }
 }
 

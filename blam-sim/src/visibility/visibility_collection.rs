@@ -17,7 +17,6 @@ use blam_tags::math::matrix_math::transform_point;
 use blam_tags::math::real_math::{BoundingSphere, length, minus as sub};
 use blam_tags::math::{RealBounds, RealPlane3d, RealPoint3d};
 
-use crate::decorators::decorator_draw::decorator_cull_distance;
 use crate::physics::collisions::LeafLocator;
 use crate::render::render_view::View;
 use crate::scenario::scenario_constants::{BspIndex, BspMask};
@@ -55,6 +54,11 @@ impl PortalGraph {
     /// The BSPs of the graph.
     pub fn mask(&self) -> BspMask {
         self.bsps.iter().fold(BspMask::EMPTY, |m, b| m.with(b.index))
+    }
+
+    /// Every cluster of the BSPs.
+    pub fn every_cluster(&self) -> impl Iterator<Item = ClusterReference> + '_ {
+        self.bsps.iter().flat_map(|b| (0..b.clusters.len() as u16).map(move |cluster| ClusterReference { bsp: b.index, cluster }))
     }
 
     /// The total portal count: [`crate::visibility::visibility_portal_activation::PortalActivity`]
@@ -641,11 +645,6 @@ pub enum DistanceFade {
     /// reading the point `c_decal_system::collide` stores at +0x44,
     /// `0x1801C13E2`; Ares `decals.cpp:2931`).
     LinearFrom { center: [f32; 3], begin: f32, disappear: f32 },
-    /// Halo 3 decorator blocks: whole up to `(1 − early_cull)(range·end +
-    /// radius)` from the eye, nothing past it ([`decorator_cull_distance`],
-    /// `c_structure_renderer::render_decorators`, MCC `0x18027F8B4`). `end` has
-    /// the throttle in it.
-    Halo3Decorator { end: f32, radius: f32, early_cull: f32 },
     /// The pieces a model places as instances (a brute's straps and plates):
     /// gone at `disappear`, whole nearer than `disappear − band`, by the
     /// distance from the object's own sphere, whichever piece is drawn. They go
@@ -730,7 +729,7 @@ impl FadeRange {
                 *center = object.center;
                 *radius = object.radius;
             }
-            None | Some(DistanceFade::Transition { .. } | DistanceFade::Linear { .. } | DistanceFade::Halo3Decorator { .. }) => {}
+            None | Some(DistanceFade::Transition { .. } | DistanceFade::Linear { .. }) => {}
         }
         self
     }
@@ -772,10 +771,6 @@ impl FadeRange {
             alpha *= match fade {
                 DistanceFade::Transition { complete, lod } => {
                     instance_fade_by_distance(d, complete, lod.map_or(1.0, |lod| instance_lod_scale(view, lod)))
-                }
-                DistanceFade::Halo3Decorator { end, radius, early_cull } => {
-                    let cull = decorator_cull_distance(end, radius, early_cull, instance_lod_scale(view, 1.0));
-                    if d > cull { 0.0 } else { 1.0 }
                 }
                 DistanceFade::Linear { begin, disappear } => linear_fade(d, begin, disappear),
                 DistanceFade::LinearFrom { center, begin, disappear } => linear_fade(center_lod_distance(view, center), begin, disappear),

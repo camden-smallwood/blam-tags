@@ -634,7 +634,7 @@ fn project(
     let span = system.decals.first().map_or(0.0, |d| d.radius.1 - d.radius.0);
     for (i, decal) in system.decals.iter().enumerate() {
         let radius = decal_radius(decal.radius.0, span, rand.next_u32());
-        let (sprite, _) = decal.sprite(0, sprite_index, false);
+        let sprite = decal.sprite(0, sprite_index, false);
         let extents = [radius * scale[0], radius * scale[1]];
         if extents.iter().any(|&extent| !extent.is_finite() || extent <= 0.0) {
             continue;

@@ -16,7 +16,7 @@
 //!   19 types of `new split resources`, and after a type's primary resource
 //!   its layers, one per structure BSP.
 //! - **Reach** (0x14047E600): 21 types, without layers per BSP.
-//! - **Halo 4** and **Halo 2 Anniversary** (0x1401B2440, 0x1408E2740): the
+//! - **Halo 4** (0x1404B44A0) and **Halo 2 Anniversary** (0x1404B2600): the
 //!   child scenarios, each followed by its own children. No resources.
 //!
 //! Only the first element of `scenario resources` and of `new split
@@ -363,7 +363,7 @@ impl ScenarioLayers {
         }
     }
 
-    /// `MergeChildrenRecursive` (H4 M 0x1401B2A90): the children of
+    /// `MergeChildrenRecursive` (H4 S 0x1404B44A0): the children of
     /// `parent`, each followed by its own. A tag named again, by a second
     /// parent or by its own descendant, counts once.
     fn open_children(&mut self, tags: &Tags, parent: &LoadedTag, seen: &mut HashSet<TagKey>) {

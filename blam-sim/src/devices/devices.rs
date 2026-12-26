@@ -17,6 +17,19 @@ use crate::game::world_clock::{DeviceMotionEdge, DevicePowerEdge};
 use crate::objects::object_placement::ObjectType;
 use crate::scenario::scenario::{DeviceGroup, Placement, ScenarioModel};
 
+/// What the flags of a machine's placement make of its `locked` function.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MachineLock {
+    /// Locked while it has no power.
+    #[default]
+    ByPower,
+    /// `does not operate automatically`, `one-sided`, `one-sided for player`
+    /// or `ignores player`.
+    Always,
+    /// `never appears locked`, over all of the above.
+    Never,
+}
+
 /// A device's position and power at rest, and whether its position reads
 /// reversed (the pose applies `1 - position`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -24,9 +37,25 @@ pub struct DeviceRest {
     pub position: f32,
     pub power: f32,
     pub reversed: bool,
+    /// `None` for a device that is no machine.
+    pub machine: Option<MachineLock>,
 }
 
 impl DeviceRest {
+    /// Its `locked` function: no power, or for a machine what its placement
+    /// says; a machine wholly open never is (`device_compute_function_value`:
+    /// Halo 2 tag test `0x8A83F0`, Halo 3 `0x1409D7C50`, Reach `0x1411414B0`,
+    /// Halo 4 `0x1412BBD00`, H2A `0x1412BA6D0`). A group that `can change only
+    /// once` locks its machines too, but only after it changed.
+    pub fn locked(self) -> bool {
+        match self.machine {
+            Some(_) if self.position == 1.0 => false,
+            Some(MachineLock::Never) => false,
+            Some(MachineLock::Always) => true,
+            Some(MachineLock::ByPower) | None => self.power == 0.0,
+        }
+    }
+
     /// With its power taken from the group the placement names for it;
     /// without one it stays as the placement's flags have it.
     pub fn with_power_group(self, group: Option<&DeviceGroup>) -> Self {
@@ -39,6 +68,27 @@ impl DeviceRest {
     }
 }
 
+/// What the exported functions tell of a device on its way
+/// (`device_compute_function_value`, addresses at [`DeviceRest::locked`]).
+/// Nothing for one that stands.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DeviceChange {
+    /// `change_in_position` and `change_in_power`: the speed as a share of the
+    /// definition's powered one, at most 1.
+    pub position: f32,
+    pub power: f32,
+    /// The share of the delay time that has passed, whole from its end until
+    /// the device stands again.
+    pub delay: f32,
+    /// Its position falls.
+    pub closes: bool,
+}
+
+/// `velocity` as a share of `rate`; none of a rate the games take for 0.
+pub fn share_of_rate(velocity: f32, rate: f32) -> f32 {
+    if rate.abs() < 0.000_1 { 0.0 } else { (velocity.abs() / rate).clamp(0.0, 1.0) }
+}
+
 /// A placed device at rest: its position is the `initial value` of `group`,
 /// its position group, else 1 when `initially open` and 0 otherwise (Halo CE
 /// `0x51C6E0`, Halo 2 M `0x8A9160`, Halo 3 `0x1409D8A80`, ODST M
@@ -48,12 +98,13 @@ impl DeviceRest {
 /// position 0 and power 1.
 pub fn device_rest(placement: &Placement, _definition: &DeviceDefinition, group: Option<&DeviceGroup>) -> DeviceRest {
     let Some(device) = &placement.device else {
-        return DeviceRest { position: 0.0, power: 1.0, reversed: false };
+        return DeviceRest { position: 0.0, power: 1.0, reversed: false, machine: None };
     };
     DeviceRest {
         position: group.map_or(if device.initially_open { 1.0 } else { 0.0 }, |group| group.initial_value),
         power: if device.initially_off { 0.0 } else { 1.0 },
         reversed: device.position_reversed,
+        machine: (placement.kind == ObjectType::Machine).then_some(device.machine_lock),
     }
 }
 
@@ -179,9 +230,19 @@ pub struct DeviceDefinition {
     /// The effect played when the delay starts.
     pub delay_effect: Option<TagReference>,
     pub position_clip: PositionClipRule,
+    /// Whole seconds until a dispenser can be used; `None` for other devices.
+    pub use_cooldown: Option<u8>,
 }
 
 impl DeviceDefinition {
+    /// How far a dispenser made `age` seconds ago has got through its
+    /// cooldown: it counts whole seconds, and one without a cooldown reads 0
+    /// (0 over 0; Halo 4 Sapien `0x141344010`, H2A `0x141325E70`).
+    pub fn cooldown_at(&self, age: f64) -> Option<f32> {
+        let seconds = f64::from(self.use_cooldown?);
+        Some(if seconds == 0.0 { 0.0 } else { (age.max(0.0).floor() / seconds).min(1.0) as f32 })
+    }
+
     /// From the whole tag of a device of `kind`. The times become rates as
     /// the games' load step makes them (devices: Halo CE `0x5A5750`, Halo 2
     /// `0xA522E0`, Halo 3 `0x1409E0EF0`, ODST `0x140A877C0`, Reach
@@ -232,6 +293,8 @@ impl DeviceDefinition {
                 loops: game == GameId::HaloCe && device.has_flag("flags", "position loops"),
                 whole_frames: game == GameId::HaloCe && device.has_flag("flags", "position not interpolated"),
             },
+            use_cooldown: (kind == ObjectType::Dispenser)
+                .then(|| root.holder_of("use cooldown").and_then(|holder| u8::try_from(holder.int("use cooldown")).ok()).unwrap_or(0)),
         }
     }
 }
@@ -315,12 +378,25 @@ mod tests {
     /// value stands before the placement's flag.
     #[test]
     fn a_device_at_rest_reads_its_groups() {
-        let rest = DeviceRest { position: 0.25, power: 1.0, reversed: false };
+        let rest = DeviceRest { position: 0.25, power: 1.0, reversed: false, machine: None };
         assert_eq!(rest.ratio(), 0.25);
         assert_eq!(DeviceRest { reversed: true, ..rest }.ratio(), 0.75);
         let group = DeviceGroup { name: "lift".to_owned(), initial_value: 0.0, can_change_only_once: false };
         assert_eq!(rest.with_power_group(Some(&group)).power, 0.0);
         assert_eq!(rest.with_power_group(None).power, 1.0);
+    }
+
+    /// A door that does not operate by itself shows its lock with power on,
+    /// and none once it is wholly open; `never appears locked` hides even the
+    /// missing power.
+    #[test]
+    fn a_machines_placement_says_whether_it_looks_locked() {
+        let at = |position: f32, power: f32, machine| DeviceRest { position, power, reversed: false, machine }.locked();
+        assert!(!at(0.0, 1.0, Some(MachineLock::ByPower)) && at(0.0, 0.0, Some(MachineLock::ByPower)));
+        assert!(at(0.0, 1.0, Some(MachineLock::Always)) && at(0.5, 1.0, Some(MachineLock::Always)));
+        assert!(!at(0.0, 0.0, Some(MachineLock::Never)));
+        assert!(!at(1.0, 0.0, Some(MachineLock::ByPower)) && !at(1.0, 1.0, Some(MachineLock::Always)), "open");
+        assert!(at(1.0, 0.0, None), "a control looks at its power alone");
     }
 
     /// Halo CE Sapien 0x63CD3C: a position clip spans `frame count − 1`, or

@@ -3,18 +3,35 @@
 //! (and the child HUD it names) and the `grenade_hud_interface`, read into
 //! the layout's widgets.
 //!
-//! CE draws no shaders: each element is a bitmap's sprite tinted by its
-//! colour, or a meter, a bitmap whose alpha orders its pixels so the lit
-//! ones show the value. Its screen is flat and 960 units high; an element's
-//! offset counts in from its anchor's corner to the same corner of its
-//! sprite. A unit HUD's motion sensor always sits at the bottom left.
+//! CE's elements name no shader; what each is says which it draws with
+//! ([`CeLook`]): a bitmap's sprite tinted by its color, a meter, whose bitmap
+//! orders its pixels so the lit ones show the value, up to three bitmaps
+//! blended together over a sprite, or a scope's mask over the picture behind
+//! the HUD. Its screen is flat and 960 units high; an element's offset counts
+//! in from its anchor's corner to the same corner of its sprite. A unit HUD's
+//! motion sensor always sits at the bottom left.
+//!
+//! This is the HUD of the classic graphics. Sapien's other one (the global at
+//! `0x5277A74`, a player's own setting or else on under the Anniversary
+//! graphics) has other bitmaps and blends, and raises a crosshair color's
+//! alpha of 0 to 1 (`0x642480`), which this one keeps.
 
 use std::sync::Arc;
 
 use blam_tags::TagFile;
 use blam_tags::game::GameId;
-use blam_tags::math::{ArgbColor, RealPoint2d, RealVector2d, RgbColor};
+use blam_tags::math::matrix_math::RealAffine2d;
+use blam_tags::math::{ArgbColor, RealBounds, RealPoint2d, RealRgbColor, RealVector2d, RgbColor};
 use blam_tags_definitions::classic::grenade_hud_interface as grhi;
+/// How two maps of a [`Multitexture`] blend together.
+pub use blam_tags_definitions::classic::grenade_hud_interface::GlobalHudMultitextureOverlayDefinitionStruct0To1BlendFunc as MapBlend;
+use blam_tags_definitions::classic::grenade_hud_interface::{
+    GlobalHudMultitextureOverlayDefinitionStruct as OverlayDefinition,
+    GlobalHudMultitextureOverlayDefinitionStructPrimaryWrapMode as WrapMode,
+    GlobalHudMultitextureOverlayEffectorDefinitionStructDestination as Destination,
+    GlobalHudMultitextureOverlayEffectorDefinitionStructDestinationType as DestinationType,
+    GlobalHudMultitextureOverlayEffectorDefinitionStructSource as EffectorSource,
+};
 use blam_tags_definitions::classic::hud_number::HudNumberBlockStruct;
 use blam_tags_definitions::classic::unit_hud_interface as unhi;
 use blam_tags_definitions::classic::weapon_hud_interface::{self as wphi, WeaponHudInterfaceBlockStruct as WeaponHud};
@@ -26,7 +43,9 @@ use super::chud_definitions::{
     WidgetKind,
 };
 use super::chud_globals_definitions::{Curvature, HudGlobals};
+use super::chud_layout::{GameStates, Values};
 use super::{argb_parts, named};
+use crate::render::render_blend_halo1::FramebufferBlend;
 use crate::tag_files::decode_block;
 use crate::tag_files::Tags;
 
@@ -37,6 +56,10 @@ pub const GRHI: u32 = u32::from_be_bytes(*b"grhi");
 
 /// The screen's height in CE's units.
 const UNITS_HIGH: f32 = 960.0;
+
+/// The height in pixels of the screen the engine starts with, 1280 by 720
+/// (Sapien `0xA238F0`), which an overlay's movement is counted in.
+const SCREEN_PIXELS_HIGH: f32 = 720.0;
 
 /// How far in from the screen's edges CE's anchors sit, across and down:
 /// measured on an MCC capture at 1920 by 1080 (the weapon panel, shield
@@ -49,7 +72,9 @@ const ANCHOR_INSET: RealVector2d = RealVector2d { i: 88.0, j: 68.0 };
 /// How a CE element draws.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CeLook {
-    /// Its sprite, tinted by an ARGB colour.
+    /// Its sprite, tinted by a color, its alpha as the tag has it. The
+    /// sprite's color is added and its alpha times the tint's covers what is
+    /// behind, so one of alpha 0, as most crosshairs', only adds.
     Tint([f32; 4]),
     /// A meter: its sprite's pixels lit, in a colour from `min` to `max`
     /// as the value rises, where their brightness (the order they light
@@ -66,7 +91,306 @@ pub enum CeLook {
         least_alpha: f32,
         health: Option<HealthColors>,
     },
+    /// A static element's `multitex overlay`, over its sprite.
+    Multitexture(Arc<Multitexture>),
+    /// A scope's mask. It filters the picture behind the HUD before any
+    /// element is drawn: its blue darkens it, its alpha blurs it, and the
+    /// filter lights and tints it.
+    ScopeMask(ScopeFilter),
 }
+
+/// How far the unit's flashlight is on, 0 to 1 (Sapien `0x599860` reads it from
+/// the unit, `+812`).
+pub const FLASHLIGHT: &str = "unit integrated light";
+
+/// What a scope's screen effect does to the picture besides its mask
+/// (`0x599A10`). The script sources each names scale them too: 1 until a
+/// script sets one (`0x563C20`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScopeFilter {
+    /// `night-vision`: brightens what is dark.
+    pub light: ScopeStrength,
+    pub desaturation: ScopeStrength,
+    pub tint: [f32; 3],
+    /// The tint is added to the picture, not mixed with it.
+    pub additive: bool,
+}
+
+/// How strong one part of a [`ScopeFilter`] is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScopeStrength {
+    pub intensity: f32,
+    pub only_zoomed: bool,
+    /// `connect to flashlight`: as far as the flashlight is on.
+    pub by_flashlight: bool,
+    /// Weakened by the mask's blue.
+    pub masked: bool,
+}
+
+impl ScopeStrength {
+    pub fn shown(&self, values: &Values, states: &GameStates) -> f32 {
+        if self.only_zoomed && zoom_level(states).is_none() {
+            return 0.0;
+        }
+        let light = if self.by_flashlight { values.get(FLASHLIGHT).clamp(0.0, 1.0) } else { 1.0 };
+        (self.intensity * light).max(0.0)
+    }
+}
+
+impl ScopeFilter {
+    fn read(effect: &wphi::GlobalHudScreenEffectDefinitionStruct) -> Self {
+        use wphi::{GlobalHudScreenEffectDefinitionStructFlags3 as Light, GlobalHudScreenEffectDefinitionStructFlags4 as Desaturation};
+        Self {
+            light: ScopeStrength {
+                intensity: effect.intensity,
+                only_zoomed: effect.flags_3.contains(Light::OnlyWhenZoomed),
+                by_flashlight: effect.flags_3.contains(Light::ConnectToFlashlight),
+                masked: effect.flags_3.contains(Light::Masked),
+            },
+            desaturation: ScopeStrength {
+                intensity: effect.intensity_2,
+                only_zoomed: effect.flags_4.contains(Desaturation::OnlyWhenZoomed),
+                by_flashlight: effect.flags_4.contains(Desaturation::ConnectToFlashlight),
+                masked: effect.flags_4.contains(Desaturation::Masked),
+            },
+            tint: [effect.tint.red, effect.tint.green, effect.tint.blue],
+            additive: effect.flags_4.contains(Desaturation::Additive),
+        }
+    }
+
+    /// The game value it follows, as a widget names it.
+    fn input(&self) -> &'static str {
+        let follows = |strength: &ScopeStrength| strength.by_flashlight && strength.intensity > 0.0;
+        if follows(&self.light) || follows(&self.desaturation) { FLASHLIGHT } else { "zero" }
+    }
+}
+
+/// The zoom's index, `None` unzoomed.
+fn zoom_level(states: &GameStates) -> Option<u8> {
+    if states.contains("zoom lvl 2") {
+        Some(1)
+    } else if states.contains("zoom lvl 1") {
+        Some(0)
+    } else {
+        None
+    }
+}
+
+/// Up to three bitmaps blended together in the place of a static element's
+/// sprite (Sapien `0x5CB240`), each read by the sprite's own texture
+/// coordinates: the engine reads no `anchors`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Multitexture {
+    /// The element's color, which the first map is tinted by.
+    pub color: [f32; 4],
+    pub primary: OverlayMap,
+    pub secondary: OverlayMap,
+    pub tertiary: Option<OverlayMap>,
+    /// `0 to 1 blend func`, then `1 to 2 blend func`.
+    pub blends: [MapBlend; 2],
+    pub framebuffer: FramebufferBlend,
+    effectors: Vec<Effector>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverlayMap {
+    pub bitmap: String,
+    /// Repeats on both axes, else clamps.
+    pub wraps: bool,
+    scale: RealVector2d,
+    offset: RealVector2d,
+}
+
+/// How a map of a [`Multitexture`] is read for one state of the game.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShownMap {
+    pub scale: RealVector2d,
+    pub offset: RealVector2d,
+    pub tint: [f32; 3],
+    pub fade: f32,
+}
+
+/// What an [`Effector`] changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EffectorTarget {
+    /// Where the overlay lies on the screen.
+    Quad,
+    /// One map, by the shader's slot.
+    Map(usize),
+}
+
+/// What moves, tints or fades one map, or moves the overlay, by a game value.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Effector {
+    target: EffectorTarget,
+    changes: DestinationType,
+    source: EffectorSource,
+    from: RealBounds,
+    to: RealBounds,
+    tints: [[f32; 3]; 2],
+}
+
+impl Effector {
+    /// The game value it follows, by name.
+    fn input(&self) -> Option<&'static str> {
+        match self.source {
+            EffectorSource::PlayerPitch => Some("camera pitch"),
+            EffectorSource::WeaponAmmoTotal => Some("weapon total ammo"),
+            EffectorSource::WeaponAmmoLoaded => Some("weapon loaded ammo"),
+            EffectorSource::WeaponHeat => Some("weapon heat"),
+            // The engine reads 0 for the first two.
+            EffectorSource::PlayerPitchTangent
+            | EffectorSource::PlayerYaw
+            | EffectorSource::ExplicitUsesLowBound
+            | EffectorSource::WeaponZoomLevel => None,
+        }
+    }
+
+    /// How far it is from its low bound to its high one, 0 to 1.
+    fn share(&self, values: &Values, states: &GameStates) -> f32 {
+        let value = match self.source {
+            EffectorSource::ExplicitUsesLowBound => self.from.lower,
+            // -1 unzoomed, then the zoom's index.
+            EffectorSource::WeaponZoomLevel => zoom_level(states).map_or(-1.0, f32::from),
+            _ => self.input().map_or(0.0, |input| values.get(input)),
+        };
+        let still = self.from.lower == self.from.upper || self.to.lower == self.to.upper;
+        if still { 0.0 } else { ((value - self.from.lower) / (self.from.upper - self.from.lower)).clamp(0.0, 1.0) }
+    }
+
+    fn apply(&self, map: &mut ShownMap, share: f32) {
+        let between = |low: f32, high: f32| low * (1.0 - share) + high * share;
+        let result = between(self.to.lower, self.to.upper);
+        match self.changes {
+            DestinationType::Tint01 => map.tint = std::array::from_fn(|channel| between(self.tints[0][channel], self.tints[1][channel])),
+            DestinationType::HorizontalOffset => map.offset.i += result,
+            DestinationType::VerticalOffset => map.offset.j += result,
+            DestinationType::Fade01 => map.fade = result,
+        }
+    }
+
+    /// Where it puts the overlay, in pixels of the screen right and down. The
+    /// engine writes both axes each time (`0x5CB240`), so the last one counts.
+    fn quad_offset(&self, share: f32) -> RealVector2d {
+        let result = self.to.lower * (1.0 - share) + self.to.upper * share;
+        match self.changes {
+            DestinationType::HorizontalOffset => RealVector2d { i: result, j: 0.0 },
+            DestinationType::VerticalOffset => RealVector2d { i: 0.0, j: result },
+            DestinationType::Tint01 | DestinationType::Fade01 => RealVector2d::ZERO,
+        }
+    }
+}
+
+impl Multitexture {
+    /// `overlay` over an element of `color`. `None` without the two maps every
+    /// overlay of the kit has.
+    fn read(overlay: &OverlayDefinition, color: ArgbColor) -> Option<Self> {
+        let map = |bitmap: &TagReference, wrap: Option<WrapMode>, scale: RealPoint2d, offset: RealPoint2d| {
+            Some(OverlayMap {
+                bitmap: named(&bitmap.path)?,
+                wraps: wrap == Some(WrapMode::Wrap),
+                scale: RealVector2d::from_fn(|axis| if scale[axis] == 0.0 { 1.0 } else { 1.0 / scale[axis] }),
+                offset: offset.as_vector(),
+            })
+        };
+        let blend = |blend: Option<MapBlend>| blend.unwrap_or(MapBlend::Add);
+        let rgb = |color: RealRgbColor| [color.red, color.green, color.blue];
+        let effectors = overlay.effectors.iter().filter_map(|effector| {
+            let changes = effector.destination_type.get()?;
+            // 0x5A8070: a tint's or a fade's bounds are shares.
+            let shares = matches!(changes, DestinationType::Tint01 | DestinationType::Fade01);
+            let share = |bound: f32| (0.0..=1.0).contains(&bound);
+            let bounds = effector.out_bounds;
+            let to = if shares && !(share(bounds.lower) && share(bounds.upper)) { RealBounds { lower: 0.0, upper: 0.0 } } else { bounds };
+            Some(Effector {
+                target: match effector.destination.get()? {
+                    Destination::GeometryOffset => EffectorTarget::Quad,
+                    Destination::PrimaryMap => EffectorTarget::Map(0),
+                    Destination::SecondaryMap => EffectorTarget::Map(1),
+                    Destination::TertiaryMap => EffectorTarget::Map(2),
+                },
+                changes,
+                source: effector.source.get()?,
+                from: effector.in_bounds,
+                to,
+                tints: [rgb(effector.tint_color_lower_bound), rgb(effector.tint_color_upper_bound)],
+            })
+        });
+        Some(Self {
+            color: argb_parts(color),
+            primary: map(&overlay.primary, overlay.primary_wrap_mode.get(), overlay.primary_scale, overlay.primary_offset)?,
+            secondary: map(&overlay.secondary, overlay.secondary_wrap_mode.get(), overlay.secondary_scale, overlay.secondary_offset)?,
+            tertiary: map(&overlay.tertiary, overlay.tertiary_wrap_mode.get(), overlay.tertiary_scale, overlay.tertiary_offset),
+            blends: [blend(overlay._0_to_1_blend_func.get()), blend(overlay._1_to_2_blend_func.get())],
+            framebuffer: FramebufferBlend::from_list_number(u8::try_from(overlay.framebuffer_blend_func.value).unwrap_or(0)),
+            effectors: effectors.collect(),
+        })
+    }
+
+    /// Its maps by the shader's slots.
+    pub fn maps(&self) -> [Option<&OverlayMap>; 3] {
+        [Some(&self.primary), Some(&self.secondary), self.tertiary.as_ref()]
+    }
+
+    /// How each map is read under `values` and `states`.
+    pub fn shown(&self, values: &Values, states: &GameStates) -> [ShownMap; 3] {
+        let mut shown = self.maps().map(|map| ShownMap {
+            scale: map.map_or(RealVector2d::ONE, |map| map.scale),
+            offset: map.map_or(RealVector2d::ZERO, |map| map.offset),
+            tint: [1.0; 3],
+            fade: 1.0,
+        });
+        for effector in &self.effectors {
+            if let EffectorTarget::Map(map) = effector.target {
+                effector.apply(&mut shown[map], effector.share(values, states));
+            }
+        }
+        shown
+    }
+
+    /// How far its effectors move it over the screen, in HUD units.
+    pub fn quad_offset(&self, values: &Values, states: &GameStates) -> RealVector2d {
+        let last = self.effectors.iter().rfind(|effector| effector.target == EffectorTarget::Quad);
+        let pixels = last.map_or(RealVector2d::ZERO, |effector| effector.quad_offset(effector.share(values, states)));
+        pixels * (UNITS_HIGH / SCREEN_PIXELS_HIGH)
+    }
+
+    /// The game values its effectors follow, as many as a widget names.
+    fn inputs(&self) -> [String; 2] {
+        let mut names: Vec<&str> = self.effectors.iter().filter_map(Effector::input).collect();
+        names.dedup();
+        std::array::from_fn(|index| names.get(index).copied().unwrap_or("zero").to_owned())
+    }
+}
+
+/// Where a scope's mask of `size` (in HUD units) lies on the screen: in its
+/// middle, a unit of the game's 640 by 480 screen for each of its own (Sapien
+/// `0x67DF80`). The kinds of mask the engine knows by name keep their shape on
+/// a wide screen, and in a split one the size they have on the whole screen;
+/// any other stretches with its window.
+pub(super) fn scope_mask_place(path: &str, size: RealVector2d, curvature: &Curvature) -> RealAffine2d {
+    const SCREEN: RealVector2d = RealVector2d { i: 640.0, j: 480.0 };
+    let window = curvature.virtual_size;
+    let keeps_shape = ["pistol_scope_mask", "sniper_scope_mask2", "sniper_scope_mask_sm"].iter().any(|name| path.contains(name));
+    let screen = if keeps_shape {
+        let high = if curvature.split == RealVector2d::ONE { window.j } else { window.j * 2.0 };
+        RealVector2d { i: high * 4.0 / 3.0, j: high }
+    } else {
+        window
+    };
+    let size = RealVector2d::from_fn(|axis| size[axis] * screen[axis] / SCREEN[axis]);
+    // The game's half pixel.
+    let middle = RealPoint2d::from_fn(|axis| 0.5 * window[axis] * (1.0 - 1.0 / SCREEN[axis]));
+    RealAffine2d {
+        across: RealVector2d { i: size.i, j: 0.0 },
+        down: RealVector2d { i: 0.0, j: size.j },
+        position: middle - size * 0.5,
+    }
+}
+
+/// Where a scope's mask is drawn: before every element (`0x599A10`), as it
+/// darkens what is there.
+const BEHIND_THE_HUD: i32 = -1;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MeterPlace {
@@ -223,8 +547,9 @@ macro_rules! meter {
 }
 
 impl Sprite {
-    /// A static element: its bitmap tinted. One with no colour at all draws
-    /// nothing: the alpha masks some meters are given as statics.
+    /// A static element: its bitmap tinted. One with no color at all adds
+    /// nothing and covers nothing, so it is left out: the alpha masks some
+    /// meters are given as statics.
     fn tinted(spot: Spot, bitmap: &TagReference, color: ArgbColor, sequence: i16) -> Self {
         let bitmap = if color.0 == 0 { None } else { named(&bitmap.path) };
         Self { spot, bitmap, look: CeLook::Tint(argb_parts(color)), sequence }
@@ -242,9 +567,11 @@ impl Sprite {
 
     /// Its widget, or `None` where it has no bitmap to draw.
     fn widget(self, name: &str, anchor: &str, source: (&'static str, usize)) -> Option<Widget> {
-        let input = match &self.look {
-            CeLook::Meter { input, .. } => input.clone(),
-            CeLook::Tint(_) => "zero".to_owned(),
+        let external_inputs = match &self.look {
+            CeLook::Meter { input, .. } => [input.clone(), "zero".to_owned()],
+            CeLook::Multitexture(maps) => maps.inputs(),
+            CeLook::ScopeMask(filter) => [filter.input(), "zero"].map(str::to_owned),
+            CeLook::Tint(_) => ["zero", "zero"].map(str::to_owned),
         };
         Some(Widget {
             source,
@@ -260,7 +587,7 @@ impl Sprite {
             },
             base: Base {
                 name: name.to_owned(),
-                external_inputs: [input, "zero".to_owned()],
+                external_inputs,
                 flat: true,
                 placements: vec![place(anchor, self.spot)],
                 ce: Some(self.look),
@@ -460,6 +787,18 @@ impl Hud {
             let sprite = Sprite::tinted(spot!(item), &item.interface_bitmap, item.default_color, item.sequence_index);
             let widget = sprite.widget(&format!("static {index}"), anchor_of(item.anchor.get()), ("static elements", index));
             self.add("weapon", widget, &[("static elements", index)], None);
+            for (part, overlay) in item.multitex_overlay.iter().enumerate() {
+                let Some(maps) = Multitexture::read(overlay, item.default_color) else { continue };
+                let sprite = Sprite {
+                    spot: spot!(item),
+                    bitmap: named(&item.interface_bitmap.path),
+                    look: CeLook::Multitexture(Arc::new(maps)),
+                    sequence: item.sequence_index,
+                };
+                let name = format!("static {index} overlay {part}");
+                let widget = sprite.widget(&name, anchor_of(item.anchor.get()), ("static elements", index));
+                self.add("weapon", widget, &[("static elements", index)], None);
+            }
         }
         for (index, item) in hud.meter_elements.iter().enumerate().filter(|(_, item)| fits(item.can_use_on_map_type.get())) {
             let state = item.state_attached_to.name().unwrap_or_default();
@@ -513,8 +852,9 @@ impl Hud {
                 self.add("weapon", widget, &[("overlay elements", index), ("Overlays", part)], None);
             }
         }
-        for (index, effect) in hud.screen_effect.iter().enumerate() {
-            self.scope_mask(index, effect);
+        // The engine reads the first alone (0x599A10).
+        if let Some(effect) = hud.screen_effect.first() {
+            self.scope_mask(effect);
         }
         for (index, crosshair) in hud.crosshairs.iter().enumerate() {
             let aims = crosshair.crosshair_type.get() == Some(wphi::WeaponHudCrosshairBlockStructCrosshairType::Aim);
@@ -524,18 +864,18 @@ impl Hud {
         }
     }
 
-    /// A scope mask, over the whole screen while zoomed in. Only its alpha
-    /// darkens: its colours (a grey plate round a white frame) never show, so
-    /// it draws black.
-    fn scope_mask(&mut self, index: usize, effect: &wphi::GlobalHudScreenEffectDefinitionStruct) {
+    /// A scope's mask, over the whole screen while zoomed in (Sapien
+    /// `0x67F290`), with what else the effect does to the picture.
+    fn scope_mask(&mut self, effect: &wphi::GlobalHudScreenEffectDefinitionStruct) {
         let mask = Sprite {
             spot: Spot { offset: RealVector2d::ZERO, scale: RealVector2d::ZERO },
             bitmap: named(if self.split { &effect.mask_splitscreen.path } else { &effect.mask_fullscreen.path }),
-            look: CeLook::Tint([0.0, 0.0, 0.0, 1.0]),
+            look: CeLook::ScopeMask(ScopeFilter::read(effect)),
             sequence: 0,
         };
-        let Some(mut widget) = mask.widget(&format!("scope mask {index}"), "center", ("screen effect", index)) else { return };
+        let Some(mut widget) = mask.widget("scope mask 0", "center", ("screen effect", 0)) else { return };
         widget.base.fills_screen = true;
+        widget.base.sort_layer = BEHIND_THE_HUD;
         widget.base.placements.clear();
         // The mask's own `flags`, the first of the effect's four.
         if effect.flags.contains(wphi::GlobalHudScreenEffectDefinitionStructFlags::OnlyWhenZoomed) {
@@ -549,15 +889,7 @@ impl Hud {
             if overlay.flags.contains(wphi::WeaponHudCrosshairItemBlockStructFlags::ShowOnlyWhenZoomed) {
                 continue;
             }
-            let mut sprite =
-                Sprite::of_sheet(spot!(overlay), &crosshair.crosshair_bitmap, overlay.default_color, overlay.sequence_index);
-            // A crosshair's colour leaves its alpha at nothing: it shows
-            // whole.
-            if let CeLook::Tint(tint) = &mut sprite.look
-                && tint[3] == 0.0
-            {
-                tint[3] = 1.0;
-            }
+            let sprite = Sprite::of_sheet(spot!(overlay), &crosshair.crosshair_bitmap, overlay.default_color, overlay.sequence_index);
             let widget = sprite.widget(&format!("crosshair {part}"), "crosshair", ("crosshairs", index));
             self.add("crosshair", widget, &[("crosshairs", index), ("Crosshair overlays", part)], None);
         }
@@ -648,4 +980,42 @@ fn place(anchor: &str, spot: Spot) -> Placement {
 /// 0x63E810 supplies a default scale only for the two primary unit meters.
 fn unit_meter_scale(stored: i16, default: f32) -> f32 {
     if stored == 0 { default } else { f32::from(stored) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 0x5CB240: an effector of the quad moves it along one axis and puts the
+    /// other back, so of two the last counts. It leaves the maps alone.
+    #[test]
+    fn a_geometry_effector_moves_the_overlay() {
+        let effector = |changes: DestinationType, to: f32| Effector {
+            target: EffectorTarget::Quad,
+            changes,
+            source: EffectorSource::WeaponHeat,
+            from: RealBounds { lower: 0.0, upper: 1.0 },
+            to: RealBounds { lower: 0.0, upper: to },
+            tints: [[1.0; 3]; 2],
+        };
+        let map = || OverlayMap { bitmap: "map".to_owned(), wraps: false, scale: RealVector2d::ONE, offset: RealVector2d::ZERO };
+        let mut overlay = Multitexture {
+            color: [1.0; 4],
+            primary: map(),
+            secondary: map(),
+            tertiary: None,
+            blends: [MapBlend::Multiply, MapBlend::Add],
+            framebuffer: FramebufferBlend::AlphaBlend,
+            effectors: vec![effector(DestinationType::HorizontalOffset, 36.0)],
+        };
+        let mut values = Values::default();
+        values.0.insert("weapon heat".to_owned(), 0.5);
+        let states = GameStates::default();
+        // 18 of the screen's 720 pixels are 24 of the HUD's 960 units.
+        assert_eq!(overlay.quad_offset(&values, &states), RealVector2d { i: 24.0, j: 0.0 });
+        assert_eq!(overlay.shown(&values, &states)[0].offset, RealVector2d::ZERO);
+        overlay.effectors.push(effector(DestinationType::VerticalOffset, 72.0));
+        assert_eq!(overlay.quad_offset(&values, &states), RealVector2d { i: 0.0, j: 48.0 });
+        assert_eq!(overlay.inputs()[0], "weapon heat");
+    }
 }

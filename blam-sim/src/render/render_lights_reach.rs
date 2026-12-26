@@ -18,7 +18,7 @@ use crate::game::game_clock::{TimeWrap, game_time_input};
 use crate::objects::light_priority::LightPriority;
 use crate::objects::object_lights_reach::{CheapFalloff, CheapLightDefinition, ReachLightMethod, ReachLitLight, light_axes};
 use crate::render::render_view::View;
-use crate::structures::structure_lighting_info_reach::{BungieLightType, GenericLightShape, GenericLightType, MaxLight, StructureLightingInfo};
+use crate::structures::structure_lighting_info_reach::{BungieLightType, GenericLightShape, GenericLightType, MaxLight, ScreenSpaceLightShaderOverride, StructureLightingInfo};
 use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
 
 /// Up to this a light gives nothing (`S 0x140B98720`).
@@ -178,6 +178,21 @@ pub struct LightClip {
     pub half: [f32; 3],
 }
 
+impl LightClip {
+    /// As far as a light reaches, to be [`Self::cut`].
+    fn of_reach(end: f32) -> Self {
+        Self { center: [0.0; 3], half: [end; 3] }
+    }
+
+    /// One axis from `negative` to `positive`, which may stand the wrong way
+    /// round (`S 0x141152860`).
+    fn cut(&mut self, axis: usize, positive: f32, negative: f32) {
+        let (high, low) = if negative >= positive { (negative, positive) } else { (positive, negative) };
+        self.half[axis] = (high - low) * 0.5;
+        self.center[axis] = (high + low) * 0.5;
+    }
+}
+
 /// A light as the game's screen light shader takes it (`X 0x826A1270`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReachScreenLight {
@@ -199,6 +214,9 @@ pub struct ReachScreenLight {
     /// scene's share.
     pub cheap: bool,
     pub clip: Option<LightClip>,
+    /// The shader that a structure light names; `None` lights with the usual
+    /// surface.
+    pub shader: Option<ScreenSpaceLightShaderOverride>,
 }
 
 impl ReachScreenLight {
@@ -216,6 +234,7 @@ impl ReachScreenLight {
             specular: false,
             cheap: true,
             clip: None,
+            shader: None,
         }
     }
 
@@ -245,7 +264,16 @@ impl ReachScreenLight {
                 .then(|| light_frustum(definition.shape, instance.bungie_light_type, definition.aspect, definition.hotspot_cutoff_size)),
             specular: instance.flags.screen_space_light_has_specular,
             cheap: false,
-            clip: None,
+            // Only without a frustum, and always on all three axes
+            // (`S 0x140B97EA0`).
+            clip: (definition.flags.has_clipping_planes && definition.light_type != GenericLightType::Spot).then(|| {
+                let mut clip = LightClip::of_reach(far.upper);
+                for (axis, planes) in definition.clipping_planes.iter().enumerate() {
+                    clip.cut(axis, planes.upper, planes.lower);
+                }
+                clip
+            }),
+            shader: info.shader_of(instance),
         })
     }
 
@@ -279,6 +307,8 @@ impl ReachScreenLight {
             specular: lit.specular,
             cheap: lit.cheap,
             clip,
+            // A `light` tag names no shader.
+            shader: None,
         }
     }
 
@@ -382,17 +412,14 @@ fn shadow_side(quality: &str) -> u32 {
 /// reaches (`S 0x141152240`).
 fn light_clip(light: &TagStruct<'_>) -> Option<LightClip> {
     let end = light.real("attenuation end distance");
-    let mut clip = LightClip { center: [0.0; 3], half: [end; 3] };
+    let mut clip = LightClip::of_reach(end);
     let mut any = false;
     let axes = [("clip x", "clip +x", "clip -x"), ("clip y", "clip +y", "clip -y"), ("clip z", "clip +z", "clip -z")];
     for (axis, (flag, positive, negative)) in axes.into_iter().enumerate() {
         if !light.has_flag("clip flags", flag) {
             continue;
         }
-        let (positive, negative) = (light.real(positive), light.real(negative));
-        let (high, low) = if negative >= positive { (negative, positive) } else { (positive, negative) };
-        clip.half[axis] = (high - low) * 0.5;
-        clip.center[axis] = (high + low) * 0.5;
+        clip.cut(axis, light.real(positive), light.real(negative));
         any = true;
     }
     any.then_some(clip)
@@ -473,7 +500,12 @@ pub fn highest_priority_lights(listed: impl IntoIterator<Item = (u32, TakenLight
 mod tests {
     use super::*;
     use blam_tags::game::GameId;
+    use blam_tags::math::{RealBounds, RealRgbColor};
     use blam_tags::{TagFieldData, TagFile};
+
+    use crate::structures::structure_lighting_info_reach::{
+        GenericLightDefinition, GenericLightFlags, GenericLightInstance, lights_add_max_light_in_lighting_info,
+    };
 
     fn by(priorities: &[f32]) -> Vec<(u32, TakenLight)> {
         priorities.iter().enumerate().map(|(light, &priority)| (light as u32, TakenLight::By(priority))).collect()
@@ -558,6 +590,42 @@ mod tests {
         let clip = ReachLightDetails::read(&tag.root()).clip.expect("a box");
         assert!((clip.half[0] - 0.775).abs() < 1e-6 && (clip.center[0] - 0.725).abs() < 1e-6, "{clip:?}");
         assert_eq!((&clip.half[1..], &clip.center[1..]), (&[1.5, 1.5][..], &[0.0, 0.0][..]));
+    }
+
+    /// A light of the structure takes its definition's six planes with the flag
+    /// alone, a spot never; and the shader its instance names.
+    #[test]
+    fn a_structure_light_has_the_box_of_its_definition() {
+        let light = |light_type: GenericLightType, has_clipping_planes: bool| {
+            let shader = ScreenSpaceLightShaderOverride { albedo_blend: 0.5, ..ScreenSpaceLightShaderOverride::default() };
+            let info = StructureLightingInfo {
+                definitions: vec![GenericLightDefinition {
+                    light_type,
+                    flags: GenericLightFlags { has_clipping_planes, ..GenericLightFlags::default() },
+                    color: RealRgbColor { red: 1.0, green: 1.0, blue: 1.0 },
+                    intensity: 1.0,
+                    hotspot_cutoff_size: 1.0,
+                    far_attenuation_bounds: RealBounds { lower: 1.0, upper: 9.0 },
+                    // The last pair stands the wrong way round.
+                    clipping_planes: [RealBounds { lower: -1.0, upper: 3.0 }, RealBounds { lower: -2.0, upper: 2.0 }, RealBounds { lower: 4.0, upper: 0.0 }],
+                    ..GenericLightDefinition::default()
+                }],
+                instances: vec![GenericLightInstance {
+                    bungie_light_type: BungieLightType::ScreenSpaceLight,
+                    shader_reference_index: if has_clipping_planes { 0 } else { -1 },
+                    ..GenericLightInstance::default()
+                }],
+                shader_overrides: vec![shader],
+            };
+            let made = lights_add_max_light_in_lighting_info(0, &info);
+            ReachScreenLight::of_structure(&made[0], &info).expect("a light")
+        };
+        let cut = light(GenericLightType::Omni, true);
+        assert_eq!(cut.clip, Some(LightClip { center: [1.0, 0.0, 2.0], half: [2.0, 2.0, 2.0] }));
+        assert_eq!(cut.shader.map(|shader| shader.albedo_blend), Some(0.5));
+        let whole = light(GenericLightType::Omni, false);
+        assert_eq!((whole.clip, whole.shader), (None, None));
+        assert_eq!(light(GenericLightType::Spot, true).clip, None);
     }
 
     #[test]

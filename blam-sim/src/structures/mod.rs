@@ -5,6 +5,7 @@
 //! game suffix.
 
 pub mod cluster_partitions;
+pub mod effect_decals_reach;
 pub mod instance_collector;
 pub mod structure_bsp_constants;
 pub mod structure_cluster_palettes;

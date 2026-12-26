@@ -1,5 +1,6 @@
-//! The blur along the camera's movement in Halo 3 and ODST, and ODST's `motion
-//! suck` of a screen effect: explicit shader 81 (Halo 3 Sapien `0x1407E91B0`,
+//! The blur along the camera's movement in Halo 3 and ODST, and the `motion
+//! suck` of a screen effect in ODST, Halo 4 and Halo 2 Anniversary: the kit's
+//! `displacement_motion_blur`, explicit shader 81 (Halo 3 Sapien `0x1407E91B0`,
 //! `0x140825B20`; ODST `0x1408735B0`, `0x1408D1300`).
 //!
 //! Each pixel looks up where its point of the world stood a frame ago and is
@@ -8,11 +9,12 @@
 //! where it is 0, ODST where it is 1. The suck moves the world before that look
 //! back, so it blurs a standing camera too.
 //!
-//! The games' numbers stand in `rasterizer_globals`.
+//! The games' numbers stand in `rasterizer_globals`. The shaders can also apply
+//! the distortion; here that is a pass of its own before this one.
 
 use std::sync::Arc;
 
-use blam_shade::interface::TextureKind;
+use blam_shade::shader_library::engine_shaders::{HALO3_MOTION_BLUR, HALO4_MOTION_BLUR};
 use blam_shade::uniform_writer::UniformValue;
 use blam_sim::render::render_view::{Mat4, View, mat_mul, mat_row, mat_vec};
 use blam_tags::math::real_math::{distance, dot};
@@ -25,20 +27,17 @@ use crate::render::picture_rules::MotionBlurSource;
 use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_game_frame::{FrameGame, StageList};
 use crate::render::render_scene_sink::SceneSink;
-use crate::render::render_stages::{DrawOverrides, OverrideValue, StageDesc, TargetDesc, TargetRef, TargetSet};
-use crate::render::screen_postprocess::{ScreenPass, ScreenQuad, quad_pass, screen_state};
+use crate::render::render_stages::{ClearValues, DrawOverrides, OverrideValue, StageDesc, TargetDesc, TargetRef, TargetSet, TargetSize};
+use crate::render::screen_postprocess::{ScreenQuad, corner_mesh, kit_pass, screen_state};
 use crate::render::views::render_view_frame::ViewFrame;
-use crate::render_methods::material_build::request_ahead;
 use crate::render_methods::render_method_submit::{DrawContext, EntryName, MaterialTexture};
 use crate::render_methods::shader_pass::DrawSlots;
+use crate::sky_atm::atmosphere_fog_halo4::engine_texture;
+use crate::sky_atm::atmosphere_fog_reach::shader_matrix;
 
 /// The blur of one view.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MotionBlur {
-    /// World to clip space a frame ago. What a view writes here is its own
-    /// matrix, after the suck: that is the answer for a camera that stands. Only
-    /// the frame that is drawn knows its last one.
-    pub previous: Mat4,
     /// Halo 3: the longest blur along x and y as a share of the picture, then
     /// what the movement is multiplied with. ODST: the longest blur in pixels and
     /// the share of the movement in one step.
@@ -53,25 +52,19 @@ const SOURCE: TargetRef = TargetRef::Frame(TargetId::PostSource);
 
 const MOTION_BLUR: EntryName = EntryName("motion blur");
 
-/// The stage's numbers. The pass has no member of this name: it works its own
-/// rows out of them.
+/// The stage's numbers. The shaders have no member of this name: each draw
+/// works their constants out of them, for the camera and the part of the picture
+/// it draws ([`picture_window`]).
 const NUMBERS: &str = "motion";
 
-/// Four rows of a matrix from `(pixel, depth)` to the clip space of a frame ago,
-/// `scale`, `center_size`, then the suck and a flag. As the stage's numbers the
-/// flag says whether the camera's own movement counts, as the shader's rows
-/// whether anything moved.
-const ROWS: usize = 7;
-
-/// The shader's rows: the stage's, then the part of the whole picture the draw
-/// is ([`picture_window`]), by which its clear middle is the picture's.
-const SHADER_ROWS: usize = ROWS + 1;
+/// Of the camera's blur: `scale`, `center_size`, then the suck and whether the
+/// camera's own movement counts.
+const ROWS: usize = 3;
 
 #[derive(Debug)]
 pub(crate) struct MotionBlurPass {
     quad: ScreenQuad,
-    scale: [f32; 4],
-    center_size: [f32; 4],
+    blur: MotionBlur,
 }
 
 impl MotionBlurPass {
@@ -79,12 +72,13 @@ impl MotionBlurPass {
         self.quad.rebase(at);
     }
 
-    /// `None` without the game's `rasterizer_globals`, which is noted.
+    /// `None`, with a note, without the game's `rasterizer_globals` or the kit's
+    /// shader.
     pub(crate) fn load(cx: &LoadCx<'_>, sink: &mut SceneSink, source: MotionBlurSource) -> Result<Option<Self>, LoadError> {
         let Some(globals) = cx.tags.noted(cx.tags.tag((b"rasg", r"globals\rasterizer_globals"))) else { return Ok(None) };
         let root = globals.root();
         let real = |name: &str| root.real_or(name, 0.0);
-        let (scale, center_size, text) = match source {
+        let (scale, center_size) = match source {
             MotionBlurSource::Halo3 => {
                 // The game runs 2 to 20 steps, whatever the tag says.
                 let steps = real("number of taps").clamp(2.0, 20.0);
@@ -92,30 +86,37 @@ impl MotionBlurPass {
                 (
                     [real("max blur x"), real("max blur y"), real("blur scale x"), real("blur scale y")],
                     [falloff, falloff, steps, real("expected dt")],
-                    HALO3_TEXT,
                 )
             }
             MotionBlurSource::Odst => {
-                let (scale, center_size) = odst_numbers(real("max blur"), real("blur scale"), [real("center falloff x"), real("center falloff y")]);
-                (scale, center_size, ODST_TEXT)
+                odst_numbers(real("max blur"), real("blur scale"), [real("center falloff x"), real("center falloff y")])
             }
         };
-        let pass = quad_pass("motion blur", SHADER_ROWS, &[TextureKind::D2, TextureKind::D2], &format!("{BEFORE_WGSL}{text}"))
-            .entry(MOTION_BLUR)
-            .state(PassState { write_mask: [wgpu::ColorWrites::COLOR.bits() as u8, 0, 0, 0], ..screen_state() })
-            .texture("picture", MaterialTexture::frame(SOURCE, SamplerState::bilinear_clamp()))
-            .texture("depth", MaterialTexture::frame(TargetRef::Depth, SamplerState::point_clamp()))
-            .draw_values(&["rows"], Arc::new(write_rows))
+        let pass = kit_pass(cx.materials()?, MOTION_BLUR, HALO3_MOTION_BLUR).and_then(|pass| {
+            let pass = pass
+                .state(color_only())
+                .texture("ldr_buffer", MaterialTexture::frame(SOURCE, SamplerState::bilinear_clamp()))
+                .texture("distortion_depth_buffer", MaterialTexture::frame(TargetRef::Depth, SamplerState::point_clamp()));
+            match source {
+                MotionBlurSource::Halo3 => pass.draw_values(&HALO3_NAMES, Arc::new(write_halo3)),
+                MotionBlurSource::Odst => pass.draw_values(&ODST_NAMES, Arc::new(write_odst)),
+            }
             .build()
-            .map_err(LoadError::Failed)?;
-        request_ahead(cx.sink, &*pass);
-        Ok(Some(Self { quad: ScreenQuad::new(sink, MOTION_BLUR, pass), scale, center_size }))
+        });
+        match pass {
+            Ok(pass) => {
+                let quad = ScreenQuad::on(sink, MOTION_BLUR, pass, corner_mesh);
+                Ok(Some(Self { quad, blur: MotionBlur { scale, center_size } }))
+            }
+            Err(why) => {
+                cx.note(format!("the picture has no motion blur: {why}"));
+                Ok(None)
+            }
+        }
     }
 
-    /// The blur of `view` while its camera stands. `suck`: how far the screen
-    /// effects pull the world.
-    pub(crate) fn of(&self, view: &View, suck: Option<[f32; 3]>) -> MotionBlur {
-        MotionBlur { previous: moved(&view.view_projection(), suck.unwrap_or_default()), scale: self.scale, center_size: self.center_size }
+    pub(crate) fn blur(&self) -> MotionBlur {
+        self.blur
     }
 
     /// `hdr`: the format of the lit picture.
@@ -127,13 +128,17 @@ impl MotionBlurPass {
     /// alone.
     pub(crate) fn stages<G: FrameGame>(&self, view: &View, blur: &MotionBlur, suck: Option<[f32; 3]>, camera: bool, slot: G::Slot, out: &mut StageList<G>) {
         let [x, y, z] = suck.unwrap_or_default();
-        let [a, b, c, d] = pixel_to_clip(&blur.previous, view);
-        let rows = [a, b, c, d, blur.scale, blur.center_size, [x, y, z, if camera { 1.0 } else { 0.0 }]];
+        let rows = [blur.scale, blur.center_size, [x, y, z, if camera { 1.0 } else { 0.0 }]];
         let numbers = DrawOverrides { values: vec![(None, NUMBERS, OverrideValue::Rows(Arc::from(rows)))], ..DrawOverrides::default() };
         out.push(slot, StageDesc::copy(StageId::FrameCopy, TargetRef::Hdr, SOURCE));
         let targets = TargetSet { color: vec![TargetRef::Hdr], depth: None, inputs: Vec::new() };
         out.push(slot, self.quad.draw(StageId::MotionBlur, view, targets, &[SOURCE, TargetRef::Depth], numbers));
     }
+}
+
+/// The alpha of the lit picture is more than this pass knows of: it stays.
+fn color_only() -> PassState {
+    PassState { write_mask: [wgpu::ColorWrites::COLOR.bits() as u8, 0, 0, 0], ..screen_state() }
 }
 
 /// ODST's `pixel_blur_constants` and `crosshair_constants`. It takes six steps
@@ -155,23 +160,75 @@ fn pixel_to_clip(previous: &Mat4, view: &View) -> Mat4 {
     mat_mul(&moved(previous, view.position), &view.relative_world())
 }
 
-fn write_rows(draw: &DrawContext<'_>, slots: &mut DrawSlots<'_>) {
-    let numbers = draw.overrides.and_then(|overrides| overrides.values.iter().find(|(_, name, _)| *name == NUMBERS));
-    let Some((_, _, OverrideValue::Rows(numbers))) = numbers else { return };
-    let Ok(mut rows) = <[[f32; 4]; ROWS]>::try_from(&numbers[..]) else { return };
-    let [x, y, z, camera] = rows[6];
-    let last = if camera > 0.0 { last_camera(draw.frame, draw.view) } else { None };
-    rows[..4].copy_from_slice(&looking_back(last, draw.view, [x, y, z]));
-    let [.., expected] = rows[5];
-    if expected > 0.0 && draw.frame.dt > SHORTEST_FRAME {
-        rows[4][2] *= expected / draw.frame.dt;
-        rows[4][3] *= expected / draw.frame.dt;
+/// The numbers of a stage of this file.
+fn numbers<const N: usize>(draw: &DrawContext<'_>) -> Option<[[f32; 4]; N]> {
+    let given = draw.overrides?.values.iter().find(|(_, name, _)| *name == NUMBERS);
+    let Some((_, _, OverrideValue::Rows(rows))) = given else { return None };
+    <[[f32; 4]; N]>::try_from(&rows[..]).ok()
+}
+
+/// How the world of a draw stood a frame ago.
+struct Look {
+    /// From (pixel, depth) to clip space.
+    back: Mat4,
+    moved: bool,
+}
+
+impl Look {
+    fn of(draw: &DrawContext<'_>, [x, y, z, camera]: [f32; 4]) -> Self {
+        let last = if camera > 0.0 { last_camera(draw.frame, draw.view) } else { None };
+        Self { back: looking_back(last, draw.view, [x, y, z]), moved: last.is_some() || [x, y, z] != [0.0; 3] }
     }
-    rows[6][3] = if last.is_some() || [x, y, z] != [0.0; 3] { 1.0 } else { 0.0 };
-    let mut drawn = [[0.0; 4]; SHADER_ROWS];
-    drawn[..ROWS].copy_from_slice(&rows);
-    drawn[ROWS] = picture_window(draw.overrides);
-    slots.set(0, UniformValue::Rows(&drawn));
+}
+
+const HALO3_NAMES: [&str; 6] = [
+    "ps_displacement_screen_to_world", "ps_displacement_previous_view_projection", "ps_displacement_blur_max_and_scale",
+    "ps_displacement_misc_values", "ps_displacement_crosshair_center", "ps_displacement_num_taps",
+];
+
+/// From the shader's clip space, whose y runs against the stored rows, to
+/// (pixel, depth).
+fn halo3_clip_to_pixel([width, height]: [f32; 2]) -> Mat4 {
+    [[0.5 * width, 0.0, 0.0, 0.0], [0.0, -0.5 * height, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.5 * width, 0.5 * height, 0.0, 1.0]]
+}
+
+/// Lengths and the clear middle are the whole picture's, of which a still's tile
+/// is a window.
+fn write_halo3(draw: &DrawContext<'_>, slots: &mut DrawSlots<'_>) {
+    let Some([scale, center, suck]) = numbers::<ROWS>(draw) else { return };
+    let look = Look::of(draw, suck);
+    let [falloff, _, steps, expected] = center;
+    let speed = if expected > 0.0 && draw.frame.dt > SHORTEST_FRAME { expected / draw.frame.dt } else { 1.0 };
+    let [left, bottom, wide, high] = picture_window(draw.overrides);
+    let flip: Mat4 = [[1.0, 0.0, 0.0, 0.0], [0.0, -1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    // The game's first matrix gives the world and its second the last frame's
+    // clip space. `back` goes there in one step, so the first gives the pixel.
+    slots.set(0, UniformValue::Matrix(&shader_matrix(&halo3_clip_to_pixel(draw.view.size.map(|side| side.max(1) as f32)))));
+    slots.set(1, UniformValue::Matrix(&shader_matrix(&mat_mul(&flip, &look.back))));
+    slots.set(2, UniformValue::Vec4([scale[0] / wide, scale[1] / high, scale[2] * speed, -scale[3] * speed]));
+    slots.set(3, UniformValue::Vec4([steps, 0.0, 0.0, falloff * wide * high]));
+    slots.set(4, UniformValue::Vec4([(1.0 - 2.0 * left - wide) / wide, (2.0 * bottom + high - 1.0) / high, 0.0, 0.0]));
+    slots.set(5, UniformValue::Int(if look.moved { steps as i32 } else { 0 }));
+}
+
+const ODST_NAMES: [&str; 5] = ["vs_resolution_constants", "screen_constants", "combined3", "pixel_blur_constants", "crosshair_constants"];
+
+/// As Halo 3's, in pixels.
+fn write_odst(draw: &DrawContext<'_>, slots: &mut DrawSlots<'_>) {
+    let Some([scale, center, suck]) = numbers::<ROWS>(draw) else { return };
+    let look = Look::of(draw, suck);
+    let [width, height] = draw.view.size.map(|side| side.max(1) as f32);
+    let [left, bottom, wide, high] = picture_window(draw.overrides);
+    let [longest, step, ..] = scale;
+    let step = if look.moved { step } else { 0.0 };
+    let [x, y] = [center[0], center[1]].map(f32::sqrt);
+    let to_pixel: Mat4 = [[0.5 * width, 0.0, 0.0, 0.0], [0.0, 0.5 * height, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.5 * width, 0.5 * height, 0.0, 1.0]];
+    slots.set(0, UniformValue::Vec4([width, height, width.recip(), height.recip()]));
+    slots.set(1, UniformValue::Vec4([width.recip(), height.recip(), 1.0, 1.0]));
+    slots.set(2, UniformValue::Matrix(&shader_matrix(&mat_mul(&to_pixel, &look.back))));
+    slots.set(3, UniformValue::Vec4([center[2] * step, longest, step, 2.0 * step]));
+    // The game's rows run from the top down.
+    slots.set(4, UniformValue::Vec4([x * wide / width, -y * high / height, x * (left - 0.5), -y * (bottom - 0.5)]));
 }
 
 /// From (pixel, depth) of `view` to the clip space of `last`, the camera of the
@@ -209,173 +266,151 @@ fn last_camera(frame: &ViewFrame, view: &View) -> Option<Mat4> {
     (previous.view_projection != now && near && alike(3) && alike(1)).then_some(previous.view_projection)
 }
 
-/// The effect-only displacement path of the Halo 4 and H2A kits. Their
-/// `displacement_motion_blur` shader applies a pull in screen space before
-/// its six point taps; it does not reconstruct world position from depth.
+/// The suck of a screen effect in Halo 4 and Halo 2 Anniversary: a pull in the
+/// picture itself, before the shader's six taps. The camera's own blur there
+/// reads a target of movements, which this preview leaves at rest.
 pub(crate) struct Halo4Suck {
-    pass: ScreenPass,
-    max_pixels: f32,
-    step: f32,
+    quad: ScreenQuad,
+    /// `max blur` of `rasterizer_globals`.
+    most: f32,
+    /// Twice its `blur scale`.
+    scale: f32,
 }
 
+/// The movements that `displacement_motion_blur` reads: none.
+const STILL: TargetRef = TargetRef::Frame(TargetId::StillDisplacement);
+
+const HALO4_NAMES: [&str; 4] = ["vs_resolution_constants", "ps_resolution_constants", "ps_motionSuckVectorAndLength", "ps_pixel_blur_constants"];
+
+/// Of the suck: [`Halo4Suck::pull`], then `scale` and `most`.
+const SUCK_ROWS: usize = 2;
+
 impl Halo4Suck {
-    pub(crate) fn load(cx: &LoadCx<'_>) -> Option<Self> {
-        let globals = cx.tags.noted(cx.tags.tag((b"rasg", r"globals\rasterizer_globals")))?;
+    /// `None`, with a note, without the game's `rasterizer_globals` or the kit's
+    /// shader.
+    pub(crate) fn load(cx: &LoadCx<'_>, sink: &mut SceneSink) -> Result<Option<Self>, LoadError> {
+        let Some(globals) = cx.tags.noted(cx.tags.tag((b"rasg", r"globals\rasterizer_globals"))) else { return Ok(None) };
         let root = globals.root();
         let scale = root.real("blur scale") * 2.0;
         let most = root.real("max blur");
         if scale <= 0.0 || most <= 0.0 {
-            return None;
+            return Ok(None);
         }
-        let pass = ScreenPass::new("halo4 screen motion suck", 1, HALO4_SUCK_ROWS, HALO4_SUCK_TEXT);
-        cx.sink.stage(pass.stage());
-        // `ps_pixel_blur_constants`: the limit before scaling the taps and
-        // the total scale split across the six taps. The shader measures the
-        // displacement in its reference 1920 x 1080 space.
-        Some(Self { pass, max_pixels: most * 1920.0 * 0.25 / scale, step: scale / 6.0 })
+        let materials = cx.materials()?;
+        let named = |names: &[&'static str]| engine_texture(materials, HALO4_MOTION_BLUR, 0, names).map_err(|why| why.to_string());
+        let pass = || {
+            let picture = named(&["ps_ldr_buffer", "ps_ldr_buffer_texture", "ps_ldr_bufferTexture"])?;
+            let movement = named(&["ps_displacement_sampler", "ps_displacement_sampler_texture", "ps_displacement_samplerTexture"])?;
+            kit_pass(materials, MOTION_BLUR, HALO4_MOTION_BLUR)?
+                .state(color_only())
+                // The taps take the engine's point sampler.
+                .texture(picture, MaterialTexture::frame(SOURCE, SamplerState::point_clamp()))
+                .texture(movement, MaterialTexture::frame(STILL, SamplerState::point_clamp()))
+                .value("ps_motionSuckEnabled", UniformValue::Bool(true))
+                .draw_values(&HALO4_NAMES, Arc::new(write_suck))
+                .build()
+        };
+        match pass() {
+            Ok(pass) => Ok(Some(Self { quad: ScreenQuad::on(sink, MOTION_BLUR, pass, corner_mesh), most, scale })),
+            Err(why) => {
+                cx.note(format!("screen effects do not pull the picture: {why}"));
+                Ok(None)
+            }
+        }
+    }
+
+    /// `hdr`: the format of the lit picture.
+    pub(crate) fn targets(&self, hdr: wgpu::TextureFormat, out: &mut Vec<TargetDesc>) {
+        out.push(TargetDesc::full(TargetId::PostSource, hdr));
+        out.push(TargetDesc { id: TargetId::StillDisplacement, format: wgpu::TextureFormat::Rgb10a2Unorm, size: TargetSize::Fixed([1, 1]) });
     }
 
     pub(crate) fn stages<G: FrameGame>(&self, view: &View, suck: [f32; 3], slot: G::Slot, out: &mut StageList<G>) {
-        let Some(rows) = self.rows(view, suck) else { return };
+        let Some(pull) = pull(view, suck) else { return };
+        // What the shader takes as no movement.
+        let rest = 512.0 / 1023.0;
+        out.push(slot, StageDesc {
+            targets: TargetSet { color: vec![STILL], ..TargetSet::default() },
+            clear: Some(ClearValues { color: Some([rest, rest, 0.0, 0.0]), ..ClearValues::default() }),
+            ..StageDesc::clear(StageId::Clear)
+        });
         out.push(slot, StageDesc::copy(StageId::FrameCopy, TargetRef::Hdr, SOURCE));
-        out.push(slot, self.pass.draw(StageId::MotionBlur, &[SOURCE], TargetRef::Hdr, &rows));
-    }
-
-    /// The pass's rows: the point the world is pulled toward as a share of the
-    /// whole picture, the limit and the strength of a step, then the part of
-    /// the whole picture the draw is ([`picture_window`]), which a still's tile
-    /// replaces. None when nothing is pulled or the point is not before the eye.
-    fn rows(&self, view: &View, suck: [f32; 3]) -> Option<[[f32; 4]; HALO4_SUCK_ROWS]> {
-        let strength = dot(suck, suck).sqrt();
-        if !strength.is_finite() || strength <= f32::EPSILON {
-            return None;
-        }
-        let toward = std::array::from_fn(|axis| view.position[axis] + suck[axis] / strength);
-        let [x, y, _, w] = view.clip(toward);
-        if !w.is_finite() || w <= f32::EPSILON {
-            return None;
-        }
-        let center = [x / w * 0.5 + 0.5, y / w * 0.5 + 0.5];
-        if !center.iter().all(|axis| axis.is_finite()) {
-            return None;
-        }
-        Some([[center[0], center[1], self.max_pixels * self.step, strength * self.step], picture_window(None)])
+        let rows = [pull, [self.scale, self.most, 0.0, 0.0]];
+        let numbers = DrawOverrides { values: vec![(None, NUMBERS, OverrideValue::Rows(Arc::from(rows)))], ..DrawOverrides::default() };
+        let targets = TargetSet { color: vec![TargetRef::Hdr], ..TargetSet::default() };
+        out.push(slot, self.quad.draw(StageId::MotionBlur, view, targets, &[SOURCE, STILL], numbers));
     }
 }
 
-/// The suck's rows: its numbers, then the window ([`Halo4Suck::rows`]).
-const HALO4_SUCK_ROWS: usize = 2;
-
-/// The suck is placed by the whole picture, of which a still's tile is the
-/// window `rows[1]` at the same pixel size.
-const HALO4_SUCK_TEXT: &str = r"
-@fragment
-fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
-    let tile = vec2<i32>(textureDimensions(input0));
-    let window = rows[1];
-    let size = vec2<f32>(tile) / window.zw;
-    let place = window.xy * size + frag.xy;
-    let center = textureLoad(input0, vec2<i32>(frag.xy), 0);
-    // ApplyMotionSuck's normalize and multiply cancel; its two D3D
-    // y reversals cancel when expressed directly in pixel coordinates.
-    let offset = (rows[0].xy * size - place) * 0.0001 * vec2<f32>(1.0, 1280.0 / 720.0);
-    let delta = offset * rows[0].w;
-    let length_at_reference_size = length(delta * vec2<f32>(1920.0, 1080.0));
-    let limit = clamp(rows[0].z / max(length_at_reference_size, 1e-6), 0.0, 1.0);
-    let stride = delta * limit * size;
-    var sum = center.rgb;
-    for (var tap = 1; tap <= 6; tap++) {
-        let at = clamp(vec2<i32>(floor(frag.xy + f32(tap) * stride)), vec2<i32>(0), tile - vec2<i32>(1));
-        sum += textureLoad(input0, at, 0).rgb;
+/// The point the world is pulled toward as a share of the whole picture, 0, and
+/// how strongly. None when nothing is pulled or the point is not before the eye.
+fn pull(view: &View, suck: [f32; 3]) -> Option<[f32; 4]> {
+    let strength = dot(suck, suck).sqrt();
+    if !strength.is_finite() || strength <= f32::EPSILON {
+        return None;
     }
-    return vec4<f32>(sum / 7.0, center.a);
+    let toward = std::array::from_fn(|axis| view.position[axis] + suck[axis] / strength);
+    let [x, y, _, w] = view.clip(toward);
+    if !w.is_finite() || w <= f32::EPSILON {
+        return None;
+    }
+    let center = [x / w * 0.5 + 0.5, y / w * 0.5 + 0.5];
+    center.iter().all(|axis| axis.is_finite()).then_some([center[0], center[1], 0.0, strength])
 }
-";
 
-/// `clip_before(frag, depth)`: where in clip space the point of a pixel was a
-/// frame ago.
-const BEFORE_WGSL: &str = r"
-@group(1) @binding(0) var picture: texture_2d<f32>;
-@group(1) @binding(2) var depth: texture_2d<f32>;
-
-fn clip_before(frag: vec2<f32>) -> vec2<f32> {
-    let there = textureLoad(depth, vec2<i32>(frag), 0).r;
-    let before = mat4x4<f32>(rows[0], rows[1], rows[2], rows[3]) * vec4<f32>(frag, there, 1.0);
-    return before.xy / before.w;
+/// `ps_motionSuckVectorAndLength` and `ps_pixel_blur_constants` for a target of
+/// `size` that is the part `window` of the whole picture.
+fn suck_constants([pull, limits]: [[f32; 4]; SUCK_ROWS], size: [f32; 2], window: [f32; 4]) -> [[f32; 4]; 2] {
+    let [x, y, _, strength] = pull;
+    let [scale, most, ..] = limits;
+    let [left, bottom, wide, high] = window;
+    let whole = [size[0] / wide, size[1] / high];
+    [
+        [(x - left) * whole[0], (y - bottom) * whole[1], 0.0, strength],
+        [scale, (whole[0] + whole[1]) * most * 0.25 / scale, scale / 6.0, scale / 3.0],
+    ]
 }
-";
 
-/// Halo 3's `displacement_motion_blur.hlsl`. The game's texture coordinates run
-/// against clip y and its y scale is negative; here both run alike.
-const HALO3_TEXT: &str = r"
-@fragment
-fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
-    let size = vec2<f32>(textureDimensions(picture));
-    let center = textureLoad(picture, vec2<i32>(frag.xy), 0);
-    // In the whole picture, of which a still's tile is a part.
-    let window = rows[7];
-    let place = (window.xy + frag.xy / size * window.zw) * 2.0 - vec2<f32>(1.0);
-    let weight = (1.0 - center.a) * min(dot(place, place) * rows[5].x, 1.0);
-    if (rows[6].w == 0.0 || weight <= 0.01) {
-        return center;
-    }
-    let steps = rows[5].z;
-    let earlier = window.xy + (clip_before(frag.xy) * 0.5 + vec2<f32>(0.5)) * window.zw;
-    let delta = (place - (earlier * 2.0 - vec2<f32>(1.0))) * rows[4].zw;
-    let step_by = clamp(delta, -rows[4].xy, rows[4].xy) / steps;
-    var uv = frag.xy / size;
-    var sum = vec4<f32>(0.0);
-    for (var i = 0; i < i32(steps); i++) {
-        uv += step_by / window.zw;
-        let there = bilinear(picture, uv);
-        let share = 1.0 - there.a;
-        sum += vec4<f32>(there.rgb * share, share);
-    }
-    let blurred = sum.rgb / max(sum.a, 1e-6);
-    return vec4<f32>(mix(center.rgb, blurred, weight * sum.a / steps), center.a);
+fn write_suck(draw: &DrawContext<'_>, slots: &mut DrawSlots<'_>) {
+    let Some(rows) = numbers::<SUCK_ROWS>(draw) else { return };
+    let size = draw.view.size.map(|side| side.max(1) as f32);
+    let [width, height] = size;
+    let [pull, blur] = suck_constants(rows, size, picture_window(draw.overrides));
+    // The shader steps half a pixel right and down; the rows run up here.
+    slots.set(0, UniformValue::Vec4([width, -height, width.recip(), -height.recip()]));
+    slots.set(1, UniformValue::Vec4([width, height, width.recip(), -height.recip()]));
+    slots.set(2, UniformValue::Vec4(pull));
+    slots.set(3, UniformValue::Vec4(blur));
 }
-";
-
-/// ODST's, which works in pixels.
-const ODST_TEXT: &str = r"
-@fragment
-fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
-    let whole = vec2<i32>(textureDimensions(picture));
-    let size = vec2<f32>(whole);
-    let center = textureLoad(picture, vec2<i32>(frag.xy), 0);
-    // In the whole picture, of which a still's tile is a part.
-    let window = rows[7];
-    let aside = (window.xy + frag.xy / size * window.zw - vec2<f32>(0.5)) * sqrt(rows[5].xy);
-    let weight = clamp(center.a * clamp(dot(aside, aside), 0.0, 1.0) - 0.1, 0.0, 1.0);
-    if (rows[6].w == 0.0 || weight <= 0.0) {
-        return center;
-    }
-    let delta = frag.xy - (clip_before(frag.xy) * 0.5 + vec2<f32>(0.5)) * size;
-    // A point that did not move gives 0 / 0 in the game.
-    let scale = clamp(rows[4].x / max(length(delta), 1e-6), 0.0, 1.0);
-    let step_by = delta * rows[4].y * scale * weight;
-    var sum = vec4<f32>(center.rgb, 1.0);
-    for (var i = 1; i <= 6; i++) {
-        let at = clamp(vec2<i32>(floor(frag.xy + step_by * f32(i))), vec2<i32>(0), whole - vec2<i32>(1));
-        let there = textureLoad(picture, at, 0);
-        sum += vec4<f32>(there.rgb * there.a, there.a);
-    }
-    return vec4<f32>(sum.rgb / sum.a, center.a);
-}
-";
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::screen_postprocess::assert_quad_wgsl;
+    use crate::main::screenshot::WHOLE_PICTURE;
+    use crate::render::screen_postprocess::assert_kit_pass;
     use blam_sim::render::render_view::{look_along, reversed_projection};
+    use blam_tags::game::GameId;
 
     #[test]
-    fn both_texts_are_valid() {
-        for text in [HALO3_TEXT, ODST_TEXT] {
-            assert_quad_wgsl(SHADER_ROWS, &format!("{BEFORE_WGSL}{text}"));
+    fn the_kits_name_what_the_blur_sets() {
+        assert_kit_pass(GameId::Halo3, HALO3_MOTION_BLUR, &HALO3_NAMES, &["ldr_buffer", "distortion_depth_buffer"]);
+        assert_kit_pass(GameId::Halo3Odst, HALO3_MOTION_BLUR, &ODST_NAMES, &["ldr_buffer", "distortion_depth_buffer"]);
+        for game in [GameId::Halo4, GameId::Halo2Amp] {
+            assert_kit_pass(game, HALO4_MOTION_BLUR, &HALO4_NAMES, &["ps_ldr_buffer", "ps_displacement_sampler"]);
+            assert_kit_pass(game, HALO4_MOTION_BLUR, &["ps_motionSuckEnabled"], &[]);
         }
-        ScreenPass::new("halo4 screen motion suck", 1, HALO4_SUCK_ROWS, HALO4_SUCK_TEXT).assert_valid();
+    }
+
+    /// Halo 3's shader starts from its own clip space, y against the stored
+    /// rows, and a standing camera brings it back to the same place.
+    #[test]
+    fn halo3_finds_a_standing_pixel_where_it_is() {
+        let here = view([800.0, -350.0, 40.0]);
+        let to_pixel = halo3_clip_to_pixel(here.size.map(|side| side as f32));
+        let [px, py, depth, w] = mat_vec(&to_pixel, [0.5, 0.25, 0.05, 1.0]);
+        assert_eq!([px, py, depth, w], [240.0, 67.5, 0.05, 1.0]);
+        let [x, y, _, w] = mat_vec(&looking_back(None, &here, [0.0; 3]), [px, py, depth, w]);
+        assert!((x / w - 0.5).abs() < 1e-3 && (y / w + 0.25).abs() < 1e-3, "{x} {y} {w}");
     }
 
     /// The shipped globals of ODST.
@@ -425,20 +460,27 @@ mod tests {
     }
 
     /// Halo 4's suck is placed by the whole picture: the point it pulls toward
-    /// is a share of the picture whatever its size, and its last row is the
-    /// window a still's tile replaces ([`picture_window`]).
+    /// is a share of the picture whatever its size, and a still's tile finds it
+    /// at the same pixel of the whole.
     #[test]
     fn the_halo4_suck_pulls_toward_a_share_of_the_whole_picture() {
-        let suck = Halo4Suck { pass: ScreenPass::new("halo4 screen motion suck", 1, HALO4_SUCK_ROWS, HALO4_SUCK_TEXT), max_pixels: 2.0, step: 0.5 };
         let whole = view([800.0, -350.0, 40.0]);
-        let forward = suck.rows(&whole, [3.0, 0.0, 0.0]).expect("pulled toward the eye's forward");
-        let tile_sized = suck.rows(&View { size: [160, 90], ..whole }, [3.0, 0.0, 0.0]).expect("the same pull");
+        let forward = pull(&whole, [3.0, 0.0, 0.0]).expect("pulled toward the eye's forward");
+        let tile_sized = pull(&View { size: [160, 90], ..whole }, [3.0, 0.0, 0.0]).expect("the same pull");
         assert_eq!(forward, tile_sized, "the size of the target does not place it");
-        let [x, y, limit, strength] = forward[0];
+        let [x, y, _, strength] = forward;
         assert!((x - 0.5).abs() < 1e-5 && (y - 0.5).abs() < 1e-5, "{x} {y}");
-        assert_eq!([limit, strength], [1.0, 1.5]);
-        assert_eq!(forward[1], picture_window(None));
-        assert!(suck.rows(&whole, [0.0; 3]).is_none(), "nothing pulled");
+        assert_eq!(strength, 3.0);
+        assert!(pull(&whole, [0.0; 3]).is_none(), "nothing pulled");
+
+        let rows = [[0.5, 0.5, 0.0, 3.0], [0.7, 0.08, 0.0, 0.0]];
+        let [center, blur] = suck_constants(rows, [320.0, 180.0], WHOLE_PICTURE);
+        assert_eq!(center, [160.0, 90.0, 0.0, 3.0]);
+        assert!((blur[1] - 500.0 * 0.08 * 0.25 / 0.7).abs() < 1e-3, "{blur:?}");
+        // The upper right quarter as a tile of its own.
+        let [tile, same] = suck_constants(rows, [160.0, 90.0], [0.5, 0.5, 0.5, 0.5]);
+        assert_eq!(tile, [0.0, 0.0, 0.0, 3.0]);
+        assert_eq!(same, blur);
     }
 
     /// A still's tile looks back with its own camera: a pixel of the left half

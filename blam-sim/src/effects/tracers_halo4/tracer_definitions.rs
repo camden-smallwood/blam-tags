@@ -26,6 +26,9 @@ pub struct TracerDefinition {
     pub tracers: Vec<TracerElement>,
     /// Selects the point-to-point vertex input instead of a historical trail.
     pub point_to_point: bool,
+    /// `draw in first person pass`: drawn with the first person, over the
+    /// distorted picture (Halo 4 Sapien `0x1409BF380`).
+    pub first_person_pass: bool,
 }
 
 impl RuntimeTag for TracerDefinition {
@@ -42,6 +45,7 @@ impl RuntimeTag for TracerDefinition {
             tag: TagReference { group: Some(cx.key().group), path: cx.key().name.to_string() },
             tracers,
             point_to_point: root.has_flag("tracer system flags", "point-to-point"),
+            first_person_pass: root.has_flag("tracer system flags", "draw in first person pass (dangerous)"),
         })
     }
 
@@ -240,6 +244,10 @@ impl TracerElement {
     }
 }
 
+/// A `far lod` distance of no more than this is not set.
+#[allow(clippy::excessive_precision, reason = "the float as the engine binary stores it")]
+const LEAST_LOD_DISTANCE: f32 = 0.000_099_999_997;
+
 /// A system's `far lod` pair and the values at each end, as the postprocess
 /// leaves them.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -273,9 +281,13 @@ impl TracerLod {
         }
     }
 
-    /// `ComputeLod` (X 0x834DA128) at `distance`, the camera's scale taken
-    /// as 1 \[open\].
+    /// The `system lod` at `distance`, already scaled by the observer
+    /// (Halo 4 Sapien 0x1409BD4D0, Halo 2 Anniversary 0x1409BBA70): 0 for a
+    /// system with neither distance set.
     pub fn at(&self, distance: f32) -> f32 {
+        if self.start <= LEAST_LOD_DISTANCE && self.end <= LEAST_LOD_DISTANCE {
+            return 0.0;
+        }
         let span = self.end - self.start;
         let t = if span == 0.0 {
             0.0

@@ -4,8 +4,7 @@
 //! clusters (`s_visibility_structure_collector`, Sapien `0x140A553A0`;
 //! [`InstanceCollector`]), never through a list of the clusters' own. Both
 //! matter: a group far away is drawn as its imposter in place of its pieces,
-//! and where alpha-tested cards overlap, a lit draw clips on the albedo
-//! target's alpha, so the last lit draw at a pixel wins
+//! and where two pieces lie at one depth, the last lit draw at a pixel wins
 //! ([`DrawOrder::ClusterTwoPass`](crate::render::render_stages::DrawOrder::ClusterTwoPass)).
 //!
 //! [`ReachInstanceOrder::arrange`] puts what the groups reach in the place of
@@ -18,12 +17,13 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use blam_sim::render::rasterizer_performance_throttles::ThrottleFlags;
 use blam_sim::render::render_view::View;
 use blam_sim::scenario::scenario_constants::BspIndex;
 use blam_sim::scenario::scenario_zone_state::{LoadedBsp, LoadedLevel};
 use blam_sim::structures::instance_collector::{CollectorRules, InstanceCollector};
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
-use blam_sim::structures::structure_instance_group_visibility_reach::{COLLECTOR_PLANE_COUNT, CollectorView, InstanceGroupTree};
+use blam_sim::structures::structure_instance_group_visibility_reach::{COLLECTOR_PLANE_COUNT, CollectorView, GROUP_DECORATOR_TYPE, InstanceGroupTree};
 use blam_sim::structures::structures::StructureBspModel;
 use blam_sim::visibility::visibility_collection::{VisibilityRegion, instance_lod_scale};
 use blam_tags::math::RealPlane3d;
@@ -104,6 +104,12 @@ struct Placed {
 
 type SidePlanes = [[u32; 4]; COLLECTOR_PLANE_COUNT];
 
+/// The groups a throttle leaves out: with `disable decorator type instances`
+/// those of `is decorator type` (Sapien `0x140A564E0`).
+pub(crate) fn hidden_groups(flags: &ThrottleFlags) -> u16 {
+    if flags.disable_decorator_type_instances { GROUP_DECORATOR_TYPE } else { 0 }
+}
+
 /// Everything the collection reads, bit for bit, so that a camera that stands
 /// still asks once. Near and far do not enter the queries (MCC `0x18022638C`
 /// uses four planes), nor does anything the walk knows of the portals.
@@ -149,6 +155,8 @@ pub struct ReachInstanceOrder {
     proxies: HashMap<u32, occlusion::Proxy>,
     /// The throttle's `structure instance lod modifier`.
     lod: f32,
+    /// [`hidden_groups`] of the level's throttle.
+    hidden_groups: u16,
     collected: Mutex<Option<(CollectionInput, Arc<Collection>)>>,
 }
 
@@ -160,6 +168,7 @@ impl ReachInstanceOrder {
             // The collector drops whole groups when their stand-ins take
             // over. Use the same MCC quality scale as the meshes and imposters.
             lod: structure_lod_modifier(level),
+            hidden_groups: hidden_groups(&level.throttles.set.flags),
             placed: vec![None; origins.instances.len()],
             ..Self::default()
         };
@@ -203,9 +212,7 @@ impl ReachInstanceOrder {
 
     /// The last collection again when nothing it reads has changed.
     fn collected(&self, region: &VisibilityRegion, view: &View) -> Arc<Collection> {
-        // The flag mask stays 0. A throttle can turn `decorator type` groups
-        // off (`0x140A564E0`); the tags do it for split screens only.
-        let view = CollectorView { camera: view.position, distance_scale: instance_lod_scale(view, self.lod), flag_mask: 0 };
+        let view = CollectorView { camera: view.position, distance_scale: instance_lod_scale(view, self.lod), flag_mask: self.hidden_groups };
         let input = CollectionInput::new(region, &view);
         if let Some((known, collection)) = &*self.collected.lock().unwrap_or_else(PoisonError::into_inner)
             && *known == input
@@ -339,6 +346,12 @@ mod tests {
             parts: PartChoice::All,
             layer: Layer::Structure,
         }
+    }
+
+    #[test]
+    fn only_the_throttle_leaves_decorator_type_groups_out() {
+        assert_eq!(hidden_groups(&ThrottleFlags::default()), 0);
+        assert_eq!(hidden_groups(&ThrottleFlags { disable_decorator_type_instances: true, ..ThrottleFlags::default() }), GROUP_DECORATOR_TYPE);
     }
 
     #[test]

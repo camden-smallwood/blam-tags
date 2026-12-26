@@ -1,4 +1,4 @@
-//! Reach's cloth rules, which Halo 4 runs too.
+//! Reach's cloth rules, which Halo 4 runs too but for its distance test.
 
 use super::rules::{ClothRules, ClothSheetBasis, ClothWind, MOST_VERTICES};
 use crate::game::game_rules::MCC_TICK_RATE;
@@ -32,5 +32,6 @@ pub const CLOTH: ClothRules = ClothRules {
     normals_carry_over: false,
     back_normal_sign: 1.0,
     derives_binormal: true,
-    distance_cadence: false,
+    // 0x14115D7B0, by the speed `cloth_enforce_attachments` left (0x14115C3B0).
+    distance_cadence: true,
 };

@@ -147,6 +147,8 @@ impl DrawableTags {
     pub const PLAIN_GRID: DrawableTags = DrawableTags(1 << 31);
     /// Model rows eligible for Halo 4's independent floating sun map after edits.
     pub const H4_FLOATING_SHADOW_SOURCE: DrawableTags = DrawableTags(1 << 32);
+    /// Halo 3, ODST and Reach: the objects a scope shows in green.
+    pub const SCOPE_TARGET: DrawableTags = DrawableTags(1 << 33);
     /// What a level's rig adds only for its own stages: never drawn by the
     /// frame's stages, never picked.
     pub const RIG: DrawableTags =
@@ -154,7 +156,7 @@ impl DrawableTags {
     pub const ALL: DrawableTags = DrawableTags(u64::MAX);
     /// Every named bit: the test keeps them apart.
     #[cfg(any(test, feature = "test-support"))]
-    pub const NAMED: [DrawableTags; 33] = [
+    pub const NAMED: [DrawableTags; 34] = [
         Self::STRUCTURE,
         Self::INSTANCE,
         Self::SKY,
@@ -188,6 +190,7 @@ impl DrawableTags {
         Self::SHIELD,
         Self::PLAIN_GRID,
         Self::H4_FLOATING_SHADOW_SOURCE,
+        Self::SCOPE_TARGET,
     ];
 
     pub const fn union(self, other: DrawableTags) -> DrawableTags {

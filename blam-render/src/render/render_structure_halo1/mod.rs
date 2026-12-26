@@ -23,6 +23,7 @@ use blam_sim::scenario::scenario_lightmap::LightmapKind;
 use blam_sim::scenario::scenario_zone_state::LoadedBsp;
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
 use blam_sim::structures::structures::StructureOwn;
+use blam_sim::tag_files::kit_files::DRAWN_PLAINLY;
 use blam_sim::visibility::visibility_collection::FadeRange;
 use blam_tags::TagReferenceAt;
 use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
@@ -118,15 +119,15 @@ fn material(cx: &MaterialBuild<'_>, bsp: &LoadedBsp, index: u16, layout: VertexL
         _ => Vec::new(),
     };
     let mut turns = Vec::new();
-    let mut failed = matches!(shader, SurfaceShader::Failed { .. });
+    let failed = matches!(shader, SurfaceShader::Failed { .. });
+    let mut whys: Vec<String> = Vec::new();
     for turn in 0..Dx9Material::turns(&shader, Dx9Place::Structure, &part) {
         part.turn = turn;
         let drawn = match Dx9Material::for_part(cx, &shader, Dx9Place::Structure, part, inputs.clone()) {
             Ok(drawn) => drawn,
             Err(why) => {
-                failed = true;
-                if let Some(reference) = source {
-                    cx.tags.note(format!("{}: {why}", reference.path));
+                if !whys.contains(&why) {
+                    whys.push(why);
                 }
                 continue;
             }
@@ -165,16 +166,24 @@ fn material(cx: &MaterialBuild<'_>, bsp: &LoadedBsp, index: u16, layout: VertexL
         }
         turns.push(MaterialEntry { passes: dressed.build(), origin: origin.clone(), wants_scope_camera: false });
     }
-    if turns.is_empty() && failed && source.is_some_and(|source| !source.path.is_empty()) {
+    let mut plainly = false;
+    if turns.is_empty() && (failed || !whys.is_empty()) && source.is_some_and(|source| !source.path.is_empty()) {
         match plain_fallback(cx, &shader, part, opaque, layout) {
             Ok(passes) => {
-                if let Some(reference) = source {
-                    cx.tags.note(format!("{}: drawn plainly", reference.path));
-                }
+                plainly = true;
                 turns.push(MaterialEntry { passes, origin, wants_scope_camera: false });
             }
             Err(why) => cx.tags.note(why),
         }
+    }
+    if let Some(reference) = source && (plainly || !whys.is_empty()) {
+        // One note with the reason, so that a missing file is told once.
+        let why = whys.join("; ");
+        cx.tags.note(match (plainly, whys.is_empty()) {
+            (true, true) => format!("{}: {DRAWN_PLAINLY}", reference.path),
+            (true, false) => format!("{}: {DRAWN_PLAINLY}: {why}", reference.path),
+            (false, _) => format!("{}: {why}", reference.path),
+        });
     }
     Material { turns, kind, page: page.filter(|_| inputs.lightmap.is_some()), centroid }
 }
@@ -208,14 +217,14 @@ fn plain_fallback(
     });
     let [gray, alpha] = if bitmap.is_some() { [1.0, 1.0] } else { [0.75, if opaque { 1.0 } else { 0.5 }] };
     let state = if opaque { render_plain::opaque_state() } else { render_plain::transparent_state() };
-    let mut pass = ShaderPass::wgsl(plain.vertex.clone(), plain.fragment.clone(), &[TextureKind::D2, TextureKind::D2])
+    let mut pass = ShaderPass::wgsl(plain.vertex.clone(), plain.fragment.clone(), &[TextureKind::D2; 6])
         .entry(entry)
         .layout(layout)
         .state(state)
         .sort(MaterialSort { layer: if matches!(shader, SurfaceShader::Failed { .. }) { SortLayer::NORMAL } else { SortLayer(shader.sort().layer) }, offset: 0.0 })
         .value("color", UniformValue::Vec4([gray, gray, gray, alpha]))
         .value("flags", UniformValue::Vec4([f32::from(u8::from(bitmap.is_some())), 0.0, 0.0, 0.0]))
-        .value("uv", UniformValue::Vec4([1.0; 4]))
+        .value("uv_base_alpha", UniformValue::Vec4([1.0; 4]))
         .value("light", UniformValue::Vec4([0.3713907, 0.278_543, 0.8854377, 1.0]))
         .storage("bones", EMPTY_BONES.clone());
     if let Some(bitmap) = bitmap {

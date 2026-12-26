@@ -24,7 +24,7 @@ use blam_shade::interface::{
     WgpuInterface, texture_binding, texture_binding_name,
 };
 use blam_shade::shader_library::engine_shaders::{EngineShaderId, EngineVertex};
-use blam_shade::shader_library::{PassRequest, ShaderFaultKind, ShaderSession, TranslatedPass, VertexType};
+use blam_shade::shader_library::{Halo1Vertex, PassRequest, ShaderFaultKind, ShaderSession, TranslatedPass, VertexType};
 use blam_shade::stage::{ShaderId, ShaderStage, StageSource};
 use blam_shade::uniform_writer::{UniformValue, UniformWriter};
 
@@ -75,6 +75,7 @@ struct Recipe {
 
 enum Source {
     Translated(Box<Translation>),
+    Linked(Box<Linked>),
     Wgsl { vertex: Arc<ShaderStage>, fragment: Option<Arc<ShaderStage>>, textures: &'static [TextureKind] },
 }
 
@@ -86,6 +87,15 @@ struct Translation {
     /// `None`: our triangle over the target.
     vertex: Option<VertexType>,
     shaders: ShaderSession,
+    passes: PassStore,
+    sink: RequestSink,
+}
+
+/// Stages the feature linked itself.
+struct Linked {
+    /// For errors: the kit's file.
+    what: String,
+    pass: Arc<TranslatedPass>,
     passes: PassStore,
     sink: RequestSink,
 }
@@ -147,6 +157,19 @@ impl ShaderPass {
         Self::translated(cx, format!("{shader} {technique}"), request, Some(vertex))
     }
 
+    /// A Halo CE pass: `entry` of the kit's pixel shader `file` behind its vertex
+    /// shader `vertex` (`screen.vsh`). The vertex registers are the member
+    /// [`VERTEX_BANK`](blam_shade::link_dx9::VERTEX_BANK), the pixel registers
+    /// `c`, both in rows from register 0, but for `convolution.vsh`,
+    /// `lens_flare.vsh` and `screen.vsh`, whose bank has only the rows they
+    /// read; the textures `s0` and on. Every such
+    /// pass gives its [`Self::layout`].
+    pub fn halo1(cx: &MaterialBuild<'_>, vertex: &str, file: &str, entry: &str) -> Result<Self, String> {
+        let request =
+            PassRequest::Halo1 { vertex: Halo1Vertex::Kit(vertex.to_owned()), file: file.to_owned(), entry: entry.to_owned(), alpha_reference: None };
+        Self::translated(cx, format!("{file} {entry}"), request, None)
+    }
+
     fn translated(cx: &MaterialBuild<'_>, what: String, request: PassRequest, vertex: Option<VertexType>) -> Result<Self, String> {
         let asked = match cx.shaders.pass(&request) {
             Ok(pass) => Asked::Pass(pass),
@@ -157,6 +180,13 @@ impl ShaderPass {
         };
         let translation = Translation { what, request, asked, vertex, shaders: cx.shaders.clone(), passes: cx.passes.clone(), sink: cx.sink.clone() };
         Ok(Self::open(Source::Translated(Box::new(translation))))
+    }
+
+    /// Two stages of a kit that the feature linked itself: Halo 2's shadow
+    /// passes, whose vertices have to land where the surface's own stage puts
+    /// them. `what` names the kit's file in errors.
+    pub(crate) fn linked(cx: &MaterialBuild<'_>, what: String, pass: Arc<TranslatedPass>) -> Self {
+        Self::open(Source::Linked(Box::new(Linked { what, pass, passes: cx.passes.clone(), sink: cx.sink.clone() })))
     }
 
     /// Our own WGSL: [`DRAW_WGSL`](blam_shade::engine_constants::DRAW_WGSL) and
@@ -300,11 +330,17 @@ impl Recipe {
                 };
                 let kind = vertex.map_or(VertexKind::World, vertex_kind);
                 let object = match kind {
-                    VertexKind::Skinned => ObjectRows::Skinned,
+                    VertexKind::Skinned | VertexKind::SkinnedBlendshaped => ObjectRows::Skinned,
                     VertexKind::World | VertexKind::Rigid => ObjectRows::Rigid,
                 };
                 let pass = passes.pass(&translated, layout, state, object);
                 (what, pass, kind, translated.interface.clone(), Some(request), Some(sink))
+            }
+            Source::Linked(linked) => {
+                let Linked { what, pass: linked, passes, sink } = *linked;
+                let layout = layout.ok_or_else(|| format!("{what}: no vertex layout was given"))?;
+                let pass = passes.pass(&linked, layout, state, ObjectRows::None);
+                (what, pass, VertexKind::World, linked.interface.clone(), None, Some(sink))
             }
             Source::Wgsl { vertex, fragment, textures } => {
                 let what = fragment.as_ref().unwrap_or(&vertex).label().to_owned();
@@ -315,6 +351,10 @@ impl Recipe {
                 (what, pass, VertexKind::World, Arc::new(interface), None, None)
             }
         };
+
+        if !interface.written.is_empty() {
+            return Err(format!("{what}: it writes a buffer, which only a hook can give it"));
+        }
 
         let values = values
             .into_iter()
@@ -475,6 +515,12 @@ fn vertex_kind(vertex: VertexType) -> VertexKind {
         | VertexType::PatchyFog
         | VertexType::Ripple
         | VertexType::InstanceImposter
+        | VertexType::Particle
+        | VertexType::ParticleModel
+        | VertexType::LightVolume
+        | VertexType::Beam
+        | VertexType::Contrail
+        | VertexType::Transparent
         | VertexType::Water => VertexKind::World,
     }
 }

@@ -55,8 +55,8 @@ use crate::render_methods::material_pass_rules::Gen3Rules;
 use crate::render_methods::render_method_submit::{EntryName, VertexKind};
 
 pub use halo3::{HALO3_DECAL, HALO3_OBJECT, HALO3_OBJECT_PAGE, HALO3_STRUCTURE, HALO3_WATER, ODST_OBJECT, ODST_OBJECT_PAGE, ODST_STRUCTURE};
-pub use halo4::{H2A_WATER, H4_DECAL, H4_EFFECT, H4_OBJECT, H4_SHADOW_POLICY, H4_STRUCTURE, H4_WATER};
-pub use reach::{REACH_DECAL, REACH_OBJECT, REACH_OBJECT_PAGE, REACH_STRUCTURE, REACH_WATER};
+pub use halo4::{H2A_WATER, H4_DECAL, H4_EFFECT, H4_OBJECT, H4_SHADOW_POLICY, H4_STRUCTURE, H4_WATER, H4_WATER_WITH_RIPPLES};
+pub use reach::{REACH_DECAL, REACH_OBJECT, REACH_OBJECT_PAGE, REACH_RAIN_BLOCKER, REACH_STRUCTURE, REACH_WATER};
 
 // ------------------------------------------------------------- entry names
 //
@@ -87,9 +87,14 @@ pub const FUR_LIT_WITHOUT_TRANSFER: EntryName = EntryName("reach_fur_lit_without
 pub fn without_transfer(entry: EntryName) -> Option<EntryName> {
     use crate::render::render_objects_reach::FUR_LIT;
     use crate::render::render_transparents::TRANSPARENT_ENTRY;
-    [(LIT, LIT_WITHOUT_TRANSFER), (TRANSPARENT_ENTRY, TRANSPARENT_WITHOUT_TRANSFER), (FUR_LIT, FUR_LIT_WITHOUT_TRANSFER)]
-        .into_iter()
-        .find_map(|(with, without)| (with == entry).then_some(without))
+    [
+        (LIT, LIT_WITHOUT_TRANSFER),
+        (SINGLE_PASS, SINGLE_PASS_WITHOUT_TRANSFER),
+        (TRANSPARENT_ENTRY, TRANSPARENT_WITHOUT_TRANSFER),
+        (FUR_LIT, FUR_LIT_WITHOUT_TRANSFER),
+    ]
+    .into_iter()
+    .find_map(|(with, without)| (with == entry).then_some(without))
 }
 /// A decal method on a model or a structure part, into the albedo before the
 /// lights.
@@ -106,8 +111,11 @@ pub const CAMO_DEPTH: EntryName = EntryName("halo4_camo_depth");
 
 /// Reach: the depth of opaque structure before anything is lit.
 pub const Z_PREPASS: EntryName = EntryName("reach_z_prepass");
-/// Reach: albedo and light of a structure part in one pass.
+/// Reach: albedo and light of a part in one pass.
 pub const SINGLE_PASS: EntryName = EntryName("reach_single_pass");
+/// Reach: the same of an object's part with transfer, for an object page's PRT
+/// switch off.
+pub const SINGLE_PASS_WITHOUT_TRANSFER: EntryName = EntryName("reach_single_pass_without_transfer");
 /// Reach: the same for an instance past the single-pass distance, in place of
 /// its two passes.
 pub const SINGLE_PASS_FAR: EntryName = EntryName("reach_single_pass_far");
@@ -148,6 +156,10 @@ pub const VOLUME_FOG_DEPTH: EntryName = EntryName("halo4_volume_fog_depth");
 pub const WATER: EntryName = EntryName("halo4_water");
 /// Its depth, before what is drawn over it.
 pub const WATER_DEPTH: EntryName = EntryName("halo4_water_depth");
+/// [`WATER`] while ripples run on it.
+pub const WATER_RIPPLES: EntryName = EntryName("halo4_water_ripples");
+/// [`WATER_DEPTH`] while ripples run on it.
+pub const WATER_DEPTH_RIPPLES: EntryName = EntryName("halo4_water_depth_ripples");
 
 // ------------------------------------------------------------------- rules
 
@@ -234,15 +246,6 @@ pub enum LodBiasRule {
     PerSampler,
 }
 
-/// How many samplers a pass binds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SamplerSlots {
-    PerTexture,
-    /// One a texture, or one a sampler state in a stage of more than 16
-    /// textures.
-    SharedAbove16,
-}
-
 /// Member names of the four change colors; white where no object is behind the
 /// draw.
 #[derive(Debug, Clone, Copy)]
@@ -271,6 +274,9 @@ pub enum ShaderEntry {
     /// stage or, where no technique has the name, this technique's vertex pass
     /// of that name.
     Technique { name: &'static str, vertex_from: Option<&'static str> },
+    /// An entry point of a render method on corners that its vertex stage
+    /// reads from a buffer: a particle's.
+    Effect { entry: &'static str, vertex: VertexType },
 }
 
 /// An entry of Halo 3's shaders that reads the albedo an earlier pass wrote, or
@@ -311,10 +317,13 @@ enum MeshLayout {
     Placeholder,
     /// Halo 4/H2A models carrying their own baked AO UVs.
     Halo4SkinnedLightmap,
+    /// Those two while the face moves.
+    Halo4Blendshaped,
+    Halo4BlendshapedLightmap,
 }
 
 impl MeshLayout {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 12] = [
         Self::World,
         Self::ReachWorld,
         Self::Halo4World,
@@ -325,6 +334,8 @@ impl MeshLayout {
         Self::ReachWater,
         Self::Placeholder,
         Self::Halo4SkinnedLightmap,
+        Self::Halo4Blendshaped,
+        Self::Halo4BlendshapedLightmap,
     ];
 
     const fn id(self) -> VertexLayoutId {
@@ -353,17 +364,21 @@ pub fn mesh_layout(layout: VertexLayoutId, light: LightKind, prt: PrtKind) -> Ve
         MeshLayout::Skinned => (LevelVertexLayout::Skinned, object_stream(light, prt, Some(VertexStream::VertexColor))),
         MeshLayout::ReachSkinned => (LevelVertexLayout::ReachSkinned, object_stream(light, prt, Some(VertexStream::ReachVertexColor))),
         MeshLayout::Halo4Skinned => (LevelVertexLayout::Halo4Skinned, object_stream(light, prt, None)),
-        MeshLayout::Halo4SkinnedLightmap => {
-            let transfer = transfer_stream(prt).map(|stream| StreamDesc::of(stream, None));
-            let uv = StreamDesc::of(VertexStream::LightmapUv, None);
-            return layout_id_with(&VertexLayout::of(LevelVertexLayout::Halo4Skinned), transfer.iter().chain([&uv]));
-        }
+        MeshLayout::Halo4SkinnedLightmap => return halo4_layout(prt, &[VertexStream::LightmapUv]),
+        MeshLayout::Halo4Blendshaped => return halo4_layout(prt, &[VertexStream::Blendshape]),
+        MeshLayout::Halo4BlendshapedLightmap => return halo4_layout(prt, &[VertexStream::LightmapUv, VertexStream::Blendshape]),
         MeshLayout::Halo3Water => return water_layout(&WATER_PATCH_TABLE, water_records_halo3),
         MeshLayout::ReachWater => return water_layout(&REACH_WATER_PATCH_TABLE, water_records_reach),
         MeshLayout::Placeholder => return placeholder_layout().id(),
     };
     let stream = stream.map(|stream| StreamDesc::of(stream, None));
     layout_id_with(&VertexLayout::of(vertices), stream.as_ref())
+}
+
+/// A Halo 4 object's vertices with its transfer data and then `more`.
+fn halo4_layout(prt: PrtKind, more: &[VertexStream]) -> VertexLayoutId {
+    let streams: Vec<StreamDesc> = transfer_stream(prt).iter().chain(more).map(|stream| StreamDesc::of(*stream, None)).collect();
+    layout_id_with(&VertexLayout::of(LevelVertexLayout::Halo4Skinned), &streams)
 }
 
 fn level_stream(light: LightKind, prt: PrtKind, uv: VertexStream, vertex_light: Option<VertexStream>) -> Option<VertexStream> {
@@ -423,6 +438,8 @@ impl GameMeshes {
         match vertex {
             VertexKind::World | VertexKind::Rigid => self.level.id(),
             VertexKind::Skinned => self.object.id(),
+            // Only a mesh of Halo 4 comes with it.
+            VertexKind::SkinnedBlendshaped => MeshLayout::Halo4Blendshaped.id(),
         }
     }
 
@@ -643,6 +660,9 @@ fn is_scenario_decal(rule: StateRule) -> bool {
 }
 
 fn vertex_type(family: ConstantFamily, spec: &EntrySpec, form: &SurfaceShader) -> VertexType {
+    if let ShaderEntry::Effect { vertex, .. } = spec.shader {
+        return vertex;
+    }
     if family == ConstantFamily::Halo4 && spec.scope == PassScope::Screen {
         return VertexType::Screen;
     }
@@ -658,16 +678,17 @@ fn vertex_type(family: ConstantFamily, spec: &EntrySpec, form: &SurfaceShader) -
     match spec.vertex {
         VertexKind::World => VertexType::World,
         VertexKind::Rigid => VertexType::Rigid,
-        VertexKind::Skinned => VertexType::Skinned,
+        // The row names the vertex pass of a moving face itself.
+        VertexKind::Skinned | VertexKind::SkinnedBlendshaped => VertexType::Skinned,
     }
 }
 
 fn has_pixel_stage(family: ConstantFamily, rule: StateRule, form: &SurfaceShader) -> bool {
     match rule {
         StateRule::PreAlbedo | StateRule::WaterDepth => false,
-        // Reach has a row for every caster. The pixel stage of one without
-        // holes writes nothing the shadow map keeps.
-        StateRule::Shadow => family != ConstantFamily::Reach || alpha_tested(form),
+        // The pixel stage of a caster without holes writes nothing the shadow
+        // map keeps. Halo 4's techniques leave it out themselves.
+        StateRule::Shadow => family == ConstantFamily::Halo4 || alpha_tested(form),
         StateRule::Opaque
         | StateRule::Lit
         | StateRule::Blend

@@ -23,10 +23,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use blam_sim::game::game_rules::GameRules;
 use blam_sim::objects::object_definitions::{FarModelKind, ObjectModel};
 use blam_sim::objects::object_distances::{DistanceScales, ObjectDistances, ObjectLod};
-use blam_sim::objects::object_placement::{LevelObjects, ObjectFade, ObjectIndex};
+use blam_sim::objects::object_placement::{LevelObjects, ObjectFade, ObjectIndex, ObjectType};
 use blam_sim::objects::object_states::{ObjectState, ObjectStates};
 use blam_sim::objects::placed_state::Life;
 use blam_sim::render::render_view::View;
+use blam_sim::tag_files::Tags;
 use blam_sim::visibility::visibility_collection::{FadeRange, collection_lod_scale};
 use blam_tags::TagLoadError;
 use blam_tags::game::GameId;
@@ -334,9 +335,9 @@ fn same_names(near: &ObjectModel, far: &ObjectModel, permutations: &[Option<u16>
 
 /// The order of an object's see-through parts by region. Its far model takes the
 /// same one.
-fn order_of(game: GameId, objects: &LevelObjects, object: ObjectIndex) -> RegionOrder {
+fn order_of(tags: &Tags, game: GameId, objects: &LevelObjects, object: ObjectIndex) -> RegionOrder {
     let (Some(row), Some(definition)) = (objects.get(object), objects.definition_of(object)) else { return RegionOrder::default() };
-    RegionOrder::of(game, definition, definition.variant(&row.variant))
+    RegionOrder::of(tags, game, definition, definition.variant(&row.variant))
 }
 
 /// One object on its way into the scene.
@@ -347,8 +348,8 @@ struct Placing<'a> {
 }
 
 impl<'a> Placing<'a> {
-    fn of(game: GameId, objects: &'a LevelObjects, states: &ObjectStates, object: ObjectIndex, layer: Layer) -> Self {
-        Self { object, order: order_of(game, objects, object), models: wanted(objects, states, object, layer) }
+    fn of(tags: &Tags, game: GameId, objects: &'a LevelObjects, states: &ObjectStates, object: ObjectIndex, layer: Layer) -> Self {
+        Self { object, order: order_of(tags, game, objects, object), models: wanted(objects, states, object, layer) }
     }
 
     fn requests(&self) -> impl Iterator<Item = (&'a Arc<ObjectModel>, &RegionOrder, WantedParts)> {
@@ -435,9 +436,9 @@ impl<'a> Placer<'a> {
                 // Both are in the object's row.
                 lighting: InstanceLighting::None,
                 fade: FadeRange::default(),
-                cubemap: self.objects.get(object).and_then(|row| row.cubemap).map(|cubemap| cubemap.bitmap_index),
+                cubemap: state.cubemaps.current.map(|cubemap| cubemap.bitmap_index),
                 cluster: state.cluster.filter(|_| !is_sky).map(|at| (at.bsp, at.cluster)),
-                tags: if is_sky { sky_tags(self.game) } else { DrawableTags::OBJECT },
+                tags: if is_sky { sky_tags(self.game) } else { object_tags(self.objects, object) },
                 pick: PickId::object(object.0),
                 object: Some(object),
                 parts,
@@ -447,6 +448,23 @@ impl<'a> Placer<'a> {
         }
         slots
     }
+}
+
+/// What the meshes of an object outside the sky are marked with. The types a
+/// scope shows in green are those of the table at `0x141053740` (Halo 3
+/// Sapien), `0x1410FD7C0` (ODST) and `0x141B16C30` (Reach). Reach leaves out a
+/// unit with a time of death (`0x140AE7450`), and one placed `dead` dies as it
+/// is placed (`0x1410BC270`).
+pub(crate) fn object_tags(objects: &LevelObjects, object: ObjectIndex) -> DrawableTags {
+    let is_scope_target = matches!(objects.game, GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach)
+        && objects.get(object).is_some_and(|row| match row.kind {
+            ObjectType::Weapon | ObjectType::Creature => true,
+            ObjectType::Biped | ObjectType::Vehicle | ObjectType::Giant => {
+                objects.game != GameId::HaloReach || row.placed.life != Life::PlacedDead
+            }
+            _ => false,
+        });
+    if is_scope_target { DrawableTags::OBJECT.union(DrawableTags::SCOPE_TARGET) } else { DrawableTags::OBJECT }
 }
 
 /// The instances of one object, for a load and for an edit. Tags are read only
@@ -460,7 +478,7 @@ pub fn place_object<R: ModelRules>(
     object: ObjectIndex,
     layer: Layer,
 ) -> Result<ObjectSlots, TagLoadError> {
-    let placing = Placing::of(cx.game, objects, states, object, layer);
+    let placing = Placing::of(cx.tags, cx.game, objects, states, object, layer);
     let requests: Vec<_> = placing.requests().collect();
     let built = models.meshes(sink, cx, &requests)?;
     Ok(Placer::new(cx.game, objects, states, layer).place(sink, &placing, built.into_iter()).slots)
@@ -509,7 +527,7 @@ impl<R: ModelRules> ObjectLayer<R> {
 
         let mut sink = SceneSink::default();
         let mut models = ObjectModelBuilder::new(rules);
-        let placings: Vec<Placing<'_>> = members.iter().map(|&object| Placing::of(game, objects, cx.states, object, layer)).collect();
+        let placings: Vec<Placing<'_>> = members.iter().map(|&object| Placing::of(cx.tags, game, objects, cx.states, object, layer)).collect();
         let halo2 = cx.level.filter(|_| game == GameId::Halo2 && !sky);
         let requests: Vec<_> = placings.iter().flat_map(|placing| {
             let scenery = halo2.and_then(|level| SceneryBucket::of(level, cx.states, placing.object));
@@ -920,6 +938,9 @@ mod tests {
     use std::path::Path;
 
     use blam_sim::objects::object_definitions::{ModelPermutation, ModelRegion};
+    use blam_sim::objects::object_placement::{LevelObject, test_placed_object};
+    use blam_sim::objects::placed_state::PlacedState;
+    use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
     use blam_tags::math::real_math::Aabb;
     use blam_tags::{StoreId, TagKey};
 
@@ -929,6 +950,23 @@ mod tests {
 
     fn part(levels: u8, role: PartRole) -> ModelPart {
         ModelPart { region: 0, permutation: 0, levels, instance: None, role }
+    }
+
+    /// Reach Sapien `0x140AE7450`.
+    #[test]
+    fn reachs_scope_leaves_dead_units_out() {
+        let green = |game, kind, life| {
+            let placed = PlacedState { life, ..PlacedState::default() };
+            let object = LevelObject { kind, placed, ..test_placed_object(0, "", IDENTITY_TRANSFORM) };
+            let objects = LevelObjects { game, objects: vec![object], ..LevelObjects::default() };
+            object_tags(&objects, ObjectIndex(0)).intersects(DrawableTags::SCOPE_TARGET)
+        };
+        for kind in [ObjectType::Biped, ObjectType::Vehicle, ObjectType::Giant] {
+            assert!(green(GameId::HaloReach, kind, Life::Alive));
+            assert!(!green(GameId::HaloReach, kind, Life::PlacedDead));
+        }
+        assert!(green(GameId::HaloReach, ObjectType::Weapon, Life::PlacedDead), "only units die");
+        assert!(green(GameId::Halo3, ObjectType::Biped, Life::PlacedDead));
     }
 
     fn model(meshes: Vec<Vec<ModelPart>>) -> ModelMeshes {

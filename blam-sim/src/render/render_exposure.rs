@@ -1,8 +1,5 @@
 //! Effect-lighting probes for Reach, Halo 4 and Halo 2 Anniversary.
 
-/// `final_composite_base`'s factor on the lit target and on the bloom.
-pub const REACH_DARK_MULTIPLIER: f32 = 8.0;
-
 /// Halo 3's `get_render_exposure` at no stops and a white point of one.
 pub const H3_RENDER_EXPOSURE: f32 = super::camera_fx_settings::WHITE_POINT_SCALE;
 
@@ -90,12 +87,6 @@ pub fn probe_particle_light() -> ProbeParticleLight {
     ProbeParticleLight::of_sample(&DEFAULT_DUAL_VMF, DEFAULT_LIGHT_DIRECTION, DEFAULT_LIGHT_COLOR)
 }
 
-/// The default sample's [`ProbeParticleLight::lightmap_tint`].
-#[cfg(any(test, feature = "test-support"))]
-pub fn probe_lightmap_tint() -> [f32; 3] {
-    probe_particle_light().lightmap_tint()
-}
-
 /// What marks a set's ten lighting constants as an effect lightprobe's
 /// [`ProbeParticleLight`] ([`pack_probe_lighting`]) rather than a Halo 3
 /// probe's `ravi_constants`: row 9's w, a value no packed SH coefficient
@@ -103,8 +94,8 @@ pub fn probe_lightmap_tint() -> [f32; 3] {
 const PROBE_MARK: u32 = 0xFF7F_BEEF;
 
 /// An effect lightprobe's light as a set's ten lighting constants (rows 0–3:
-/// direction, bright, dark, ambient; row 9's w the mark), so it reaches both
-/// the vertices (`ParticleDraw::lighting`) and the level's particle block.
+/// direction, bright, dark, ambient; row 9's w the mark), so that it reaches
+/// what draws the effect's parts.
 pub fn pack_probe_lighting(light: &ProbeParticleLight) -> [[f32; 4]; 10] {
     let row = |v: [f32; 3]| [v[0], v[1], v[2], 0.0];
     let mut rows = [[0.0; 4]; 10];

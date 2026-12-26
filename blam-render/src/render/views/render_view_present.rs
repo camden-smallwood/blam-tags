@@ -103,8 +103,9 @@ impl PresentGate {
 
     /// Note a frame that left out what `stats` say. `warmed`: the speculative
     /// pass has finished within its budget. `settled`: the exposure has
-    /// come to rest. The first frame that leaves nothing out with both true
-    /// shows the world, and it stays shown until [`Self::begin`].
+    /// come to rest and the counts the frame goes by have come back. The first
+    /// frame that leaves nothing out with both true shows the world, and it
+    /// stays shown until [`Self::begin`].
     pub fn note(&mut self, stats: &FrameStats, warmed: bool, settled: bool, pipelines_pending: usize, textures_pending: usize) {
         if self.report.shown {
             return;

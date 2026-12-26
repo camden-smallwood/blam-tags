@@ -21,8 +21,6 @@ use blam_tags::math::real_math::{cross, distance, plus};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
-/// `particle_system_new_particles` makes at most this many a call.
-const MOST_A_CALL: usize = 128;
 
 /// `particle_systems_initialize`'s `particle system particles` array, which
 /// every system shares, attached or made by an effect.
@@ -177,6 +175,11 @@ pub(crate) struct RunningSystem {
     on: bool,
     /// Its object shows; a hidden attachment has no running particles.
     pub shown: bool,
+    /// Where the game has it: its object's cluster, or that of its own place.
+    cluster: Option<ClusterReference>,
+    /// That cluster is active. Only the drawing asks (0x505690): the update
+    /// (0x5C6B60) and the new particles (0x5C5E60) go on without it.
+    active: bool,
     scale: f32,
     /// Alpha, red, green, blue.
     color: [f32; 4],
@@ -211,10 +214,19 @@ pub(crate) struct SystemStart {
 #[derive(Clone, Copy)]
 struct Through<'a> {
     around: &'a dyn Surroundings,
-    active_clusters: &'a ActiveClusters,
+    /// In a level, not in a preview, which has no clusters.
+    level: bool,
     /// When it ends.
     now: f64,
     dt: f32,
+}
+
+impl Through<'_> {
+    /// Whether something in `cluster` is inside the map. A preview has no
+    /// outside.
+    fn in_map(&self, cluster: Option<ClusterReference>) -> bool {
+        !self.level || cluster.is_some()
+    }
 }
 
 /// Every particle system of a level.
@@ -288,16 +300,18 @@ impl ParticleSystems {
                     system.first = true;
                     continue;
                 }
+                system.cluster = row.cluster;
                 let now = cx.states.now(carried);
-                // `object_get_function_value`: no function is on, at one.
-                (system.scale, system.on) = (now.scales[0].value, now.scales[0].on);
+                // `object_get_function_value`: no function is on, at one. An
+                // object outside the map makes nothing (0x5C6B60).
+                let in_map = system.cluster.is_some() || is_preview(active_clusters);
+                (system.scale, system.on) = (now.scales[0].value, now.scales[0].on && in_map);
                 let [red, green, blue] = now.change_color.unwrap_or([1.0; 3]);
                 system.color = [1.0, red, green, blue];
                 system.places.clear();
-                system.places.extend(markers.iter().filter_map(|marker| {
+                system.places.extend(markers.iter().map(|marker| {
                     let frame = cx.states.marker(marker);
-                    let position = [frame[9], frame[10], frame[11]];
-                    active_clusters.admits_point(cx.around, position).then_some((position, [frame[0], frame[1], frame[2]]))
+                    ([frame[9], frame[10], frame[11]], [frame[0], frame[1], frame[2]])
                 }));
             }
             system.look_from(cx);
@@ -329,7 +343,9 @@ impl ParticleSystems {
         self.started = self.started.wrapping_add(1);
         system.look_from(cx);
         let mut room = self.room();
-        if system.step(Through { around: cx.around, active_clusters, now, dt: FIRST_STEP }, random, &mut room) {
+        let through = Through { around: cx.around, level: !is_preview(active_clusters), now, dt: FIRST_STEP };
+        if system.step(through, random, &mut room) {
+            system.active = active_clusters.admits(system.cluster);
             self.systems.push(system);
         }
     }
@@ -337,9 +353,10 @@ impl ParticleSystems {
     /// The frame, or part of one, of `dt` seconds that ends at `now`.
     pub fn step(&mut self, cx: &WorldStep<'_>, now: f64, dt: f32, streams: &mut Streams, active_clusters: &ActiveClusters) {
         let mut room = self.room();
-        let through = Through { around: cx.around, active_clusters, now, dt };
+        let through = Through { around: cx.around, level: !is_preview(active_clusters), now, dt };
         self.systems.retain_mut(|system| {
             let runs = !system.shown || system.step(through, streams.of(system.stream, cx.states.objects()), &mut room);
+            system.active = active_clusters.admits(system.cluster);
             // `particle_system_delete` takes one on no object once no type is
             // in a state.
             let keep = runs || matches!(system.stand, Stand::Attachment { .. });
@@ -358,9 +375,10 @@ impl ParticleSystems {
         self.systems.iter().any(RunningSystem::moves)
     }
 
-    /// `particle_system_render` for every system.
+    /// `particle_system_render` for every system in an active cluster
+    /// (0x505690). Each particle's own cluster is the view's to test.
     pub fn sprites(&self, screen: &Screen, out: &mut Vec<CeSprite>) {
-        for system in self.systems.iter().filter(|system| system.shown) {
+        for system in self.systems.iter().filter(|system| system.shown && system.active) {
             system_sprites(system, screen, out);
         }
     }
@@ -384,6 +402,8 @@ impl RunningSystem {
             velocity: [0.0; 3],
             on: true,
             shown: true,
+            cluster: None,
+            active: true,
             scale: 1.0,
             color: [1.0; 4],
             lighting: [1.0; 3],
@@ -434,9 +454,11 @@ impl RunningSystem {
         {
             step_point(physics, position, &mut self.velocity, 1.0, through.around, through.now, through.dt);
         }
-        let emitting = self.on && (attached || self.places.first().is_some_and(|&(position, _)| {
-            through.active_clusters.admits_point(through.around, position)
-        }));
+        if !attached {
+            self.cluster = self.places.first().and_then(|&(position, _)| through.around.cluster(position));
+        }
+        // One outside the map still runs its states, and makes nothing.
+        let places = if through.in_map(self.cluster) { self.places.as_slice() } else { &[] };
         let mut active = false;
         for (kind, run) in definition.types.iter().zip(&mut self.types) {
             if kind.flags.disabled {
@@ -491,9 +513,9 @@ impl RunningSystem {
                     *value *= self.scale;
                 }
             }
-            if emitting {
-                let from = Making { first, scale: self.scale, places: &self.places, velocity: self.velocity, made: &mut self.made };
-                new_particles(kind, run, from, through.dt, random, room);
+            if self.on {
+                let from = Making { first, scale: self.scale, places, velocity: self.velocity, made: &mut self.made };
+                new_particles(kind, run, from, through, random, room);
             }
             let before = run.particles.len();
             update_particles(kind, run, through, random);
@@ -502,6 +524,11 @@ impl RunningSystem {
         }
         active
     }
+}
+
+/// An object opened alone, which has no mask of active clusters.
+fn is_preview(active_clusters: &ActiveClusters) -> bool {
+    active_clusters.admits(None)
 }
 
 /// How much of a state's or a transition's time is left, of 1.
@@ -522,8 +549,9 @@ struct Making<'a> {
 
 /// `particle_system_new_particles`: the type's initial count the first time,
 /// else what its creation rate makes of the time, at random among the
-/// attachment's markers.
-fn new_particles(kind: &ParticleType, run: &mut RunningType, from: Making<'_>, dt: f32, random: &mut CeRandom, room: &mut usize) {
+/// attachment's markers. It does not ask for an active cluster (0x5C5E60), and
+/// gives one that starts outside the map back at once.
+fn new_particles(kind: &ParticleType, run: &mut RunningType, from: Making<'_>, through: Through<'_>, random: &mut CeRandom, room: &mut usize) {
     let Making { first, scale, places, velocity: system_velocity, made: number } = from;
     let Some(state) = run.state else {
         return;
@@ -531,7 +559,7 @@ fn new_particles(kind: &ParticleType, run: &mut RunningType, from: Making<'_>, d
     let wanted = if first {
         if kind.flags.initial_count_scales { (kind.initial_count as f32 * scale + 0.5) as i32 } else { kind.initial_count }
     } else {
-        let made = run.variables.rate * dt;
+        let made = run.variables.rate * through.dt;
         let whole = made as i32;
         let mut wanted = (run.particles.len() as i32).saturating_add(whole);
         run.fractional += made - whole as f32;
@@ -542,10 +570,13 @@ fn new_particles(kind: &ParticleType, run: &mut RunningType, from: Making<'_>, d
         wanted
     };
     let physics = if first { kind.initial_physics } else { kind.states[state].creation_physics };
-    let mut made = 0;
-    while (run.particles.len() as i32) < wanted && !places.is_empty() && made < MOST_A_CALL && *room > 0 {
-        made += 1;
-        *room -= 1;
+    // One try each: a place may lie outside the map. The game also stops at 128
+    // a call, whatever the tag asks for.
+    let tries = wanted.saturating_sub(run.particles.len() as i32);
+    for _ in 0..tries {
+        if places.is_empty() || *room == 0 {
+            break;
+        }
         let rotation = random.range(0.0, std::f32::consts::TAU);
         let (position, forward) = places[random.index(places.len())];
         // Each creation adds the system's own velocity; a jet adds it before
@@ -558,6 +589,11 @@ fn new_particles(kind: &ParticleType, run: &mut RunningType, from: Making<'_>, d
             CreationPhysics::Jet => jet(kind.constants, position, forward, system_velocity, random),
             CreationPhysics::Default => (position, system_velocity, [0.0; 3]),
         };
+        let cluster = through.around.cluster(position);
+        if !through.in_map(cluster) {
+            continue;
+        }
+        *room -= 1;
         run.particles.push_front(PsParticle {
             number: *number,
             forward: true,
@@ -567,7 +603,7 @@ fn new_particles(kind: &ParticleType, run: &mut RunningType, from: Making<'_>, d
             time_left: 0.0,
             length: 0.0,
             position,
-            cluster: None,
+            cluster,
             velocity,
             axis,
             rotation,
@@ -805,7 +841,6 @@ mod tests {
         let path = r"effects\particle systems\explosion large";
         let definition = kit.tags().runtime::<CeParticleSystemDefinition>((b"pctl", path), &()).expect(path);
         let around = GridSurroundings { floor: 0.0 };
-        let active_clusters = ActiveClusters::default();
         let made = |others: usize| {
             let stream = StreamKey { object: None, deterministic: false };
             let mut system = RunningSystem { places: vec![([0.0, 0.0, 10.0], [0.0, 0.0, 1.0])], ..RunningSystem::new(Arc::clone(&definition), 1, 0, stream) };
@@ -813,7 +848,7 @@ mod tests {
             let mut most = 0;
             for step in 1..=90 {
                 let mut room = MOST_SYSTEM_PARTICLES.saturating_sub(others + system.particles());
-                let through = Through { around: &around, active_clusters: &active_clusters, now: f64::from(step) / 30.0, dt: 1.0 / 30.0 };
+                let through = Through { around: &around, level: false, now: f64::from(step) / 30.0, dt: 1.0 / 30.0 };
                 system.step(through, &mut random, &mut room);
                 assert!(others + system.particles() <= MOST_SYSTEM_PARTICLES, "step {step}: past the shared array");
                 most = most.max(system.particles());
@@ -825,5 +860,26 @@ mod tests {
         // Some, up to the room left: none at all would pass a bare `<=`.
         assert!((1..=left).contains(&made(MOST_SYSTEM_PARTICLES - left)));
         assert_eq!(made(MOST_SYSTEM_PARTICLES), 0, "a full array leaves no room");
+    }
+
+    /// In a level a system outside the map makes nothing (0x5C5E60 wants a
+    /// cluster, whichever), and what it does not make takes no room. The grid
+    /// has no clusters, so all of it is outside; a preview does not ask.
+    #[test]
+    fn a_system_outside_the_map_makes_nothing() {
+        let Some(kit) = kit(GameId::HaloCe) else { return };
+        let path = r"effects\particle systems\explosion large";
+        let definition = kit.tags().runtime::<CeParticleSystemDefinition>((b"pctl", path), &()).expect(path);
+        let around = GridSurroundings { floor: 0.0 };
+        let made = |level: bool| {
+            let stream = StreamKey { object: None, deterministic: false };
+            let mut system = RunningSystem { places: vec![([0.0, 0.0, 10.0], [0.0, 0.0, 1.0])], ..RunningSystem::new(Arc::clone(&definition), 1, 0, stream) };
+            let mut room = MOST_SYSTEM_PARTICLES;
+            system.step(Through { around: &around, level, now: 0.0, dt: FIRST_STEP }, &mut CeRandom::seeded(7), &mut room);
+            assert_eq!(room, MOST_SYSTEM_PARTICLES - system.particles());
+            system.particles()
+        };
+        assert_eq!(made(true), 0);
+        assert!(made(false) > 0, "control: a preview has no outside");
     }
 }

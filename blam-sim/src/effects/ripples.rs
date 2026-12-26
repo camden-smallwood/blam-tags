@@ -1,5 +1,5 @@
 //! Ripples on water: the ring of `render_water.cpp` (`ripple_check_new`,
-//! `ripple_add`, `ripple_update`), Halo 3's and Reach's (`RippleRules`), fed
+//! `ripple_add`, `ripple_update`), of Halo 3 and later (`RippleRules`), fed
 //! by the `render_water_ripple` (`rwrd`) parts of the effects that run.
 //!
 //! Halo 3's `event_generate_part` (halo3.dll 0x180154288, case `rwrd`; Ares
@@ -41,6 +41,8 @@ pub const MAXIMUM_RIPPLE_PARTICLES: usize = 2048;
 const MAXIMUM_NEW_INTERACTION_EVENTS: usize = 128;
 /// `k_maximum_ripple_life_count`, game ticks.
 const MAXIMUM_RIPPLE_LIFE_TICKS: i64 = 300;
+/// Halo 4's: 10 seconds of its ticks (Sapien `0x140C41FA0`, `0x140C3FDF0`).
+const HALO4_MAXIMUM_RIPPLE_LIFE_TICKS: i64 = 10 * MCC_TICK_RATE as i64;
 /// `sizeof(s_ripple_particle)`, a row of [`RippleWorld::rows`].
 pub const RIPPLE_PARTICLE_BYTES: usize = 116;
 /// A row of Reach's: `s_ripple`, 32 words, `ripple_add`'s 128-byte step.
@@ -154,19 +156,25 @@ enum RippleRules {
     /// structured buffer holds `s_ripple` (kit `ripple.hlsl`) with its three
     /// pads, 32 words.
     Reach,
+    /// Halo 4 Sapien: events want `game_dt > 1e-5` (`0x140C40CE0`); the event
+    /// adder (`0x140C40EC0`, Halo 2 Anniversary's `0x140C40280` the same) writes
+    /// `20·trunc(|flow|²)` over the flow z when `|flow|² > 1e-4`; `ripple_add`
+    /// (`0x140C42A80`) moves the ring once and writes Halo 3's 116 bytes; a
+    /// particle ages while `life > 0` (kit `d3d11_ripple_update.fx`); a ripple
+    /// is active for 10 seconds (`0x140C41FA0`). That window is taken as Halo 2
+    /// Anniversary's too [inferred: its own was not found].
+    Halo4,
 }
 
 impl RippleRules {
     fn of(game: GameId) -> Self {
         match game {
             GameId::HaloReach => Self::Reach,
-            // Halo 4's and Halo 2 Anniversary's ripples were not read.
+            GameId::Halo4 | GameId::Halo2Amp => Self::Halo4,
             GameId::HaloCe
             | GameId::Halo2
             | GameId::Halo3
             | GameId::Halo3Odst
-            | GameId::Halo4
-            | GameId::Halo2Amp
             | GameId::CampaignEvolved
             | GameId::Halo5 => Self::Halo3,
         }
@@ -175,19 +183,35 @@ impl RippleRules {
     /// What a particle's life has to be above to go on.
     fn floor(self) -> f32 {
         match self {
-            Self::Halo3 => 0.0,
+            Self::Halo3 | Self::Halo4 => 0.0,
             Self::Reach => -0.1,
         }
+    }
+
+    /// How many game ticks a ripple keeps the water active.
+    fn active_ticks(self) -> i64 {
+        match self {
+            Self::Halo3 | Self::Reach => MAXIMUM_RIPPLE_LIFE_TICKS,
+            Self::Halo4 => HALO4_MAXIMUM_RIPPLE_LIFE_TICKS,
+        }
+    }
+
+    /// How far before a moment the ring is run from when it starts over: the
+    /// activity window, past which nothing earlier shows.
+    fn pre_roll(self) -> f32 {
+        self.active_ticks() as f32 / MCC_TICK_RATE
     }
 
     /// `game_interation_event_add`'s event for a part's surface point and
     /// flows.
     fn interaction_event(self, position: [f32; 3], object_velocity: [f32; 3], water_velocity: [f32; 3]) -> InteractionEvent {
         let mut water_velocity = water_velocity;
-        if self == Self::Reach {
-            let squared: f32 = water_velocity.iter().map(|v| v * v).sum();
-            if squared > 0.0001 {
-                water_velocity[2] = 20.0 * squared;
+        let squared: f32 = water_velocity.iter().map(|v| v * v).sum();
+        if squared > 0.0001 {
+            match self {
+                Self::Halo3 => {}
+                Self::Reach => water_velocity[2] = 20.0 * squared,
+                Self::Halo4 => water_velocity[2] = 20.0 * squared.trunc(),
             }
         }
         InteractionEvent { position, object_velocity, water_velocity, owner: None }
@@ -428,7 +452,7 @@ impl RippleRing {
     /// stamps the add time. Returns the particles added.
     fn add(&mut self, tick: i64, game_dt: f32, events: &[(RippleDefinition, InteractionEvent)], random: &mut dyn FnMut(f32, f32) -> f32) -> usize {
         let reach = self.rules == RippleRules::Reach;
-        if game_dt < 0.00001 || (reach && game_dt <= 0.00001) {
+        if game_dt < 0.00001 || (self.rules != RippleRules::Halo3 && game_dt <= 0.00001) {
             return 0;
         }
         let events = &events[..events.len().min(MAXIMUM_NEW_INTERACTION_EVENTS)];
@@ -474,11 +498,11 @@ impl RippleRing {
     }
 
     /// `is_active_ripple_exist` at game tick `tick`: a ripple added within
-    /// the last 300 ticks.
+    /// the last 300 ticks, or 600 in Halo 4.
     fn is_active(&self, tick: i64) -> bool {
         match self.rules {
-            RippleRules::Halo3 => self.last_add.is_some_and(|last| tick - last < MAXIMUM_RIPPLE_LIFE_TICKS),
-            RippleRules::Reach => self.last_add.is_some_and(|last| tick - last <= MAXIMUM_RIPPLE_LIFE_TICKS),
+            RippleRules::Halo3 => self.last_add.is_some_and(|last| tick - last < self.rules.active_ticks()),
+            RippleRules::Reach | RippleRules::Halo4 => self.last_add.is_some_and(|last| tick - last <= self.rules.active_ticks()),
         }
     }
 
@@ -497,7 +521,7 @@ impl RippleRing {
     fn rows_where(&self, keep: impl Fn(&RippleParticle) -> bool) -> Arc<[u8]> {
         let live = self.live().filter(|particle| keep(particle));
         match self.rules {
-            RippleRules::Halo3 => live.flat_map(RippleParticle::bytes).collect(),
+            RippleRules::Halo3 | RippleRules::Halo4 => live.flat_map(RippleParticle::bytes).collect(),
             RippleRules::Reach => live.flat_map(RippleParticle::reach_bytes).collect(),
         }
     }
@@ -510,9 +534,6 @@ const WATER_SURFACE_EPSILON: f32 = 0.025;
 const WATER_PHYSICS_EPSILON: f32 = 0.01;
 /// How far up `water_physics_test_sphere` looks for the surface.
 const SURFACE_SEARCH: f32 = 2.0;
-/// How far before a moment the ring is run from when it starts over: the
-/// activity window, past which nothing earlier shows.
-const PRE_ROLL: f32 = MAXIMUM_RIPPLE_LIFE_TICKS as f32 / MCC_TICK_RATE;
 /// The ring's draws: `local_random`'s in the game, fixed so a preview repeats.
 const RIPPLE_SEED: Random = Random(0x5249_5050);
 /// Two passes of an event never begin closer to each other than this, in
@@ -608,8 +629,9 @@ impl RippleWorld {
             }
         }
         let anew = Cell::new(false);
+        let pre_roll = ring.rules.pre_roll();
         let mut changed = false;
-        clock.advance(cx.moment.time, 0, &StepPolicy::PerFrame, PRE_ROLL, &mut || anew.set(true), &mut |now, dt| {
+        clock.advance(cx.moment.time, 0, &StepPolicy::PerFrame, pre_roll, &mut || anew.set(true), &mut |now, dt| {
             if anew.take() {
                 *ring = RippleRing::new(ring.rules);
                 *random = RIPPLE_SEED;
@@ -632,8 +654,9 @@ impl RippleWorld {
                 }
                 let frame = at.left.unwrap_or_else(|| cx.started.frame(at.run, &at.place, cx.states));
                 let Some((surface, flow)) = on_water([frame[9], frame[10], frame[11]], cx.around) else { continue };
-                // `active_user_close_to_point_not_deterministic`; Reach's test
-                // itself was not read and is taken as Halo 3's [inferred].
+                // `active_user_close_to_point_not_deterministic`; Reach's
+                // (Sapien 0x1405CB1E0: 0x14065D780, 0x14055DDE0) is the same,
+                // from the water's surface and without the view's scale.
                 let reach = ripple.interaction_max_distance();
                 if cx.moment.eyes.iter().any(|eye| distance(eye.position, surface) < reach) {
                     let owner = at.place.marker().map(|marker| marker.object);
@@ -743,7 +766,7 @@ mod tests {
             GridSurroundings::default().light(at)
         }
 
-        fn sheltered(&self, _: [f32; 3]) -> bool {
+        fn sheltered(&self, _: [f32; 3], _: f32) -> bool {
             false
         }
 
@@ -881,6 +904,24 @@ mod tests {
         // A step of no game time adds nothing (`game_dt > 1e-5`; Halo 3 `≥`).
         assert_eq!(reach.add(12, 0.00001, &batch, &mut half), 0);
         assert_eq!(halo3.add(12, 0.00001, &batch, &mut half), 3);
+    }
+
+    /// Halo 4's ring (Sapien `0x140C42A80`, `0x140C41FA0`): a batch lands where
+    /// the ring stands, in Halo 3's rows, and is active for 600 ticks, where
+    /// Halo 3's is calm at 300. A flow's square loses its fraction.
+    #[test]
+    fn halo_4s_ripples_are_active_for_ten_seconds() {
+        let definition = RippleDefinition { radius: 0.15, duration_min: 9.0, duration_max: 9.0, ..RippleDefinition::default() };
+        for game in [GameId::Halo4, GameId::Halo2Amp] {
+            let mut ring = RippleRing::new(RippleRules::of(game));
+            assert_eq!(ring.add(10, 0.00001, &[(definition, InteractionEvent::default())], &mut half), 0);
+            ring.add(10, 1.0 / 60.0, &[(definition, InteractionEvent::default())], &mut half);
+            assert!(ring.particles[0].life > 0.0 && ring.is_active(610) && !ring.is_active(611), "{game}");
+            assert_eq!(ring.rows().len(), RIPPLE_PARTICLE_BYTES);
+            assert_eq!(ring.rules.pre_roll(), 10.0);
+            let z = |x| ring.rules.interaction_event([0.0; 3], [0.0; 3], [x, 0.0, 0.0]).water_velocity[2];
+            assert_eq!([0.5, 1.5].map(z), [0.0, 40.0]);
+        }
     }
 
     /// A view that hides an object's type leaves the ripples its effects

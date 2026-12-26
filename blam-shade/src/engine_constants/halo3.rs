@@ -68,9 +68,6 @@ engine_constants! {
             // foliage.fx: a function of the frame clock alone. Keep it out
             // of the retained object rows shared with non-foliage draws.
             TreeAnimationCoeff = "UserParameter_g_tree_animation_coeff": Float,
-            // Halo 3's common.fx (soft fade): from depth to distance in the
-            // drawing view, in place of the game camera's compiled planes.
-            SoftDepthToDistance = "baboon_soft_depth_to_distance": Vec4,
         }
         Object {
             // hlsl_constant_oneshot.fx.

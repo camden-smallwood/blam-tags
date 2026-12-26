@@ -17,16 +17,15 @@ use blam_sim::visibility::visibility_projections_and_volumes::{self as volumes, 
 use blam_tags::math::real_math::{BoundingSphere, SphereTest, distance, sphere_test};
 use blam_tags_definitions::runtime::TagReference;
 
-use super::programs::{LIGHT, LightRecord};
+use super::programs::{DEPTH_COPY, INSIDE, LIGHT, LightRecord};
 use super::screen::GelTable;
 use crate::main::preview_load::LoadCx;
-use crate::rasterizer::rasterizer_render_targets::DEPTH_CLEAR;
 use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_frame_slots::ReachSlot;
 use crate::render::render_game_frame::{FrameContext, StageList, ViewContext};
-use crate::render::render_lights_screen::{ScreenLight, screen_light_stage};
+use crate::render::render_lights_screen::{InlineLights, ScreenLight, screen_light_stage};
 use crate::render::render_shadow_pass::{CasterBias, CasterMap, CasterSet, SHADOW_GENERATE, ShadowGenerate, map_key};
-use crate::render::render_stages::{ClearValues, Read, StageDesc, TargetRef, TargetSet};
+use crate::render::render_stages::{ClearValues, Read, StageDesc, StageKind, StageParts, TargetRef, TargetSet};
 use crate::render::shadow_rules::ShadowRules;
 use crate::render::views::game_views::ReachGame;
 use crate::render::views::render_view_frame::ViewInput;
@@ -96,7 +95,16 @@ pub(in crate::render) fn lamps_draw_again(cx: &LoadCx<'_>) -> bool {
 /// the player who holds the thing sees.
 pub(super) fn shining(light: &RunningLight) -> Option<&ReachLitLight> {
     let Some(LitLight::Reach(lit)) = &light.lit else { return None };
-    (!light.policy.first_person_only && lit.color.iter().any(|&channel| channel > 0.0)).then_some(lit)
+    let least = if light.cheap { 0.0 } else { LEAST_TAG_COLOR };
+    (!light.policy.first_person_only && shows_color(lit.color, least)).then_some(lit)
+}
+
+/// A `light` tag's light takes no place in a view's list while no channel of
+/// its color is above this (Sapien `0x1410A2F80`).
+const LEAST_TAG_COLOR: f32 = 0.01;
+
+fn shows_color(color: [f32; 3], least: f32) -> bool {
+    color.iter().any(|&channel| channel > least)
 }
 
 /// Whether what `object` carries shines in a view. The lights of a hidden type
@@ -176,17 +184,47 @@ fn cheap_near_fade(away: f32, near: f32) -> f32 {
 // ---------------------------------------------------------------------------
 // Shadows of lamps
 
-/// The stage that draws `lights` over the picture. `shadowed`: they read the map
-/// drawn just before.
-pub(super) fn light_stage(view: &View, lights: &[ScreenLight], shadowed: bool) -> StageDesc {
+/// What the lights of one stage have in common.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LightDraw {
+    /// Balls, drawn whole.
+    Whole,
+    /// Each volume is marked in the stencil and lit where the marks are. The
+    /// depth is read from its copy ([`depth_copy`]).
+    Marked,
+    /// [`Self::Marked`], and they read the map drawn just before.
+    Shadowed,
+}
+
+/// The depth that marked volumes read, before the first of them: once for the
+/// boxes of the shadows and once for all lights. Solid particles and imposters
+/// write the scene's depth between the two; the lights write none.
+pub(in crate::render) fn depth_copy() -> StageDesc {
+    StageDesc::copy(StageId::ShadowDepthCopy, TargetRef::Depth, DEPTH_COPY)
+}
+
+/// The stage that draws `lights` over the picture, each with the parts of its
+/// mesh that its record in `records` asks for; one without a record with all.
+pub(super) fn light_stage(view: &View, records: &InlineLights, lights: &[ScreenLight], how: LightDraw) -> StageDesc {
     let targets = TargetSet { color: vec![TargetRef::Hdr], depth: Some(TargetRef::Depth), inputs: Vec::new() };
     let mut stage = screen_light_stage(StageId::ScreenLights, LIGHT, view, lights, targets);
+    let mut parts: Vec<(u32, Arc<[u16]>)> =
+        lights.iter().filter_map(|light| Some((light.instance, LightRecord::of(records, light.instance)?.ways()))).collect();
+    parts.sort_unstable_by_key(|(slot, _)| *slot);
+    if let StageKind::Draw(draw) = &mut stage.kind {
+        draw.parts = Some(Arc::new(StageParts(parts)));
+    }
+    let marked = how != LightDraw::Whole;
+    if marked {
+        stage.depth_read_only = false;
+        stage.stencil_reference = INSIDE;
+    }
     stage.reads = vec![
-        (TargetRef::Depth, Read::Material),
+        (if marked { DEPTH_COPY } else { TargetRef::Depth }, Read::Material),
         (TargetRef::Frame(TargetId::Albedo), Read::Material),
         (TargetRef::Frame(TargetId::Normal), Read::Material),
     ];
-    if shadowed {
+    if how == LightDraw::Shadowed {
         stage.reads.push((TargetRef::Frame(TargetId::LightShadowMap), Read::Material));
     }
     stage
@@ -216,10 +254,11 @@ fn lamp_casters(cx: &FrameContext<'_>, casters: &CasterSet, camera: &View) -> Ve
 fn lamp_map(cx: &FrameContext<'_>, camera: View, casters: &[u32]) -> StageDesc {
     let ShadowRules { lamp, apply, .. } = ShadowRules::REACH;
     let bias = lamp.map_or(apply.caster, |lamp| CasterBias { constant: lamp.bias, slope: lamp.slope, ..apply.caster });
-    let clear = ClearValues { color: None, depth: Some(DEPTH_CLEAR), stencil: None };
-    let generate = ShadowGenerate { entry: SHADOW_GENERATE, state: Some(bias.state()), clear };
+    // Depth rises away from the light, as the kit's shader compares it.
+    let clear = ClearValues { color: None, depth: Some(1.0), stencil: None };
+    let generate = ShadowGenerate { entry: SHADOW_GENERATE, state: Some(bias.map_state()), clear };
     // The light compares with its own camera; only the casters stand back.
-    let camera = bias.camera(camera);
+    let camera = bias.map_camera(camera);
     let side = camera.size[0];
     let map = CasterMap {
         id: StageId::LightShadowMap,
@@ -235,14 +274,14 @@ fn lamp_map(cx: &FrameContext<'_>, camera: View, casters: &[u32]) -> StageDesc {
 
 /// The lights of the view that have a shadow: each one's map, then the light
 /// itself, so that one target serves them all. They are drawn by the feature
-/// that holds the casters.
+/// that holds the casters; [`super::ReachLights`] copies the depth for them.
 pub(in crate::render) fn push_shadowed_lights(cx: &FrameContext<'_>, casters: &CasterSet, out: &mut StageList<ReachGame>) {
     let Some(lights) = cx.game.reach().map(|view| &view.lights) else { return };
     for light in lights.screen.iter().filter(|light| light.shadow.is_some()) {
         let Some(camera) = LightRecord::of(&lights.inline, light.instance).and_then(|record| record.camera()) else { continue };
         let drawn = lamp_casters(cx, casters, &camera);
         out.push(ReachSlot::ShadowedLights, lamp_map(cx, camera, &drawn));
-        out.push(ReachSlot::ShadowedLights, light_stage(&cx.input.view, std::slice::from_ref(light), true));
+        out.push(ReachSlot::ShadowedLights, light_stage(&cx.input.view, &lights.inline, std::slice::from_ref(light), LightDraw::Shadowed));
     }
 }
 
@@ -272,6 +311,15 @@ mod tests {
     fn a_cluster_without_volumes_shows_no_light() {
         let region = VisibilityRegion { clusters: Vec::new(), volumes: Vec::new(), overflowed: false };
         assert!(!seen_in(&region, 0, &BoundingSphere { center: [0.0; 3], radius: 1.0 }));
+    }
+
+    /// A tag's light that has all but gone out takes no place from another; a
+    /// cheap one stays while it has any color.
+    #[test]
+    fn a_tags_light_needs_a_hundredth_of_color() {
+        assert!(!shows_color([0.01, 0.005, 0.0], LEAST_TAG_COLOR));
+        assert!(shows_color([0.0, 0.011, 0.0], LEAST_TAG_COLOR));
+        assert!(shows_color([0.005, 0.0, 0.0], 0.0), "cheap");
     }
 
     #[test]

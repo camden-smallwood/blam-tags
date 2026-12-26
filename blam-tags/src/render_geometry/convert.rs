@@ -1573,8 +1573,8 @@ struct Gen3Reader<'a> {
     /// The field below `root`.
     path: String,
     geometry: TagStruct<'a>,
-    /// A structure BSP's or its lightmap's: lightmap coordinates, always
-    /// triangle lists, bounds by mesh.
+    /// A structure BSP's, its lightmap's or a structure design's: lightmap
+    /// coordinates, always triangle lists, bounds by mesh.
     level: bool,
     facial_model: bool,
     meshes: TagBlock<'a>,
@@ -1613,7 +1613,7 @@ pub fn gen3_mesh_reader<'a>(
         root,
         path: geometry.to_owned(),
         geometry: tag_geometry,
-        level: geometry == "imported geometry" || root.field("clusters").is_some(),
+        level: geometry == "imported geometry" || root.field("clusters").is_some() || root.field("instanced geometry instances").is_some(),
         facial_model: matches!(game, GameId::Halo4 | GameId::Halo2Amp) && geometry == "render geometry" && root.field("clusters").is_none(),
         meshes: block_of(&tag_geometry, "meshes")?,
         node_maps: read_per_mesh_node_map(&tag_geometry),

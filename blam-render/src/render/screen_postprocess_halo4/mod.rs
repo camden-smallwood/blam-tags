@@ -15,7 +15,7 @@ use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_stages::{Content, DrawOverrides, OverrideValue, StageDesc, TargetRef, TargetSet, TextureSlot};
-use crate::render::screen_picture_end::GradingTable;
+use crate::render::screen_picture_end::{GradingTable, color_matrix_value};
 use crate::render::screen_postprocess::{ScreenQuad, corner_layout, corner_mesh, screen_state};
 use crate::render::views::game_views::Halo4View;
 use crate::render::views::render_view_frame::ExposureValue;
@@ -127,8 +127,7 @@ fn graded_values(view: &Halo4View, tables: &[(Arc<GradingTable>, f32)], _exposur
     } else {
         view.grading.filmic
     };
-    let matrix = screen.color_matrix();
-    let apply_matrix = matrix != Gen3ScreenSettings::default().color_matrix();
+    let apply_matrix = screen.color_matrix() != Gen3ScreenSettings::default().color_matrix();
     let gamma = screen.gamma();
     let contrast = gamma - 1.0;
     let mut scale_weight = [[0.0; 4]; 2];
@@ -145,7 +144,7 @@ fn graded_values(view: &Halo4View, tables: &[(Arc<GradingTable>, f32)], _exposur
         // Sapien sets the contrast's switch when its gamma less 1 is at least
         // 1e-4 either way (Halo 4 Sapien 0x140C4C525 to 0x140C4C540).
         (None, "ps_apply_contrast", OverrideValue::Bool(contrast.abs() >= 1.0e-4)),
-        (None, "ps_hue_saturation_matrix", OverrideValue::Matrix(std::array::from_fn(|i| matrix[i % 4][i / 4]))),
+        (None, "ps_hue_saturation_matrix", color_matrix_value(screen)),
         // Sapien writes (gamma, gamma, gamma, gamma - 1) (Halo 4 Sapien
         // 0x140C4C4FF to 0x140C4C520); the shader reads only `.w`
         // (`apply_hue_saturation_contrast`, final_composite_functions.fxh).
@@ -174,7 +173,7 @@ pub(crate) fn h2a_gbuffer_clears() -> [[f64; 4]; 2] {
 mod tests {
     use super::*;
     use crate::render::render_view_features::NoiseFrame;
-    use crate::render::screen_picture_end::GradingTable;
+    use crate::render::screen_picture_end::{GradingTable, color_matrix_value};
 
     #[test]
     fn unset_camera_uses_identity_filmic_and_grain_is_a_draw_constant() {
@@ -207,7 +206,6 @@ mod tests {
             texture: TextureTable::constant(TextureKind::D3, [255; 4], SamplerState::LINEAR_CLAMP),
             scale: [(side - 1) as f32 / side as f32; 3],
             offset: [offset; 3],
-            alpha: Arc::from([255]),
         })
     }
 
@@ -300,9 +298,8 @@ mod tests {
         };
         view.screen.sample.settings = screen;
         let graded = composite_values(&view, EXPOSURE);
-        let matrix = screen.color_matrix();
         assert_eq!(value(&graded, "ps_apply_color_matrix"), Some(&OverrideValue::Bool(true)));
-        assert_eq!(value(&graded, "ps_hue_saturation_matrix"), Some(&OverrideValue::Matrix(std::array::from_fn(|i| matrix[i % 4][i / 4]))));
+        assert_eq!(value(&graded, "ps_hue_saturation_matrix"), Some(&color_matrix_value(&screen)));
         assert_eq!(value(&graded, "ps_apply_contrast"), Some(&OverrideValue::Bool(true)));
         let gamma = screen.gamma();
         assert_eq!(value(&graded, "ps_contrast"), Some(&OverrideValue::Vec4([gamma, gamma, gamma, gamma - 1.0])), "as Sapien writes it");

@@ -5,7 +5,7 @@ use crate::bitmaps::bitmap_group_halo1::{CeSpriteFrame, CeSpriteSheet, read_seco
 use crate::effects::classic_effects::CeSpriteLook;
 use crate::physics::point_physics::PointPhysicsDefinition;
 use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
-use crate::tag_files::tag_fields::has_flag_after;
+use crate::tag_files::tag_fields::{has_flag_after, nth_field};
 use blam_tags::{TagLoadError, TagStruct};
 use blam_tags_definitions::runtime::TagReference;
 use std::sync::Arc;
@@ -310,7 +310,7 @@ impl CeParticleState {
             colors: ["color 1", "color 2"].map(|name| alpha_first(state, name)),
             radius: radius_multiplier(state),
             physics: read_physics(state, cx),
-            look: CeSpriteLook::read(state, bitmap, read_secondary_map(cx, state, "bitmap")),
+            look: CeSpriteLook::read(state, bitmap, nth_field(state, "bitmap", 0).and_then(|field| read_secondary_map(cx, state, field))),
         }
     }
 }

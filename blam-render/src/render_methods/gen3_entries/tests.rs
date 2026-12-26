@@ -12,7 +12,6 @@ use blam_tags::render_method::{GlobalSortLayer, RenderMethod};
 use blam_tags::{StoreId, TagKey};
 
 use super::*;
-use crate::effects::particle_emitter::PARTICLE_ENTRY;
 use crate::rasterizer::rasterizer_stencil_modes::{ALBEDO_STENCIL_REFERENCE, DECORATOR_STENCIL_REFERENCE, StencilMode};
 use crate::rasterizer::rasterizer_stipple_odst::STIPPLE;
 use crate::render::render_shadow_pass::SHADOW_GENERATE;
@@ -73,7 +72,7 @@ fn case(form: &SurfaceShader, light: LightKind, prt: PrtKind, blend: AlphaBlendM
 
 fn shader_name(spec: &EntrySpec) -> &'static str {
     match spec.shader {
-        ShaderEntry::Method { entry, .. } => entry,
+        ShaderEntry::Method { entry, .. } | ShaderEntry::Effect { entry, .. } => entry,
         ShaderEntry::Technique { name, .. } => name,
     }
 }
@@ -94,11 +93,11 @@ fn shader_of(list: &[EntrySpec], vertex: VertexKind, entry: EntryName, case: &En
     drawn(list, vertex, case).into_iter().find(|(known, _)| *known == entry).map(|(_, shader)| shader)
 }
 
-fn every_list() -> [&'static [EntrySpec]; 20] {
+fn every_list() -> [&'static [EntrySpec]; 22] {
     [
         HALO3_STRUCTURE, HALO3_OBJECT, HALO3_OBJECT_PAGE, HALO3_DECAL, HALO3_WATER, ODST_STRUCTURE, ODST_OBJECT, ODST_OBJECT_PAGE, REACH_STRUCTURE,
-        REACH_OBJECT, REACH_OBJECT_PAGE, REACH_DECAL, REACH_WATER,
-        H4_STRUCTURE, H4_OBJECT, H4_DECAL, H4_WATER, H2A_WATER, H4_SHADOW_POLICY, H4_EFFECT,
+        REACH_OBJECT, REACH_OBJECT_PAGE, REACH_DECAL, REACH_WATER, REACH_RAIN_BLOCKER,
+        H4_STRUCTURE, H4_OBJECT, H4_DECAL, H4_WATER, H4_WATER_WITH_RIPPLES, H2A_WATER, H4_SHADOW_POLICY, H4_EFFECT,
     ]
 }
 
@@ -214,15 +213,30 @@ fn a_part_with_transfer_can_be_lit_without_it() {
 }
 
 #[test]
-fn a_caster_with_holes_has_its_own_shadow_pass() {
+fn every_caster_has_its_own_shadow_pass() {
     let solid = method(*b"rmsh", None, &[("alpha_test", "none")]);
     let holes = method(*b"rmsh", None, &[("alpha_test", "simple")]);
     let shadow = |list, form| shader_of(list, VertexKind::Skinned, SHADOW_GENERATE, &case(form, LightKind::Probe, PrtKind::None, OPAQUE));
-    assert_eq!((shadow(HALO3_OBJECT, &solid), shadow(HALO3_OBJECT, &holes)), (None, Some("shadow_generate")));
+    for list in [HALO3_OBJECT, ODST_OBJECT] {
+        assert_eq!((shadow(list, &solid), shadow(list, &holes)), (Some("shadow_generate"), Some("shadow_generate")));
+    }
+    for list in [HALO3_STRUCTURE, ODST_STRUCTURE] {
+        for vertex in [VertexKind::World, VertexKind::Rigid] {
+            let caster = shader_of(list, vertex, SHADOW_GENERATE, &case(&solid, LightKind::PerPixel, PrtKind::None, OPAQUE));
+            assert_eq!(caster, Some("shadow_generate"), "{vertex:?}");
+        }
+    }
     assert_eq!((shadow(REACH_OBJECT, &solid), shadow(REACH_OBJECT, &holes)), (Some("albedo"), Some("shadow_generate")));
-    assert!(!has_pixel_stage(ConstantFamily::Reach, StateRule::Shadow, &solid));
-    assert!(has_pixel_stage(ConstantFamily::Reach, StateRule::Shadow, &holes));
+    for family in [ConstantFamily::Halo3, ConstantFamily::Reach] {
+        assert!(!has_pixel_stage(family, StateRule::Shadow, &solid));
+        assert!(has_pixel_stage(family, StateRule::Shadow, &holes));
+    }
     assert_eq!(shader_of(HALO3_OBJECT, VertexKind::Skinned, SHADOW_GENERATE, &case(&holes, LightKind::Probe, PrtKind::None, BLENDED)), None);
+    // A rain blocker casts whatever its blend is.
+    let blocker = |form, blend| shader_of(REACH_RAIN_BLOCKER, VertexKind::Rigid, SHADOW_GENERATE, &case(form, LightKind::None, PrtKind::None, blend));
+    for blend in [OPAQUE, BLENDED] {
+        assert_eq!((blocker(&solid, blend), blocker(&holes, blend)), (Some("albedo"), Some("shadow_generate")));
+    }
 }
 
 #[test]
@@ -258,6 +272,31 @@ fn reach_foliage_draws_in_one_pass_and_other_parts_in_two() {
     assert_eq!(of(*b"rmmx", VertexKind::Rigid)[4], None, "the instances' list of groups is shorter");
     assert!(two_sided(ConstantFamily::Reach, &method(*b"rmfl", None, &[])));
     assert!(!two_sided(ConstantFamily::Reach, &method(*b"rmd ", Some(DecalKind::PreLighting), &[])));
+}
+
+/// The same flag on a model: neither the albedo nor the static lighting takes
+/// its foliage, on a level's object and on an object page alike.
+#[test]
+fn reach_foliage_on_an_object_draws_in_one_pass() {
+    for list in [REACH_OBJECT, REACH_OBJECT_PAGE] {
+        let of = |group, light, prt| {
+            let form = method(group, None, &[]);
+            let case = case(&form, light, prt, OPAQUE);
+            [ALBEDO, LIT, SINGLE_PASS].map(|entry| shader_of(list, VertexKind::Skinned, entry, &case))
+        };
+        assert_eq!(of(*b"rmfl", LightKind::Probe, PrtKind::None), [None, None, Some("single_pass_single_probe")]);
+        assert_eq!(of(*b"rmfl", LightKind::Probe, PrtKind::Quadratic), [None, None, Some("single_pass_single_probe")]);
+        assert_eq!(of(*b"rmfl", LightKind::Probe, PrtKind::Ambient), [None, None, Some("single_pass_single_probe_ambient")]);
+        assert_eq!(of(*b"rmfl", LightKind::PerVertex, PrtKind::None), [None, None, Some("static_per_vertex_color")]);
+        assert_eq!(of(*b"rmsh", LightKind::Probe, PrtKind::None), [Some("albedo"), Some("static_sh"), None]);
+    }
+    let form = method(*b"rmfl", None, &[]);
+    let ambient = case(&form, LightKind::Probe, PrtKind::Ambient, OPAQUE);
+    let of = |list, entry| shader_of(list, VertexKind::Skinned, entry, &ambient);
+    assert_eq!(without_transfer(SINGLE_PASS), Some(SINGLE_PASS_WITHOUT_TRANSFER));
+    assert_eq!(of(REACH_OBJECT, SINGLE_PASS_WITHOUT_TRANSFER), None, "a level has no such switch");
+    assert_eq!(of(REACH_OBJECT_PAGE, SINGLE_PASS_WITHOUT_TRANSFER), Some("single_pass_single_probe"));
+    assert_eq!(of(REACH_OBJECT_PAGE, LIT_WITHOUT_TRANSFER), None);
 }
 
 #[test]
@@ -323,11 +362,11 @@ fn halo4_model_ao_is_a_skinned_static_lighting_pass() {
         (Halo4Entry::StaticPerPixelAo, true, "static_per_pixel_ao"),
         (Halo4Entry::StaticPerVertexAo, false, "static_per_vertex_ao"),
     ] {
-        let rows = halo4::object_entries(Some(entry), uv);
+        let rows = halo4::object_entries(Some(entry), uv, false);
         assert_eq!(shader_of(rows, VertexKind::Skinned, LIT, &opaque), Some(technique));
         assert_eq!(shader_of(rows, VertexKind::Rigid, LIT, &opaque), None);
         assert_eq!(shader_of(rows, VertexKind::Skinned, TRANSPARENT_ENTRY, &blended), Some("single_pass_single_probe"));
-        let fallback = halo4::object_entries(None, uv);
+        let fallback = halo4::object_entries(None, uv, false);
         assert_eq!(shader_of(fallback, VertexKind::Skinned, LIT, &opaque), Some("static_probe"));
         let layout = |rows: &[EntrySpec]| {
             let spec = rows.iter().find(|spec| spec.entry == LIT).unwrap();
@@ -355,6 +394,7 @@ fn halo4_structure_draws_by_its_light_and_its_fog() {
     let of = |vertex, entry| shader_of(H4_STRUCTURE, vertex, entry, &case(&form, LightKind::PerPixel, PrtKind::None, OPAQUE));
     assert_eq!([ALBEDO, LIT, TRANSPARENT_ENTRY].map(|entry| of(VertexKind::World, entry)), [Some("albedo"), Some("static_per_pixel"), None]);
     assert_eq!([ALBEDO, LIT, TRANSPARENT_ENTRY].map(|entry| of(VertexKind::Rigid, entry)), [None, None, Some("single_pass_per_pixel")]);
+    assert_eq!([VertexKind::World, VertexKind::Rigid].map(|vertex| of(vertex, SHADOW_GENERATE)), [Some("shadow_generate"); 2], "the fog does not matter to a map");
 
     let form = material(Look::default());
     let lit = |list, light| shader_of(list, VertexKind::Rigid, LIT, &case(&form, light, PrtKind::None, OPAQUE));
@@ -405,6 +445,40 @@ fn a_shadow_policy_names_one_pass() {
 }
 
 // ------------------------------------------------------------------- forms
+
+/// The game takes the vertex type of a moving face for every entry it draws, so
+/// that the light finds the depth of the albedo: no row of a skinned mesh is
+/// without its double, and nothing but the vertices differs.
+#[test]
+fn a_face_that_can_move_has_every_row_of_an_object_twice() {
+    let entries = |moves| {
+        let ao = [(None, false), (None, true), (Some(Halo4Entry::StaticPerPixelAo), true), (Some(Halo4Entry::StaticPerVertexAo), false)];
+        let objects = ao.map(|(ao, uv)| (halo4::object_entries(ao, uv, moves), uv)).into_iter();
+        objects.chain([false, true].map(|uv| (halo4::object_shadow_policy(uv, moves), uv))).collect::<Vec<_>>()
+    };
+    let form = material(Look::default());
+    for ((still, uv), (face, _)) in entries(false).into_iter().zip(entries(true)) {
+        assert!(still.iter().all(|row| row.vertex != VertexKind::SkinnedBlendshaped), "a mesh that never moves has no such pass");
+        let (kept, doubles) = face.split_at(still.len());
+        assert!(kept.iter().zip(still).all(|(row, own)| (row.entry, row.vertex, row.layout) == (own.entry, own.vertex, own.layout)));
+        let skinned: Vec<_> = still.iter().filter(|row| row.vertex == VertexKind::Skinned).collect();
+        assert_eq!(doubles.len(), skinned.len());
+        for (double, row) in doubles.iter().zip(skinned) {
+            assert_eq!((double.entry, double.state, double.scope), (row.entry, row.state, row.scope));
+            assert_eq!((double.vertex, shader_name(double)), (VertexKind::SkinnedBlendshaped, shader_name(row)));
+            assert!(matches!(double.shader, ShaderEntry::Technique { vertex_from: Some("skinned_blendshaped"), .. }), "{}", row.entry.0);
+            for game in [GameId::Halo4, GameId::Halo2Amp] {
+                assert_eq!(halo4::part_reference(game, double, &form), halo4::part_reference(game, row, &form), "{}", row.entry.0);
+            }
+            for prt in [PrtKind::None, PrtKind::Ambient] {
+                let streams = [transfer_stream(prt), uv.then_some(VertexStream::LightmapUv), Some(VertexStream::Blendshape)];
+                let streams: Vec<_> = streams.into_iter().flatten().map(|stream| StreamDesc::of(stream, None)).collect();
+                let layout = layout_id_with(&VertexLayout::of(LevelVertexLayout::Halo4Skinned), &streams);
+                assert_eq!(mesh_layout(double.layout, LightKind::Probe, prt), layout, "{}", row.entry.0);
+            }
+        }
+    }
+}
 
 /// Whole parts keep the high bits of their queue, which the scenario decals and
 /// the single-pass composite read.
@@ -553,7 +627,7 @@ fn halo4_maps_every_mode_onto_one_that_a_surface_has() {
     let form = material(Look { blend: Mode::Additive, hologram: Some(HologramKind::Blended), ..Look::default() });
     assert_eq!(halo4::blend_of_entry(HOLOGRAM_BLEND, &form), Some(Mode::AlphaBlendMax));
     assert_eq!(halo4::blend_of_entry(HOLOGRAM_POST_BLOOM, &form), Some(Mode::Additive));
-    assert_eq!(halo4::blend_of_entry(PARTICLE_ENTRY, &form), None);
+    assert_eq!(halo4::blend_of_entry(halo4::PARTICLE_ENTRY, &form), None);
 }
 
 // ------------------------------------------------------------------- rules
@@ -568,15 +642,15 @@ fn trees_sway_at_the_pace_of_their_game() {
     assert_eq!((Gen3Rules::HALO4.tree_timer)(3.0), [0.0; 4]);
 }
 
-/// The stored byte is signed.
+/// The stored byte is signed; the weight is where each game's shader reads it.
 #[test]
 fn a_reach_cube_is_read_at_its_sharpness() {
     let blend = Gen3Rules::REACH.environment_blend;
     let cube = |sharpness| Some(CubeChoice { size: 128, sharpness });
-    assert_eq!(blend(None), [0.0, 0.0, 0.0, 1.0]);
-    assert_eq!(blend(cube(0)), [-6.0, 0.0, 0.0, 1.0]);
-    assert_eq!((blend(cube(8))[0], blend(cube(0xFC))[0]), (-4.0, -7.0));
-    assert_eq!((Gen3Rules::HALO3.environment_blend)(cube(8)), [1.0, 0.0, 0.0, 0.0]);
+    assert_eq!(blend([None; 2], 1.0), [0.0, 0.0, 0.0, 1.0]);
+    assert_eq!(blend([cube(0), cube(8)], 0.25), [-6.0, -4.0, 0.0, 0.25]);
+    assert_eq!(blend([cube(0xFC), None], 1.0), [-7.0, 0.0, 0.0, 1.0]);
+    assert_eq!((Gen3Rules::HALO3.environment_blend)([cube(8); 2], 0.25), [0.25; 4]);
 }
 
 // ------------------------------------------------------------ ported rules

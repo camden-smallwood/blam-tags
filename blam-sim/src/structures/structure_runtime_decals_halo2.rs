@@ -49,7 +49,7 @@ use std::collections::{HashMap, VecDeque};
 use std::f32::consts::TAU;
 
 use blam_tags::{TagLoadError, TagStruct};
-use blam_tags::math::color_math::{RgbInterpolation, rgb_colors_interpolate_halo2};
+use blam_tags::math::color_math::{RgbInterpolation, rgb_color_to_pixel32_halo2, rgb_colors_interpolate_halo2};
 use blam_tags::math::{RealMatrix4x3, RealPoint3d, RealVector3d};
 
 use crate::physics::collision_bsp::{BspHit, CollisionBspModel, CollisionSurface, CollisionTestFlags};
@@ -504,8 +504,8 @@ fn decal_chain_on(
             layer: def.layer,
             bitmap: def.bitmap.clone(),
             bitmap_index,
-            // As the game's color bytes hold it (Sapien `0x5C7E40`).
-            color: color.map(|c| (c * 255.0).trunc() / 255.0),
+            // As the vertices' color bytes hold it (Sapien `0x5E3432`).
+            color: rgb_color_to_pixel32_halo2(color).map(|byte| f32::from(byte) / 255.0),
             life: Halo2DecalLife { lifetime: along(def.lifetime, rolls.lifetime), decay: along(def.decay_time, rolls.decay) },
             bsp: chain.bsp,
             cluster,
@@ -761,6 +761,13 @@ mod tests {
             assert!(cross(sub(b, a), sub(c, a))[2] > 0.0, "facing up");
         }
         assert_eq!(made[0].color, [1.0; 3], "a tag with no color set is white");
+    }
+
+    /// A quarter is 63.75 of 255, which the game stores as 64.
+    #[test]
+    fn a_decals_color_rounds_to_the_nearest_byte() {
+        let gray = Halo2DecalDefinition { color: ([0.25; 3], [0.25; 3]), ..definition("gray") };
+        assert_eq!(place_alone(&[gray], DOWN)[0].color, [64.0 / 255.0; 3]);
     }
 
     /// The randoms are the game's, drawn in its order: the rotation, the

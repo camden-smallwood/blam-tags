@@ -179,6 +179,7 @@ pub(crate) fn sprites(flare: &LensFlareDefinition, input: &FlareInput, camera: &
             center: plus(input.position, scaled(axis, reflection.position)),
             extent: stretch.map(|side| side * radius),
             rotation,
+            world_axes: None,
             color,
             alpha: alpha * dimmed,
             image: usize::from(image),

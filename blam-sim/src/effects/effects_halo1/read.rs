@@ -96,7 +96,7 @@ impl RuntimeTag for CeParticleDefinition {
         let bitmap = root.reference("bitmap").ok_or_else(|| unusable("it names no bitmap"))?;
         let sheet = read_sprite_sheet(cx, bitmap.name).ok_or_else(|| unusable("its bitmap cannot be read"))?;
         // The shader's own map is the second field of that name.
-        let secondary = nth_field(root, "bitmap", 1).and_then(|field| read_secondary_map(cx, root, &format!("bitmap#{}", field.ordinal())));
+        let secondary = nth_field(root, "bitmap", 1).and_then(|field| read_secondary_map(cx, root, field));
         let physics = root.reference("physics").and_then(|physics| cx.noted(cx.runtime::<PointPhysicsDefinition>(physics, &())));
         let made = |name: &str| {
             let effect = root.reference(name).filter(|made| made.group == u32::from_be_bytes(*b"effe"))?;

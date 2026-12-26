@@ -15,6 +15,7 @@ use blam_tags_definitions::runtime::TagReference;
 use crate::decorators::decorator_layer::DecoratorLayer;
 use crate::decorators::decorators_reach::ReachDecoratorPass;
 use crate::effects::decals::{DecalLayer, ReachDecalRules};
+use crate::effects::decals_reach::EffectDecalLayer;
 use crate::effects::effect_feed::EffectLayer;
 use crate::effects::effect_scenery::{EffectFeatures, effect_features};
 use crate::effects::rain_reach::ReachRain;
@@ -31,6 +32,7 @@ use crate::render::render_planar_fog_reach::ReachPlanarFogs;
 use crate::render::render_scene::Scene;
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_structure::{StructureLayer, structure_lod_modifier};
+use crate::render::render_visibility_reach::hidden_groups;
 use crate::render::render_structure_reach::reach_structure;
 use crate::render::render_water::WaterFeature;
 use crate::render::render_world::WorldKind;
@@ -53,6 +55,7 @@ const DECORATORS: &str = "decorators";
 const INSTANCE_IMPOSTERS: &str = "instance imposters";
 const OBJECT_IMPOSTERS: &str = "object imposters";
 const DECALS: &str = "decals";
+const EFFECT_DECALS: &str = "effect decals";
 const WATER: &str = "water";
 const RAIN: &str = "rain";
 const ANTENNAS: &str = "antennas";
@@ -60,7 +63,7 @@ const EFFECTS: &str = "effects";
 const FLARES: &str = "flares";
 const LIGHTS: &str = "lights";
 
-static LEVEL_LAYERS: [LayerSpec; 16] = [
+static LEVEL_LAYERS: [LayerSpec; 17] = [
     LayerSpec { name: STRUCTURE, needs: &[], build: structure },
     LayerSpec { name: OBJECTS, needs: &[], build: |cx| objects(cx, false) },
     LayerSpec { name: SKIES, needs: &[], build: |cx| objects(cx, true) },
@@ -71,6 +74,7 @@ static LEVEL_LAYERS: [LayerSpec; 16] = [
     LayerSpec { name: INSTANCE_IMPOSTERS, needs: &[STRUCTURE], build: instance_imposters },
     LayerSpec { name: OBJECT_IMPOSTERS, needs: &[], build: object_imposters },
     LayerSpec { name: DECALS, needs: &[STRUCTURE], build: decals },
+    LayerSpec { name: EFFECT_DECALS, needs: &[], build: |cx| layer(|sink| EffectDecalLayer::build(cx, sink)) },
     LayerSpec { name: WATER, needs: &[], build: |cx| layer(|sink| WaterFeature::load(cx, sink)) },
     LayerSpec { name: RAIN, needs: &[], build: |cx| layer(|sink| ReachRain::load(cx, sink)) },
     LayerSpec { name: ANTENNAS, needs: &[], build: |cx| layer(|sink| Ok(antenna_layer(cx, sink))) },
@@ -109,6 +113,7 @@ impl GameLoad for ReachLoad {
             instance_imposters: outputs.take(INSTANCE_IMPOSTERS),
             object_imposters: outputs.take(OBJECT_IMPOSTERS),
             decals: outputs.take(DECALS),
+            effect_decals: outputs.take(EFFECT_DECALS),
             water: outputs.take(WATER),
             rain: outputs.take(RAIN),
             antennas: outputs.take::<EffectLayer>(ANTENNAS),
@@ -180,6 +185,7 @@ fn imposter_rules(cx: &LoadCx<'_>) -> ImposterRules {
         exposure_stops: true,
         wetness: true,
         lod_modifier: cx.level.map_or(1.0, structure_lod_modifier),
+        hidden_groups: cx.level.map_or(0, |level| hidden_groups(&level.throttles.set.flags)),
     }
 }
 

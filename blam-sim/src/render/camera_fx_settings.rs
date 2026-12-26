@@ -562,8 +562,8 @@ pub struct PaletteOverride {
     pub force_exposure: bool,
     pub force_auto_exposure: bool,
     pub override_exposure_bounds: bool,
-    pub override_inherent_bloom: bool,
-    pub override_bloom_intensity: bool,
+    /// Replaces the bloom's inherent part and its intensity.
+    pub override_bloom: bool,
     pub forced_exposure: f32,
     pub exposure_min: f32,
     pub exposure_max: f32,
@@ -573,15 +573,16 @@ pub struct PaletteOverride {
 
 impl PaletteOverride {
     /// From the palette entry's flag bits (0 force exposure, 1 force
-    /// auto-exposure, 2 override exposure bounds, 3 override inherent bloom;
-    /// bit 4 is never tested) and fields.
+    /// auto-exposure, 2 override exposure bounds, 3 override inherent bloom)
+    /// and fields. No game tests bit 4, `override bloom intensity`: bit 3
+    /// replaces both values (Halo 3 Sapien 0x1407FF4A0, ODST 0x140889333 and
+    /// 0x140889383, Reach 0x140B31C50, Halo 4 0x140C033E0).
     pub fn from_bits(bits: u32, forced_exposure: f32, bounds: (f32, f32), inherent_bloom: f32, bloom_intensity: f32) -> Self {
         Self {
             force_exposure: bits & 1 != 0,
             force_auto_exposure: bits & 2 != 0,
             override_exposure_bounds: bits & 4 != 0,
-            override_inherent_bloom: bits & 8 != 0,
-            override_bloom_intensity: bits & 8 != 0,
+            override_bloom: bits & 8 != 0,
             forced_exposure,
             exposure_min: bounds.0,
             exposure_max: bounds.1,
@@ -690,10 +691,8 @@ pub(super) fn choose_values(
             exposure.min = palette.exposure_min;
             exposure.max = palette.exposure_max;
         }
-        if rules.camera_fx.bloom_override && palette.override_inherent_bloom {
+        if palette.override_bloom {
             bloom_inherent = palette.inherent_bloom;
-        }
-        if rules.camera_fx.bloom_override && palette.override_bloom_intensity {
             bloom_intensity = palette.bloom_intensity;
         }
     }
@@ -730,7 +729,7 @@ pub(super) fn choose_values(
         ],
         ..CameraFxValues::default()
     };
-    if !rules.camera_fx.bloom_override {
+    if !rules.camera_fx.halo3_post {
         values = values.without_halo3_post();
     }
     values
@@ -856,14 +855,6 @@ impl CameraFxTable {
                 .map(|index| self.h4_grading(Some(index))),
         ).flatten()
     }
-
-    pub fn grading_settings(&self, rules: &ExposureRules) -> impl Iterator<Item = ColorGrading> + '_ {
-        let rules = *rules;
-        std::iter::once(self.values(None, &rules).grading).chain(
-            self.palette.iter().enumerate().filter_map(|(index, _)| u16::try_from(index).ok())
-                .map(move |index| self.values(Some(index), &rules).grading),
-        )
-    }
 }
 
 impl From<&CameraFxRow> for PaletteOverride {
@@ -872,8 +863,7 @@ impl From<&CameraFxRow> for PaletteOverride {
             force_exposure: row.force_exposure,
             force_auto_exposure: row.force_auto_exposure,
             override_exposure_bounds: row.override_exposure_bounds,
-            override_inherent_bloom: row.override_inherent_bloom,
-            override_bloom_intensity: row.override_inherent_bloom || row.override_bloom_intensity,
+            override_bloom: row.override_inherent_bloom,
             forced_exposure: row.forced_exposure,
             exposure_min: row.exposure_bounds.0,
             exposure_max: row.exposure_bounds.1,
@@ -1039,7 +1029,8 @@ pub fn bloom_threshold(color: [f32; 3], threshold: f32, inherent: f32) -> [f32; 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CameraFxRules {
     pub per_struct: bool,
-    pub bloom_override: bool,
+    /// The tag has SSAO, colour grading and light shafts.
+    pub halo3_post: bool,
     pub color_ease: f32,
 }
 
@@ -1059,10 +1050,10 @@ impl ExposureRules {
         history: 60,
         movement: ExposureMove::Blend { divisor: 2.0 },
         snap: SnapRule::Average,
-        camera_fx: CameraFxRules { per_struct: false, bloom_override: true, color_ease: 0.05 },
+        camera_fx: CameraFxRules { per_struct: false, halo3_post: true, color_ease: 0.05 },
     };
     pub const ODST: Self = Self {
-        camera_fx: CameraFxRules { bloom_override: false, ..Self::HALO3.camera_fx },
+        camera_fx: CameraFxRules { halo3_post: false, ..Self::HALO3.camera_fx },
         ..Self::HALO3
     };
     pub const REACH: Self = Self { history: 120, ..Self::HALO3 };
@@ -1127,26 +1118,28 @@ impl ExposureMeter {
     }
 
     pub fn update(&mut self, settings: &Exposure, measured: &[Measured]) -> f32 {
-        let target = self.current(settings);
-        let mut stops = self.stops.unwrap_or(target);
-        if self.history.is_empty() {
-            self.hold(target);
-            return target;
+        if self.history.is_empty() || self.stops.is_none() {
+            self.hold(self.current(settings));
         }
-        if !settings.auto {
-            stops += exposure_movement(self.movement, settings.blend_speed, target - stops);
-            self.hold(stops);
-            self.measurement = None;
+        let mut stops = self.stops.unwrap_or_default();
+        if self.history.is_empty() {
             return stops;
         }
-        stops = target;
-        // Earlier frames carry their own exposure, which can differ from the
-        // value this step changes. A burst still gets only one movement.
-        if let Some(reading) = latest_measurement(measured) {
-            self.measurement = Some(reading);
-        }
-        let Some(reading) = self.measurement else { return stops };
-        let target = exposure_target(settings, reading);
+        let target = if settings.auto {
+            // Earlier frames carry their own exposure, which can differ from the
+            // value this step changes. A burst still gets only one movement.
+            if let Some(reading) = latest_measurement(measured) {
+                self.measurement = Some(reading);
+            }
+            let Some(reading) = self.measurement else { return stops };
+            exposure_target(settings, reading)
+        } else {
+            self.measurement = None;
+            in_bounds(settings, settings.stops)
+        };
+        // A fixed target waits and moves as a metered one does, and other
+        // bounds move the target, not the exposure itself (Halo 3 Sapien
+        // 0x1407FE260, ODST 0x140887F80, Reach 0x140B30760, Halo 4 0x140C01F10).
         let capacity = self.history.len();
         self.history[self.index] = target;
         self.index = (self.index + 1) % capacity;
@@ -1197,7 +1190,7 @@ impl ExposureMeter {
 
     fn current(&self, settings: &Exposure) -> f32 {
         let stops = if settings.auto { self.stops.unwrap_or(settings.stops) } else { settings.stops };
-        stops.clamp(settings.min.min(settings.max), settings.min.max(settings.max))
+        in_bounds(settings, stops)
     }
 
     fn hold(&mut self, stops: f32) {
@@ -1211,7 +1204,11 @@ fn latest_measurement(measured: &[Measured]) -> Option<Measured> {
 }
 
 fn exposure_target(settings: &Exposure, reading: Measured) -> f32 {
-    (reading.at + settings.brightness - reading.intensity).max(settings.min).min(settings.max)
+    in_bounds(settings, reading.at + settings.brightness - reading.intensity)
+}
+
+fn in_bounds(settings: &Exposure, stops: f32) -> f32 {
+    stops.max(settings.min).min(settings.max)
 }
 
 fn exposure_movement(rule: ExposureMove, speed: f32, difference: f32) -> f32 {
@@ -1538,12 +1535,21 @@ mod camera_fx_values_tests {
     }
 
     #[test]
-    fn a_fixed_target_eases_after_the_initial_snap() {
-        let settings = Exposure { stops: 1.0, min: -6.0, max: 6.0, blend_speed: 0.02, ..Exposure::default() };
+    fn a_fixed_target_eases_once_its_delay_is_over() {
+        let settings = Exposure { stops: 1.0, min: -6.0, max: 6.0, blend_speed: 0.02, delay: 0.05, ..Exposure::default() };
         let mut meter = ExposureMeter::new(ExposureRules::HALO3);
         assert_eq!(meter.snap(&settings, &[]), (1.0, true));
         let darker = Exposure { stops: -1.0, ..settings };
-        assert_eq!(meter.update(&darker, &[]), 0.98);
+        assert_eq!([(); 3].map(|()| meter.update(&darker, &[])), [1.0, 1.0, 0.98]);
+    }
+
+    #[test]
+    fn another_clusters_bounds_move_the_exposure_step_by_step() {
+        let settings = Exposure { auto: true, stops: 0.0, min: -6.0, max: 6.0, brightness: 0.0, blend_speed: 0.02, delay: 1.0 / 60.0 };
+        let mut meter = ExposureMeter::new(ExposureRules::HALO3);
+        meter.snap(&settings, &[Measured { intensity: 0.0, at: 0.0 }]);
+        let brighter = Exposure { min: 2.0, ..settings };
+        assert!((meter.update(&brighter, &[]) - 0.02).abs() < 1e-6);
     }
 
     #[test]

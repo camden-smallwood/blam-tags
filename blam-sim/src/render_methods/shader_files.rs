@@ -68,7 +68,17 @@ impl ShaderSources for TagShaderFiles {
     }
 
     fn file(&self, file: &ShaderFile) -> Result<Arc<SourceText>, SourceError> {
-        let text = match file {
+        let text = self.text(file);
+        if let (Err(SourceError::Missing), ShaderFile::Include(name) | ShaderFile::Kit(name)) = (&text, file) {
+            self.tags.is_missing(name);
+        }
+        text.map(Arc::new)
+    }
+}
+
+impl TagShaderFiles {
+    fn text(&self, file: &ShaderFile) -> Result<SourceText, SourceError> {
+        Ok(match file {
             ShaderFile::Include(name) => {
                 let include = self.source("hlsl_include", name)?;
                 include.files.first().map(|(_, text)| text.clone()).ok_or(SourceError::Missing)?
@@ -87,8 +97,7 @@ impl ShaderSources for TagShaderFiles {
                 SourceText::from_bytes(&file.bytes)
             }
             ShaderFile::Tag { group, name, field } => self.field(*group, name, field)?,
-        };
-        Ok(Arc::new(text))
+        })
     }
 }
 

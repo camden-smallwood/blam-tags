@@ -482,7 +482,7 @@ mod tests {
             z_near: 0.1,
             z_far: None,
         };
-        let walk = Walk { region: VisibilityRegion { clusters, volumes, overflowed: false }, projection, far: None, roots: Vec::new() };
+        let walk = Walk { region: VisibilityRegion { clusters, volumes, overflowed: false }, projection, far: None, roots: Vec::new(), casters: Vec::new(), listed: Vec::new() };
         VisibleLevel { walk: Some(Arc::new(walk)), ..VisibleLevel::default() }
     }
 

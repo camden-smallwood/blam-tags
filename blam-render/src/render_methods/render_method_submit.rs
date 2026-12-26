@@ -57,6 +57,10 @@ pub enum VertexKind {
     World,
     Rigid,
     Skinned,
+    /// A skinned mesh of Halo 4 or Halo 2 Anniversary while its face moves. The
+    /// game chooses it for each object, mesh and frame, for every entry alike
+    /// (Halo 4 Sapien 0x140C7B240, 0x140C7A060, drawn by 0x140C7CF10).
+    SkinnedBlendshaped,
 }
 
 /// A pipeline's two stages, vertex layout and state. Made once and shared by
@@ -387,6 +391,8 @@ impl std::fmt::Debug for MaterialTexture {
 #[derive(Clone)]
 pub struct StorageData {
     pub bytes: Arc<[u8]>,
+    /// The size of a buffer that a shader fills; it has no [`Self::bytes`].
+    filled: Option<u64>,
     gpu: Arc<DeviceBound<wgpu::Buffer>>,
 }
 
@@ -404,13 +410,31 @@ impl StorageData {
     }
 
     pub fn new(bytes: Arc<[u8]>) -> Self {
-        Self { bytes, gpu: Arc::default() }
+        Self { bytes, filled: None, gpu: Arc::default() }
+    }
+
+    /// A buffer of `size` bytes, whole words, that a compute shader fills. It
+    /// is on the card alone, zero at first.
+    pub(crate) fn filled_by_a_shader(size: u64) -> Self {
+        Self { bytes: Arc::default(), filled: Some(size), gpu: Arc::default() }
+    }
+
+    pub(crate) fn is_filled_by_a_shader(&self) -> bool {
+        self.filled.is_some()
     }
 
     /// The bytes as a storage buffer, padded to whole words (at least one):
     /// made on `gpu`'s device the first time that device asks.
     pub fn buffer(&self, gpu: &Gpu) -> Arc<wgpu::Buffer> {
         self.gpu.get_or_make(gpu, || {
+            if let Some(size) = self.filled {
+                return gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("shader-filled storage"),
+                    size,
+                    usage: wgpu::BufferUsages::STORAGE,
+                    mapped_at_creation: false,
+                });
+            }
             // buffer_with_contents already pads partial words. Only the
             // zero-length case needs extra bytes to make a valid binding.
             let bytes = if self.bytes.is_empty() { &[0u8; 4][..] } else { &self.bytes };
@@ -425,9 +449,9 @@ pub struct MaterialEntry {
     pub passes: Arc<dyn MaterialPasses>,
     /// What an edit of that shader tag replaces it by. `None`: made of no tag.
     pub origin: Option<MaterialOrigin>,
-    /// The shader has the flag `calculate Z camera` (Halo 3, ODST): while it is
-    /// drawn, the stage that makes
+    /// The shader has the flag `calculate Z camera` (Halo 3, ODST,
+    /// Reach): while it is drawn, the stage that makes
     /// [`ExternTexture::ScopeCamera`](crate::render_methods::engine_rows::ExternTexture::ScopeCamera)
-    /// runs in the next frame.
+    /// runs, in ODST and Reach in the next frame.
     pub wants_scope_camera: bool,
 }

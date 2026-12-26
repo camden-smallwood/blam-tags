@@ -10,6 +10,7 @@
 
 use crate::effects::cheap_particles_reach::{CheapEmitterDefinition, CheapLibrary};
 use crate::effects::classic_effects::CeSpriteLook;
+use crate::effects::effect_globals::EffectPriority;
 use crate::effects::effects::projectiles::ProjectileDefinition;
 use crate::effects::effects_halo1::read::CeParticlePart;
 use crate::effects::leaves_halo3::LeavesDefinition;
@@ -94,6 +95,17 @@ pub struct EffectFlags {
     /// Anniversary 0x1409B9305; the system's bit 12 comes from the effect's at
     /// 0x140656770).
     pub outside_bsps: bool,
+    /// Halo 4's and Halo 2 Anniversary's `play even on hidden objects`:
+    /// `effect_update_object` goes on with an effect whose object is not
+    /// active (Halo 4 Sapien 0x140652E00), so leaving the active clusters does
+    /// not stop it.
+    pub on_hidden_objects: bool,
+    /// Halo 4's and Halo 2 Anniversary's `draw lens flares when stopped`, now
+    /// labeled for its parts: the lens flares of an event stay when it is
+    /// through, and those of the effect until the game deletes it (Halo 4
+    /// Sapien 0x140651740 and 0x14064C880, Halo 2 Anniversary 0x14064F620 and
+    /// 0x14064A760).
+    pub flares_when_stopped: bool,
     /// No `effect` tag of the seven games can say so; false.
     pub synchronized: bool,
     /// Its delays, durations, skips and offsets come from the game's global
@@ -163,6 +175,7 @@ pub struct EffectPart {
     pub cone_angle: f32,
     /// `radius modifier bounds`.
     pub radius: [f32; 2],
+    pub priority: EffectPriority,
 }
 
 /// Set in [`EffectPart::index`] of a looping sound that the effect holds and
@@ -420,6 +433,8 @@ impl RuntimeTag for EffectDefinition {
             airprobes_only: flag("lightprobe only sample airprobes"),
             through_walls: flag("can penetrate walls (expensive)") || flag("play effect even outside bsps (expensive)"),
             outside_bsps: flag("play effect even outside bsps (expensive)"),
+            on_hidden_objects: flag("play even on hidden objects"),
+            flares_when_stopped: flag("draw .parts when stopped"),
             synchronized: false,
             must_be_deterministic: must_be_deterministic(cx, game)?,
             dark_casings: false,
@@ -597,6 +612,7 @@ impl EffectPart {
             angular_velocity: part.bounds("angular velocity bounds"),
             cone_angle: part.real("velocity cone angle"),
             radius: effect_bounds(part, "real bounds:radius modifier bounds"),
+            priority: EffectPriority::read(part, "priority"),
         })
     }
 
@@ -631,6 +647,7 @@ impl EffectPart {
             angular_velocity: [0.0; 2],
             cone_angle: 0.0,
             radius: [1.0; 2],
+            priority: EffectPriority::default(),
         }
     }
 
@@ -1017,9 +1034,11 @@ pub struct RunnableDefinitions {
     pub screens: Vec<Arc<ScreenEffectDefinition>>,
     pub shields: Vec<Arc<ShieldImpactDefinition>>,
     pub ripples: Vec<Arc<RippleDefinition>>,
-    /// Halo CE: particles, `pctl` states and widgets by what they are drawn
-    /// with.
+    /// Halo CE: particles and `pctl` states by what they are drawn with.
     pub ce_looks: Vec<Arc<CeSpriteLook>>,
+    /// Halo CE's glows, light volumes and lightning, which are drawn with the
+    /// objects that wear them and not with the particles.
+    pub ce_widgets: Vec<Arc<CeSpriteLook>>,
     pub decals: Vec<TagReference>,
 }
 

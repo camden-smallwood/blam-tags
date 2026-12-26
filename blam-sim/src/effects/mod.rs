@@ -1,6 +1,7 @@
 //! Effects and the states of their particles, contrails, beams and light volumes (Ares `effects/`), and the world around them.
 pub mod surroundings;
 pub mod effect_rules;
+pub mod effect_globals;
 pub mod sort_bias;
 pub mod tag_image;
 pub mod effect_world;
@@ -23,6 +24,7 @@ pub mod lens_flares;
 pub mod lens_flares_gen3;
 pub mod ripples;
 pub mod screen_effect;
+pub mod screen_effect_halo2;
 pub mod screen_effect_halo4;
 pub mod particles_halo2;
 pub mod light_volumes_halo2;
@@ -35,6 +37,7 @@ pub mod particle_systems_halo1;
 pub mod contrails_halo1;
 pub mod effects_halo1;
 pub mod decals_halo2;
+pub mod decals_reach;
 pub mod lens_flares_halo4;
 pub mod weather_particle_systems;
 

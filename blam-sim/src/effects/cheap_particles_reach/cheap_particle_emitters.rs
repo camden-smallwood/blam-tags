@@ -1,14 +1,15 @@
 //! Cheap particle emitters: the tag as `postprocess` leaves it, and the maths
 //! of a spawn.
 
+use std::ops::Range;
 use std::sync::{Arc, LazyLock};
 
-use blam_tags::math::real_math::{clamped_unit, cross, dot};
+use blam_tags::math::real_math::{clamped_unit, cross};
 use blam_tags::tag_function::FunctionType;
 use blam_tags::{TagFunction, TagLoadError, TagReferenceAt, TagStruct};
 
+use super::cheap_particle_pool::CheapSpawn;
 use super::cheap_particle_type_library::{CheapLibrary, CheapTexels};
-use super::{PHYSICS, frac};
 use crate::game::game_clock::{TimeWrap, game_time_input};
 use crate::math::function_definitions::{clamped_function, tag_function_at};
 use crate::math::random_math::Random;
@@ -195,18 +196,6 @@ pub(super) fn packed_lighting([contrast, offset, low, high]: [f32; 4], intensity
     exposure * 256.0 / 22.0 + 128.0
 }
 
-/// `PackSByte4` (`packed_vector.hlsl`), as MCC stores a particle's
-/// parameters: held to −128..127 and truncated, so a lighting of 128 or more
-/// is 127.
-fn pack_sbyte4(values: [f32; 4]) -> [i8; 4] {
-    values.map(|value| value.clamp(-128.0, 127.0) as i32 as i8)
-}
-
-/// `cheap_particles_render.hlsl`'s illumination of a packed lighting.
-pub(super) fn illumination(lighting: i8) -> f32 {
-    (f32::from(lighting) * (22.0 / 256.0) - 11.0).exp2()
-}
-
 /// `s_emitter::spawn`'s count: by the frame and the scale, rounded down
 /// after `roll`, `real_random_range(0, 1 − 1e-4)`.
 pub(super) fn spawn_count(rate: f32, dt: f32, scale: f32, roll: f32) -> usize {
@@ -249,19 +238,6 @@ pub(super) fn turned_up(forward: [f32; 3], random: &mut Random) -> [f32; 3] {
     cross(forward, turn)
 }
 
-/// One slot of the ring: `position_and_age`, `velocity_and_delta_age` and
-/// the packed `particle_parameters` (type, lighting, rotation and scale).
-/// MCC keeps velocity and the age's rate as halves, which changes little.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct CheapParticle {
-    pub position: [f32; 3],
-    /// From 0 to 1 over its life; below 0 at rest, the sign the flag.
-    pub age: f32,
-    pub velocity: [f32; 3],
-    pub delta_age: f32,
-    pub parameters: [i8; 4],
-}
-
 /// A `cheap_particle_emitter` as `postprocess` leaves it. What it runs by is
 /// the world's one library, not its own ([`CheapLibrary::global`]).
 #[derive(Debug, Clone)]
@@ -278,6 +254,8 @@ pub struct CheapEmitterDefinition {
     /// `distance fade start` and `end`, as scale and bias.
     pub lod: [f32; 2],
     pub parameters: [[f32; 4]; 5],
+    /// `lifetime`'s upper bound.
+    pub lifetime: f32,
     pub lighting: [f32; 4],
     pub position: Arc<CheapTexels>,
     pub velocity: Arc<CheapTexels>,
@@ -311,6 +289,7 @@ impl RuntimeTag for CheapEmitterDefinition {
             range: variable("Range Variable"),
             lod: distance_fade(emitter.fade),
             parameters: emitter.spawn_parameters(&library.names, library.type_offset),
+            lifetime: emitter.lifetime[1],
             lighting: emitter.lighting,
             position: map("position texture", DEFAULT_POSITION)?,
             velocity: map("velocity texture", DEFAULT_VELOCITY)?,
@@ -330,7 +309,7 @@ impl CheapEmitterDefinition {
     /// `s_cheap_particle_emitter::requires_lighting_sample` (the 360's Reach
     /// 0x83082FB8, Halo 4 0x831F4D70): a lighting contrast and a range from
     /// `lighting min` to `max`. Without either the packed lighting is the
-    /// same whatever the intensity ([`packed_lighting`]).
+    /// same whatever the intensity (`packed_lighting`).
     pub fn requires_lighting_sample(&self) -> bool {
         let [contrast, _, low, high] = self.lighting;
         contrast != 0.0 && low != high
@@ -352,84 +331,24 @@ impl CheapEmitterDefinition {
         spawn_count(rate, dt, scale, random.range(0.0, 1.0 - 1e-4))
     }
 
-    /// `cheap_particles_spawn.hlsl`'s `spawn_particle` at ring slot `index`,
-    /// for an emitter submitted as `at`, by the types and random numbers of
-    /// `library`, with the frame's random, position and velocity transforms,
-    /// `lighting` packed, and the shaders' `dt`.
-    pub(super) fn spawn_particle(
-        &self,
-        library: &CheapLibrary,
-        at: &CheapSubmission,
-        transforms: &[[f32; 4]; 3],
-        lighting: f32,
-        index: usize,
-        dt: f32,
-    ) -> CheapParticle {
-        let [placement, speeds, times, thresholds, steps] = self.parameters;
-        let (up, forward) = (at.up, at.forward);
-        let left = cross(up, forward);
-        // `mul(random, transform)`: rows up, left, forward and nothing.
-        let local = |random: [f32; 4]| -> [f32; 3] {
-            std::array::from_fn(|axis| {
-                random[0] * up[axis] + random[1] * left[axis] + random[2] * forward[axis]
-            })
-        };
-        let index_f = index as f32;
-        let mut position = self.position.generate(index_f, transforms[1]);
-        if self.position_local {
-            let [x, y, z] = local(position);
-            position = [x, y, z, 0.0];
-        }
-        let position: [f32; 3] = std::array::from_fn(|axis| position[axis] * placement[0]);
-        let along = dot(position, forward) * placement[1];
-        let mut position: [f32; 3] =
-            std::array::from_fn(|axis| position[axis] - forward[axis] * along + at.position[axis]);
-        let random = library.random.generate(index_f, transforms[0]);
-        let directionality = speeds[0] + speeds[1] * random[0];
-        let speed = speeds[2] + speeds[3] * random[1];
-        let mut velocity = self.velocity.generate(index_f, transforms[2]);
-        if self.velocity_local {
-            let [x, y, z] = local(velocity);
-            velocity = [x, y, z, 0.0];
-        }
-        let mut direction: [f32; 3] = std::array::from_fn(|axis| {
-            velocity[axis] + (forward[axis] - velocity[axis]) * directionality
-        });
-        if self.normalize {
-            let length = dot(direction, direction).sqrt();
-            direction = direction.map(|axis| axis / length);
-        }
-        let mut velocity = direction.map(|axis| axis * speed);
-        let delta_age = random[2] * times[3] + times[2];
-        let kind: f32 = (0..4)
-            .filter(|&at| random[3] >= thresholds[at])
-            .map(|at| steps[at])
-            .sum();
-        let physics = library
-            .type_index(kind as i32)
-            .map_or([0.0; 4], |kind| library.row(kind, PHYSICS));
-        let (drag, gravity) = (physics[0], -physics[1]);
-        // The subframe offset: an update without collision.
-        let subframe = (times[0] + times[1] * random[2]) * dt;
-        for axis in 0..3 {
-            position[axis] += velocity[axis] * subframe;
-        }
-        position[2] += gravity * subframe * subframe;
-        velocity[2] += gravity * subframe;
-        // Sic: a tenth of the subframe, not its share of the life.
-        let age = (0.1 * subframe).max(0.0001);
-        velocity = velocity.map(|axis| axis - axis * drag * subframe);
-        let angle = frac(index_f * 0.2736 + random[3]) * placement[2];
-        // `(4 − 4|x|)x`'s sine and cosine, at the modifier's scale.
-        let local_dx = [frac(angle + 0.25) * 2.0 - 1.0, frac(angle) * 2.0 - 1.0]
-            .map(|x| (placement[3] - placement[3] * x.abs()) * x);
-        let parameters = pack_sbyte4([kind, lighting, local_dx[0], local_dx[1]]);
-        CheapParticle {
-            position,
-            age,
-            velocity,
-            delta_age,
-            parameters,
+    /// `setup_emitter_spawn_state` (Reach Sapien 0x1405BB5B0, Halo 4 0x1406A77E0
+    /// and 0x1406A6320): what the spawn shader is given for an emitter submitted
+    /// as `at`, whose particles take `slots`.
+    pub(super) fn spawn(&self, at: &CheapSubmission, slots: Vec<Range<u32>>, random: &mut Random) -> CheapSpawn {
+        let [x, y, z] = at.position;
+        CheapSpawn {
+            parameters: self.parameters,
+            transforms: spawn_transforms(random, self.correlate),
+            normalize: self.normalize,
+            position_local: self.position_local,
+            velocity_local: self.velocity_local,
+            place: [x, y, z, packed_lighting(self.lighting, at.intensity)],
+            forward: at.forward,
+            up: at.up,
+            position: Arc::clone(&self.position),
+            velocity: Arc::clone(&self.velocity),
+            slots,
+            lifetime: self.lifetime,
         }
     }
 }

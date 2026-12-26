@@ -54,6 +54,9 @@ fn m30_rain_uses_separate_ring_and_splash_targets() {
     let targets = rainy.frame.stages.stages.iter().filter(|stage| stage.id == StageId::Splashes)
         .flat_map(|stage| stage.targets.color.iter().copied()).collect::<Vec<_>>();
     assert_eq!(targets, [TargetRef::Frame(TargetId::Normal), TargetRef::Hdr]);
+    let first = |id| rainy.frame.stages.stages.iter().position(|stage| stage.id == id);
+    assert!(first(StageId::ShadowMaskClear) < first(StageId::Rain), "the shadows fall by the normals without rings");
+    assert!(first(StageId::Rain) < first(StageId::StaticLighting), "the baked light takes the rings");
     input.layers.set(Layer::Weather, false);
     let dry = draw(&mut shot, &input);
     assert!(!dry.frame.stages.stages.iter().any(|stage| matches!(stage.id, StageId::Rain | StageId::Splashes)));
@@ -281,6 +284,17 @@ fn far_instances_take_one_pass_and_near_ones_two() {
             assert!(single.iter().all(|part| !two.contains(part)), "instance {slot}: {single:?} and {two:?} in {id:?}");
         }
     }
+}
+
+/// The order of `render_static_lighting` (Sapien `0x140B74900`).
+#[test]
+fn the_baked_light_goes_from_the_objects_to_the_sky() {
+    let Some(mut shot) = forge_halo() else { return };
+    let frame = shot.frame(&input(&shot, PINES, FORGE));
+    let order: Vec<_> = draws(&frame, StageId::StaticLighting).into_iter().filter(|draw| draw.entry == LIT).map(|draw| draw.select.tags).collect();
+    assert_eq!(order, [DrawableTags::OBJECT, DrawableTags::STRUCTURE.union(DrawableTags::INSTANCE), DrawableTags::SKY]);
+    let albedo = draws(&frame, StageId::Albedo);
+    assert!(albedo[0].select.tags.intersects(DrawableTags::STRUCTURE), "the albedo starts with the structure");
 }
 
 /// Whatever the distance, every opaque part is lit exactly once.

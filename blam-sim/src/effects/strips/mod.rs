@@ -9,5 +9,6 @@ pub use load::*;
 mod contrail;
 pub(super) mod field;
 mod geometry;
+pub use geometry::{StripFrame, StripProfile};
 #[cfg(test)]
 mod tests;

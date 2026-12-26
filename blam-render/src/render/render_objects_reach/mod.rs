@@ -78,7 +78,7 @@ impl ModelRules for ReachModelRules {
     }
 }
 
-pub(super) fn surface_material(
+pub(crate) fn surface_material(
     cx: &MaterialBuild<'_>, key: &SurfaceKey, entries: &'static [EntrySpec], light: LightKind, prt: PrtKind, inputs: &SurfaceInputs,
 ) -> Option<MaterialEntry> {
     let slot = key.shader.as_ref().map(|shader| TagReferenceAt { group: shader.group, name: shader.name.as_str() });
@@ -192,8 +192,8 @@ mod tests {
     /// build nothing lit without transfer, an object page's do.
     #[test]
     fn only_an_object_page_builds_the_parts_without_transfer() {
-        use crate::render_methods::gen3_entries::{LIT_WITHOUT_TRANSFER, TRANSPARENT_WITHOUT_TRANSFER};
-        let without = [LIT_WITHOUT_TRANSFER, TRANSPARENT_WITHOUT_TRANSFER, FUR_LIT_WITHOUT_TRANSFER];
+        use crate::render_methods::gen3_entries::{LIT_WITHOUT_TRANSFER, SINGLE_PASS_WITHOUT_TRANSFER, TRANSPARENT_WITHOUT_TRANSFER};
+        let without = [LIT_WITHOUT_TRANSFER, SINGLE_PASS_WITHOUT_TRANSFER, TRANSPARENT_WITHOUT_TRANSFER, FUR_LIT_WITHOUT_TRANSFER];
         let has_any = |list: &[EntrySpec]| list.iter().any(|spec| without.contains(&spec.entry));
         assert!(!has_any(REACH_OBJECT), "a level's objects");
         assert!(has_any(REACH_OBJECT_PAGE), "an object page's");

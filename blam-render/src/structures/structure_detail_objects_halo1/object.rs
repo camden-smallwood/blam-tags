@@ -54,12 +54,13 @@ fn assembly_collection(tag: &blam_tags::TagFile, path: &str, collection: &HaloCe
 }
 
 /// A type's near and far fade as the material reads them: the type's own
-/// with the Distance card's fade on; off, none (equal distances, which
-/// `detail_material` writes as whole: `c19 + type` = (1, 0)), as the GL
-/// preview's `type_data` holds it whole.
+/// with the Distance card's fade on, else [`NEVER_FADES`].
 fn fades(kind: &DetailType, fade: bool) -> (f32, f32) {
-    if fade { (kind.near_fade, kind.far_fade) } else { (0.0, 0.0) }
+    if fade { (kind.near_fade, kind.far_fade) } else { NEVER_FADES }
 }
+
+/// A fade so long that the preview's distances take nothing from it.
+const NEVER_FADES: (f32, f32) = (0.0, 1.0e9);
 
 pub(super) fn build_patch(cx: &LoadCx<'_>, sink: &mut SceneSink) -> Result<Option<CeDetailObjects>, LoadError> {
     let Some(object) = cx.object else { return Ok(None) };

@@ -183,11 +183,12 @@ fn complete(job: &Job, base: &RefreshBase) -> Result<Refresh, Ends> {
     Ok(Refresh::Edits { edits, level: None, reads, notes })
 }
 
-/// Everything anybody had to say, each once, sorted.
+/// Everything anybody had to say, each once, sorted, and one note for each
+/// missing file.
 fn all_notes(job: &Job, mut notes: BTreeSet<Arc<str>>, edits: &mut [WorldEdit]) -> Vec<Arc<str>> {
     notes.extend(job.tags.report().notes());
     notes.extend(edits.iter_mut().flat_map(|edit| edit.notes.drain(..)).map(Arc::<str>::from));
-    notes.into_iter().collect()
+    job.tags.one_note_a_file(notes)
 }
 
 /// An object definition of the level and what it is now. The same one twice:
@@ -731,6 +732,7 @@ fn has_looks(held: &RunnableDefinitions, needed: &RunnableDefinitions) -> bool {
         shields,
         ripples,
         ce_looks,
+        ce_widgets,
         decals,
     } = needed;
     all(&held.particles, particles)
@@ -749,6 +751,7 @@ fn has_looks(held: &RunnableDefinitions, needed: &RunnableDefinitions) -> bool {
         && all(&held.shields, shields)
         && all(&held.ripples, ripples)
         && all(&held.ce_looks, ce_looks)
+        && all(&held.ce_widgets, ce_widgets)
         && decals.iter().all(|decal| held.decals.contains(decal))
 }
 

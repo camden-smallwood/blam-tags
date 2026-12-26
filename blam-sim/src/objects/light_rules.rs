@@ -67,6 +67,18 @@ pub enum DarkLight {
     Sum(f32),
 }
 
+impl DarkLight {
+    /// Whether a light of `color` is bright enough for the game to make.
+    pub fn lets(self, color: [f32; 3]) -> bool {
+        match self {
+            Self::Never => true,
+            Self::SquaredLength(limit) => color.iter().map(|channel| channel * channel).sum::<f32>() > limit,
+            Self::Channel(limit) => color.iter().any(|channel| *channel > limit),
+            Self::Sum(limit) => color.iter().map(|channel| channel.abs()).sum::<f32>() > limit,
+        }
+    }
+}
+
 /// The lights of a weapon that nobody holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LooseWeapon {

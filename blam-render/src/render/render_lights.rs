@@ -8,14 +8,13 @@ use blam_sim::effects::effect_world::PartKey;
 use blam_sim::objects::light_definitions::{LightDefinition, LitLight};
 use blam_sim::objects::light_locations::{LightListing, LightPartition};
 use blam_sim::objects::light_world::LightWorld;
-use blam_sim::objects::lights::{Halo3Light, LightGeometry, LightSource, aim};
+use blam_sim::objects::lights::{Halo3Light, LightGeometry};
 use blam_sim::objects::object_lights_halo3::H3LightDefinition;
 use blam_sim::render::camera_fx_settings::{CameraFxValues, ExposureStops, SelfIllum};
-use blam_sim::render::render_lights::{FadeWithoutPlaces, LightFalloff, SIMPLE_LIGHT_SLOTS, SimpleLightRows, halo3_light_priority, simple_light_rows};
+use blam_sim::render::render_lights::{FadeWithoutPlaces, LightFalloff, SIMPLE_LIGHT_SLOTS, SimpleLightRows, halo3_gives_light, halo3_light_priority, simple_light_rows};
 use blam_sim::render::render_view::View;
 use blam_sim::render_methods::render_method_forms::{BitmapUse, DefaultImage};
 use blam_sim::scenario::scenario_level_assembly::{LevelLight, LevelLightDefinition, LevelLightKind};
-use blam_sim::scenario::scenario_lights::LightShape;
 use blam_tags::game::GameId;
 use blam_tags::math::real_math::{BoundingSphere, SphereTest, cross, distance, dot, minus, plus_scaled, sphere_test, unit_or_unchanged};
 use blam_tags_definitions::runtime::TagReference;
@@ -35,15 +34,13 @@ use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_scene_patch::EditReport;
 use crate::render::render_shadow_pass::CasterSet;
 use crate::render::render_stages::TargetDesc;
-use crate::render::render_view_features::Halo3LightsView;
+use crate::render::render_view_features::{CollectedLight, CollectedLights, Halo3LightsView};
 use crate::render::render_world::SimWorld;
 use crate::render::shadow_rules::ShadowRules;
 use crate::render::views::game_views::{Halo3Game, Halo3View, Halo3ViewState};
 use crate::render_methods::gen3_entries::DYNAMIC_LIGHT;
 use crate::render_methods::render_method_submit::MaterialTexture;
 
-/// `maximum_visible_lights` (Halo 3 Sapien `0x14083E9F0`).
-const VISIBLE_LIGHTS: usize = 50;
 const SIMPLE_LIGHTS: usize = 6;
 const EXPENSIVE_LIGHTS: usize = 2;
 const MAP_SIDE: u32 = 512;
@@ -92,19 +89,7 @@ impl Halo3Lights {
                 if !matches!(&*definition, LightDefinition::Halo3(_)) {
                     continue;
                 }
-                let geometry = match light.shape {
-                    LightShape::Sphere { radius } => LightGeometry { radius, cutoff: radius, falloff: radius, ..LightGeometry::default() },
-                    LightShape::Frustum { near_width, height_scale, field_of_view, falloff, cutoff } => {
-                        LightGeometry { frustum: true, radius: cutoff, near_width, height_scale, field_of_view, falloff, cutoff }
-                    }
-                };
-                let along = plus_scaled(light.position, light.forward, light.reach);
-                let target = match light.source {
-                    LightSource::Scenario(index) => level.level.scenario.light_volumes.get(index as usize).map_or(along, |volume| {
-                        aim(volume.position.to_array(), light.forward, volume.data.target, &geometry, light.casts_shadow).1
-                    }),
-                    LightSource::Marker { .. } | LightSource::Object { .. } | LightSource::Effect { .. } => along,
-                };
+                let (geometry, target) = light.halo3_shape(&level.level.scenario);
                 placed.push(Placed { light: light.clone(), definition, geometry, target });
                 if let Some(listings) = &mut listings {
                     listings.push(LightListing::of_level(&level.level, &light.search));
@@ -190,6 +175,23 @@ impl Halo3Lights {
         found
     }
 
+    /// The lights that shine in the view, in the order in which the game collects
+    /// them. What a light cannot be drawn for still
+    /// leaves it its place and its flare.
+    fn collected<'a>(&'a self, cx: &'a ViewContext<'_>, scale: f32) -> Vec<(CollectedLight, Shining<'a>)> {
+        self.listed(cx)
+            .into_iter()
+            .filter_map(|index| Some((self.identity(index)?, self.shining(cx, index, scale)?)))
+            .collect()
+    }
+
+    fn identity(&self, index: u32) -> Option<CollectedLight> {
+        match self.placed.get(index as usize) {
+            Some(placed) => Some(CollectedLight::Level(placed.light.source)),
+            None => self.running.get(index as usize - self.placed.len()).map(|&(key, _)| CollectedLight::Running(key)),
+        }
+    }
+
     fn shining<'a>(&'a self, cx: &'a ViewContext<'_>, index: u32, scale: f32) -> Option<Shining<'a>> {
         if let Some(placed) = self.placed.get(index as usize) {
             let LightDefinition::Halo3(definition) = &*placed.definition else { return None };
@@ -266,7 +268,7 @@ impl Halo3Lights {
             entry: DYNAMIC_LIGHT,
             // The budget controls admission; lights already fading out and
             // those marked never-culled still draw.
-            cap: VISIBLE_LIGHTS,
+            cap: usize::MAX,
             map_side: MAP_SIDE,
             near: lamp.map_or(0.001, |rule| rule.near),
             bias: lamp.map_or(0.0, |rule| rule.bias),
@@ -305,15 +307,21 @@ impl<'a> Shining<'a> {
         let sphere = lit.size_sphere();
         let (priority, distance_fade) = halo3_light_priority(definition.priority, &sphere, view);
         (!definition.first_person_only
-            && lit.color.iter().any(|&value| value.is_finite() && value > 0.0)
-            && sphere.radius > 0.0
-            && (definition.never_priority_cull || distance_fade > 0.0)
-            && (!definition.allow_shadows_and_gels || (lit.geometry.frustum && lit.geometry.field_of_view < std::f32::consts::PI - 1e-4)))
+            && halo3_gives_light(lit.color, distance_fade)
+            && sphere.radius > 1e-4)
             .then_some(Self { id, definition, lit, casts_shadow, bounds: sphere, priority, distance_fade, scale })
     }
 
+    /// One with its own shadow map and gel is drawn through a camera, which only a
+    /// cone narrower than half a turn gives.
+    fn drawable(&self) -> bool {
+        !self.definition.allow_shadows_and_gels || (self.lit.geometry.frustum && self.lit.geometry.field_of_view < std::f32::consts::PI - 1e-4)
+    }
+
+    /// `never priority cull` spares a light the ranking, not its fade by
+    /// distance (Halo 3 Sapien `0x14083EBAA`, ODST Sapien `0x1408C6E2C`).
     fn color(&self, strength: f32) -> [f32; 3] {
-        let fade = if self.definition.never_priority_cull { 1.0 } else { self.distance_fade * strength };
+        let fade = self.distance_fade * strength;
         self.lit.color.map(|value| value * fade * fade * self.scale)
     }
 
@@ -359,15 +367,18 @@ impl FrameFeature<Halo3Game> for Halo3Lights {
     }
 
     fn view(&self, cx: &ViewContext<'_>, state: &mut Halo3ViewState, out: &mut Halo3View) {
-        if cx.input.studio.as_ref().is_some_and(|studio| !studio.switches.lights) {
-            return;
-        }
         let frustum = cx.input.view.frustum();
         let scale = light_scale(cx.exposure.stops, &out.camera_effects);
-        let lights: Vec<_> = self.listed(cx).into_iter()
-            .filter_map(|index| self.shining(cx, index, scale))
-            .filter(|light| sphere_test(&frustum, &light.bounds) != SphereTest::Outside)
-            .take(VISIBLE_LIGHTS)
+        let lights = self.collected(cx, scale);
+        let collected = Some(CollectedLights::new(lights.iter().map(|&(light, _)| light)));
+        if cx.input.studio.as_ref().is_some_and(|studio| !studio.switches.lights) {
+            out.lights.collected = collected;
+            return;
+        }
+        let lights: Vec<_> = lights
+            .into_iter()
+            .map(|(_, light)| light)
+            .filter(|light| light.drawable() && sphere_test(&frustum, &light.bounds) != SphereTest::Outside)
             .collect();
         let mut records = InlineLights::default();
         let mut simple = SimpleLightRows::default();
@@ -420,7 +431,7 @@ impl FrameFeature<Halo3Game> for Halo3Lights {
             }
             records.by_slot.sort_unstable();
         }
-        out.lights = Halo3LightsView { simple, inline: Arc::new(records), rerender: rerender.into() };
+        out.lights = Halo3LightsView { collected, simple, inline: Arc::new(records), rerender: rerender.into() };
     }
 
     fn targets(&self, _cx: &FrameContext<'_>, out: &mut Vec<TargetDesc>) {

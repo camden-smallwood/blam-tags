@@ -50,8 +50,10 @@ use std::collections::BTreeMap;
 use blam_tags::{TagName, TagStruct};
 use blam_tags::tag_files::tag_fields::TagFieldData;
 use blam_tags::math::{RealPlane3d, RealPoint3d};
+use blam_tags::math::real_math::{dot, minus};
 use blam_tags::paths::{group_tag_to_extension, strip_extension_ignore_ascii_case};
 
+use crate::render::render_view::{Mat4, View, mat_mul};
 use crate::scenario::scenario::{PlacementSource, ScenarioModel};
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_layers::Category;
@@ -166,6 +168,120 @@ pub struct Halo2Sky {
     pub lights: Vec<SkyLightFog>,
     pub outdoor_ambient: [f32; 3],
     pub indoor_ambient: [f32; 3],
+}
+
+/// Where the sky's model stands for one eye: scaled, turned about the world's
+/// up, moved (`0x6CBEB0`, `0x81DA20`). What stands in the cluster that owns the
+/// sky goes the same way ([`Self::carrying`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SkyPlace {
+    pub scale: f32,
+    /// Cosine and sine.
+    pub turn: [f32; 2],
+    pub at: [f32; 3],
+}
+
+impl SkyPlace {
+    pub const ORIGIN: Self = Self { scale: 1.0, turn: [1.0, 0.0], at: [0.0; 3] };
+
+    pub fn of(sky: &Halo2Sky, eye: [f32; 3]) -> Self {
+        let (sin, cos) = sky.global_sky_rotation.sin_cos();
+        Self { scale: sky.render_model_scale, turn: [cos, sin], at: eye.map(|axis| axis * sky.movement_scale) }
+    }
+
+    /// The same for what stands at `position` in the cluster that owns the sky:
+    /// 0x81DA20 first moves each matrix by its first argument, which is the
+    /// global origin less an object's position (its `+100`) for the object's
+    /// skinning matrices (0x81A350) and for the markers of an effect on it
+    /// (0x6FB990, 0x6FE300).
+    pub fn carrying(&self, position: [f32; 3]) -> Self {
+        Self { at: minus(self.at, self.turned(position).map(|axis| axis * self.scale)), ..*self }
+    }
+
+    /// The model's space to the world's.
+    pub fn matrix(&self) -> Mat4 {
+        let ([cos, sin], s, [x, y, z]) = (self.turn, self.scale, self.at);
+        [[cos * s, sin * s, 0.0, 0.0], [-sin * s, cos * s, 0.0, 0.0], [0.0, 0.0, s, 0.0], [x, y, z, 1.0]]
+    }
+
+    /// `frame`, a forward, left, up and position, carried along. Its axes take
+    /// the scale.
+    pub fn frame(&self, frame: &[f32; 12]) -> [f32; 12] {
+        let [a, b, c, d, e, f, g, h, i, x, y, z] = *frame;
+        let scaled = |axis: [f32; 3]| self.turned(axis).map(|along| along * self.scale);
+        let ([a, b, c], [d, e, f], [g, h, i]) = (scaled([a, b, c]), scaled([d, e, f]), scaled([g, h, i]));
+        let [x, y, z] = self.point([x, y, z]);
+        [a, b, c, d, e, f, g, h, i, x, y, z]
+    }
+
+    /// Where a point of the model's space is in the world.
+    pub fn point(&self, point: [f32; 3]) -> [f32; 3] {
+        let from = self.turned(point);
+        std::array::from_fn(|axis| from[axis] * self.scale + self.at[axis])
+    }
+
+    fn turned(&self, [x, y, z]: [f32; 3]) -> [f32; 3] {
+        let [cos, sin] = self.turn;
+        [cos * x - sin * y, sin * x + cos * y, z]
+    }
+
+    /// A direction of the world along the model's axes.
+    fn turned_back(&self, [x, y, z]: [f32; 3]) -> [f32; 3] {
+        let [cos, sin] = self.turn;
+        [cos * x + sin * y, cos * y - sin * x, z]
+    }
+
+    /// The camera as it stands in the model's space.
+    pub fn seen_by(&self, view: &View) -> View {
+        let from: [f32; 3] = std::array::from_fn(|axis| view.position[axis] - self.at[axis]);
+        View {
+            position: self.turned_back(from).map(|axis| axis / self.scale),
+            view: mat_mul(&view.view, &self.matrix()),
+            forward: self.turned_back(view.forward),
+            ..*view
+        }
+    }
+
+    /// The vertex fog's rows for vertices in the model's space. The first three
+    /// are products with a place in the world, the fourth holds densities. A sky
+    /// takes the rows of everything else (M `0x910670`): `render_sky` sets none.
+    pub fn fog_rows(&self, rows: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
+        let moved = |[x, y, z, w]: [f32; 4]| {
+            let [i, j, k] = self.turned_back([x, y, z]).map(|axis| axis * self.scale);
+            [i, j, k, w + dot([x, y, z], self.at)]
+        };
+        [moved(rows[0]), moved(rows[1]), moved(rows[2]), rows[3]]
+    }
+}
+
+/// The clusters that own a sky an eye sees (0x81D870), each with that sky's
+/// place. The game has one camera, the one it drew last; where two eyes see a
+/// sky of one cluster the first one's place counts.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OwnedSkies(Vec<(ClusterReference, SkyPlace)>);
+
+impl OwnedSkies {
+    /// `eyes`: where each stands and in which cluster, `None` outside the map.
+    pub fn seen_by(level: &Halo2FogLevel, eyes: impl IntoIterator<Item = ([f32; 3], Option<ClusterReference>)>) -> Self {
+        let mut out = Self::default();
+        for (eye, camera) in eyes {
+            if let Some((owner, sky)) = level.visible_sky_owner(camera)
+                && !out.owns(owner)
+            {
+                out.0.push((owner, SkyPlace::of(sky, eye)));
+            }
+        }
+        out
+    }
+
+    pub fn owns(&self, cluster: ClusterReference) -> bool {
+        self.place(cluster).is_some()
+    }
+
+    /// Where the sky that `cluster` owns stands.
+    pub fn place(&self, cluster: ClusterReference) -> Option<&SkyPlace> {
+        self.0.iter().find(|(owner, _)| *owner == cluster).map(|(_, place)| place)
+    }
 }
 
 /// A `planar_fog` (`fog `) tag.
@@ -845,10 +961,25 @@ impl Halo2FogLevel {
     /// elements, and that sky's element is `cluster`. The game also reads
     /// byte 0xF6963F, which is 1 in the image and has no writer.
     pub fn owns_visible_sky(&self, cluster: ClusterReference, camera: Option<ClusterReference>) -> bool {
-        let Some(camera) = camera.filter(|camera| camera.bsp == cluster.bsp) else { return false };
-        let Some(bsp) = self.bsp(camera.bsp) else { return false };
-        let Some(sky) = bsp.clusters.get(usize::from(camera.cluster)).and_then(|seen| self.visible_sky(seen)) else { return false };
-        bsp.sky_owner_clusters.get(usize::from(sky)).is_some_and(|&owner| owner >= 0 && owner as u16 == cluster.cluster)
+        self.visible_sky_owner(camera).is_some_and(|(owner, _)| owner == cluster)
+    }
+
+    /// The cluster that [`Self::owns_visible_sky`] holds for, with its sky.
+    pub fn visible_sky_owner(&self, camera: Option<ClusterReference>) -> Option<(ClusterReference, &Halo2Sky)> {
+        let camera = camera?;
+        let bsp = self.bsp(camera.bsp)?;
+        let sky = usize::from(self.visible_sky(bsp.clusters.get(usize::from(camera.cluster))?)?);
+        let cluster = u16::try_from(*bsp.sky_owner_clusters.get(sky)?).ok()?;
+        Some((ClusterReference { bsp: camera.bsp, cluster }, self.skies.get(sky)?.as_ref()?))
+    }
+
+    /// A level of one BSP and one sky, which cluster 0 sees and cluster 1 owns.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn owning(sky: Halo2Sky) -> Self {
+        let render_model = Some(TagReference { group: Some(u32::from_be_bytes(*b"mode")), path: "sky\\model".into() });
+        let cluster = |visible_sky: i8| ClusterFog { sky: -1, visible_sky, atmospheric_fog: -1, planar_fog_designator: -1, visible_fog_plane: -1 };
+        let bsp = Halo2FogBsp { index: 0, clusters: vec![cluster(0), cluster(-1)], sky_owner_clusters: vec![1], ..Halo2FogBsp::default() };
+        Self { skies: vec![Some(Halo2Sky { render_model, ..sky })], bsps: vec![bsp], ..Self::default() }
     }
 
     /// `structure_cluster_in_planar_fog` (Sapien 0x5D5420) compares fog tag
@@ -1631,5 +1762,24 @@ mod tests {
         assert!(level.owns_visible_sky(at(1), Some(at(1))), "always draw sky: sky 0");
         level.bsps[0].sky_owner_clusters.clear();
         assert!(!level.owns_visible_sky(at(1), Some(at(0))), "a BSP without owners");
+    }
+
+    /// H2 Sapien 0x81DA20 with 0x81A350: a matrix of an object at `+100` is moved
+    /// by the origin less that, then scaled, turned about up and put at the
+    /// camera times the sky's movement scale. The first eye that sees the sky
+    /// says where that is, and one outside the map sees none.
+    #[test]
+    fn what_stands_with_the_sky_is_carried_by_its_place() {
+        let sky = Halo2Sky { render_model_scale: 50.0, movement_scale: -0.5, global_sky_rotation: std::f32::consts::FRAC_PI_2, ..Halo2Sky::default() };
+        let level = Halo2FogLevel::owning(sky);
+        let at = |cluster: u16| ClusterReference { bsp: 0, cluster };
+        let skies = OwnedSkies::seen_by(&level, [([9.0; 3], None), ([9.0; 3], Some(at(1))), ([10.0, 20.0, 30.0], Some(at(0))), ([0.0; 3], Some(at(0)))]);
+        assert!(skies.place(at(0)).is_none());
+        let place = skies.place(at(1)).expect("cluster 1 owns the sky").carrying([100.0, 0.0, -7.0]);
+        // One east of the object's own position, a quarter turn to the north.
+        let frame = place.frame(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 101.0, 0.0, -7.0]);
+        let expected = [0.0, 50.0, 0.0, -50.0, 0.0, 0.0, 0.0, 0.0, 50.0, -5.0, 40.0, -15.0];
+        assert!(frame.iter().zip(expected).all(|(got, want)| (got - want).abs() < 1e-2), "{frame:?}");
+        assert_eq!(OwnedSkies::seen_by(&level, [([0.0; 3], None)]), OwnedSkies::default());
     }
 }

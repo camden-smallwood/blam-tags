@@ -50,6 +50,7 @@ use crate::scenario::scenario_settings::MapType;
 use crate::scenario::scenario_zone_state::{Level, LoadedLevel};
 use crate::structures::cluster_partitions::structure_clusters_in_sphere;
 use crate::structures::structure_bsp_constants::ClusterReference;
+use crate::structures::structure_cluster_palettes::AtmospherePaletteEntry;
 use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
 use crate::tag_files::{LoadedTag, Tags};
 use crate::visibility::visibility_collection::{Portal, PortalGraph};
@@ -630,6 +631,30 @@ fn camera_fx_weights(atmosphere: &LevelAtmosphere, clusters: impl Iterator<Item 
         *weight /= total;
     }
     weights
+}
+
+/// Of `count` atmosphere settings, those whose weather one of `clusters` names.
+pub fn settings_in_clusters(level: &LoadedLevel, clusters: &[ClusterReference], count: usize) -> Vec<bool> {
+    let mut named = vec![false; count];
+    for cluster in clusters {
+        let Some(bsp) = level.assembly.bsp(cluster.bsp) else { continue };
+        let Some(entry) = bsp.palettes.clusters.get(usize::from(cluster.cluster)) else { continue };
+        let setting = weather_setting(level.scenario.game, entry.atmosphere, &level.scenario.cluster_palettes.atmosphere);
+        if let Some(named) = setting.and_then(|setting| named.get_mut(usize::from(setting))) {
+            *named = true;
+        }
+    }
+    named
+}
+
+/// The setting whose weather a cluster names, by its `atmosphere index`. With
+/// none, the cluster has the air of setting 0
+/// ([`atmosphere_setting_index`](crate::scenario::scenario_level_assembly::atmosphere_setting_index)),
+/// but in Halo 3 no weather (Sapien 0x14068CB30), and in ODST that of the
+/// palette's first entry (Sapien 0x1406C7CC0).
+fn weather_setting(game: GameId, stored: Option<u8>, palette: &[AtmospherePaletteEntry]) -> Option<u16> {
+    let entry = if game == GameId::Halo3Odst { Some(stored.unwrap_or(0)) } else { stored };
+    palette.get(usize::from(entry?))?.setting
 }
 
 /// A cluster's entry in one of its BSP's finished lists.
@@ -1388,6 +1413,17 @@ mod tests_weather {
 
     fn tag(path: &str) -> TagReference {
         TagReference { group: Some(u32::from_be_bytes(*b"effe")), path: path.into() }
+    }
+
+    /// A cluster without an atmosphere names no weather in Halo 3 and that of
+    /// the palette's first entry in ODST; never setting 0 for being the first.
+    #[test]
+    fn a_cluster_without_an_atmosphere_names_weather_by_game() {
+        let palette: Vec<_> = [Some(3), Some(0), None].into_iter().map(|setting| AtmospherePaletteEntry { name: None, setting, tag: None }).collect();
+        let named = |game, stored| weather_setting(game, stored, &palette);
+        assert_eq!([None, Some(0), Some(1), Some(2), Some(9)].map(|stored| named(GameId::Halo3, stored)), [None, Some(3), Some(0), None, None]);
+        assert_eq!([None, Some(1)].map(|stored| named(GameId::Halo3Odst, stored)), [Some(3), Some(0)]);
+        assert_eq!(weather_setting(GameId::Halo3Odst, None, &[]), None, "no palette");
     }
 
     #[test]

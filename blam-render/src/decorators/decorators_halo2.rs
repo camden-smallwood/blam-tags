@@ -27,7 +27,10 @@
 //!   colour, `w` 1. The vertex shader places the model itself, so a model
 //!   here is the set's raw vertices drawn once per placement, its instance
 //!   transform those rows.
-//! - **Quads and decals**: the GL preview's `bake_halo_2`, which builds them
+//! - **A level's floating decal**: a quad on the surface a ray from its
+//!   placement meets, as the cache builder lays it (MCC Sapien `0x8067C0`,
+//!   `0x804740`); the kit's levels store placements only.
+//! - **Quads, and a set's own decals**: the GL preview's `bake_halo_2`, which builds them
 //!   as the cache builder does (corner offsets and axes for the vertex
 //!   shader to turn), one placement at a time so each vertex takes its own
 //!   placement's colour (cut to a byte, no alpha, as `bake_halo_2` packs it).
@@ -87,11 +90,12 @@ use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_structure::LightKind;
 use crate::render::render_stages::{DrawOrder, DrawStage, PassFilter, Select, StageDesc, StageView, TargetRef, TargetSet};
 use crate::render::views::game_views::Halo2Game;
+use crate::render::screen_postprocess_halo2::with_depth_digits;
 use crate::render::views::render_player_view_halo2::layer_stage;
 use crate::render_methods::dx9_material::{Dx9Material, Dx9Part, Dx9Place, Dx9Rules, layer_entry};
 use crate::render_methods::material_build::{MaterialBuild, SurfaceInputs, guarded_result};
 use crate::render_methods::render_method_submit::{EntryFacts, MaterialSort, Pass, next_revision};
-use blam_sim::decorators::decorators_halo2::{Halo2Decorators, RawPlacement, decode_placement};
+use blam_sim::decorators::decorators_halo2::{DecoratorGroup, Halo2Decorators, RawPlacement, decode_placement, gather_decorators};
 use blam_sim::decorators::decorators_halo2::placement::{
     CELL, model_light_row, model_transform, placement_colour, placement_record, root_corner, scatter_halo_2,
 };
@@ -99,11 +103,16 @@ use crate::effects::decals_halo2::DECAL_DEPTH_BIAS;
 use blam_sim::decorators::decorator_tag_definitions_halo2::ClassKind;
 use blam_sim::decorators::decorator_tag_definitions_halo2::Halo2Set;
 use blam_sim::decorators::decorators_halo2::placement::Record;
-use blam_sim::decorators::decorators_halo2::geometry::bake_halo_2;
+use blam_sim::decorators::decorators_halo2::geometry::{QUAD, bake_halo_2, floating_decal, floating_decal_ray, vertex_color};
+use blam_sim::decorators::decorators_halo2::projected_decals::ProjectedDecalMesh;
+use blam_sim::physics::collision_bsp::CollisionTestFlags;
+use blam_tags::math::{RealPoint3d, RealVector3d};
 use blam_sim::render::render_layers_dx9::Dx9Layer;
 use blam_sim::decorators::decorators_halo2::DecoratorSlot;
 use blam_sim::render::render_primitive_halo2::H2LevelUse;
 use blam_sim::render::render_view::View;
+use blam_sim::scenario::scenario_level_assembly::LevelAssembly;
+use blam_sim::scenario::scenario_zone_state::LoadedLevel;
 use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::rasterizer::rasterizer_vertex_definitions::VertexFormat;
 use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
@@ -195,13 +204,6 @@ impl DecoratorVertex {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
     }
-}
-
-/// A colour as a vertex's `D3DCOLOR` holds it (as `bake_halo_2` packs
-/// it): each channel cut to a byte, no alpha.
-pub fn vertex_colour(colour: [f32; 3]) -> [f32; 4] {
-    let [r, g, b] = colour.map(|c| f32::from((c * 255.0) as u8) / 255.0);
-    [r, g, b, 0.0]
 }
 
 /// `c53` for a permutation's fade: `(k, 3, 0, 1)`; none holds the scale at 1.
@@ -409,8 +411,8 @@ struct DecoratorInstanceDesc {
     /// Into [`DecoratorDrawables::meshes`].
     pub mesh: usize,
     pub transform: [f32; 12],
-    /// The group's cluster.
-    pub cluster: u16,
+    /// The octree leaf it is gathered with.
+    pub cell: u16,
 }
 
 /// What the decorators add to a level's scene.
@@ -565,14 +567,16 @@ pub struct SetPlacement {
     pub record: Record,
     pub colour: [f32; 3],
     pub model: Option<([f32; 3], [f32; 4])>,
+    /// A level's floating decal: the surface it lies on, its place and its
+    /// normal.
+    pub ground: Option<([f32; 3], [f32; 3])>,
 }
 
 /// Where a run of one set's placements stands: the set's palette index,
-/// its cluster and octree leaf, the octree's least corner (which the
+/// its octree leaf, the octree's least corner (which the
 /// records' cells count from) and the leaf's centre less it.
 pub struct SetAt {
     pub set_index: u8,
-    pub cluster: u16,
     pub cell: u16,
     pub root: [f32; 3],
     pub local_centre: [f32; 3],
@@ -583,7 +587,7 @@ pub struct SetAt {
 /// permutation's model, the quads and decals of the run one mesh.
 #[allow(clippy::too_many_arguments)]
 fn set_drawables(at: &SetAt, entry: &mut SetEntry, mut placed: Vec<SetPlacement>, materials: &mut DecoratorMaterials<'_>, sink: &mut SceneSink, out: &mut DecoratorDrawables) {
-    let SetAt { cluster, root, local_centre, .. } = *at;
+    let SetAt { cell, root, local_centre, .. } = *at;
     placed.sort_by_key(|p| (p.record.class, p.record.permutation));
     for batch in placed.chunk_by(|a, b| (a.record.class, a.record.permutation) == (b.record.class, b.record.permutation)) {
         let record = batch[0].record;
@@ -620,7 +624,7 @@ fn set_drawables(at: &SetAt, entry: &mut SetEntry, mut placed: Vec<SetPlacement>
         let mut model = |parts, bounds, data| {
             let mesh = MeshDesc::new(decorator_layout(), entry.model_vertices.clone(), entry.model_indices.clone(), parts, bounds)
                 .with_streams(vec![placement_stream(Some(data))]);
-            out.instances.push(DecoratorInstanceDesc { mesh: out.meshes.len(), transform: IDENTITY_TRANSFORM, cluster });
+            out.instances.push(DecoratorInstanceDesc { mesh: out.meshes.len(), transform: IDENTITY_TRANSFORM, cell });
             out.meshes.push(mesh);
         };
         if !opaque.is_empty() {
@@ -661,13 +665,25 @@ fn set_drawables(at: &SetAt, entry: &mut SetEntry, mut placed: Vec<SetPlacement>
             quad_parts.extend(run_parts(materials, run.take(), end, entry, sink, local_centre));
             run = Some(((class, permutation), quad_indices.len() as u32));
         }
+        let base = (quad_bytes.len() / DECORATOR_STRIDE as usize) as u32;
+        let packed = vertex_color(colour);
+        if let Some((ground, normal)) = p.ground {
+            let plate = perm.shader.and_then(|shader| entry.set.plates.get(shader)).and_then(Option::as_ref);
+            let Some(corners) = floating_decal(plate, perm, &p.record, ground, normal) else { continue };
+            for (position, texcoord) in corners {
+                let position = std::array::from_fn(|axis| position[axis] - root[axis]);
+                DecoratorVertex { position, normal, texcoord, color: packed, ..DecoratorVertex::default() }.write(&mut quad_bytes);
+                quad_points.push(position);
+            }
+            quad_indices.extend(QUAD.map(|corner| base + corner));
+            out.drawn += 1;
+            continue;
+        }
         entry.set.records = vec![p.record];
         let baked = bake_halo_2(&entry.set, 1.0);
         if baked.vertices.len() != baked.decorator_stream.len() {
             continue;
         }
-        let base = (quad_bytes.len() / DECORATOR_STRIDE as usize) as u32;
-        let packed = vertex_colour(colour);
         for (v, s) in baked.vertices.iter().zip(&baked.decorator_stream) {
             DecoratorVertex { position: s.origin, normal: v.normal, texcoord: v.texcoord, tangent: v.tangent, binormal: v.binormal, color: packed, offset: s.offset, axis: s.axis }.write(&mut quad_bytes);
             // A quad turns about its placement: its corners lie
@@ -684,7 +700,7 @@ fn set_drawables(at: &SetAt, entry: &mut SetEntry, mut placed: Vec<SetPlacement>
     if !quad_parts.is_empty() && !quad_indices.is_empty() {
         out.meshes.push(MeshDesc::new(decorator_layout(), quad_bytes, quad_indices, quad_parts, Aabb::from_points(quad_points)));
         let transform = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, root[0], root[1], root[2]];
-        out.instances.push(DecoratorInstanceDesc { mesh: out.meshes.len() - 1, transform, cluster });
+        out.instances.push(DecoratorInstanceDesc { mesh: out.meshes.len() - 1, transform, cell });
     }
 }
 
@@ -723,46 +739,51 @@ fn set_preview_drawables(cx: &LoadCx<'_>, materials: &mut DecoratorMaterials<'_>
             let class = set.classes.get(record.class)?;
             let permutation = class.permutations.get(record.permutation)?;
             let colour = placement_color(permutation, &record, cx.decorators.light);
-            Some(SetPlacement { record, colour, model: (class.kind == Some(ClassKind::Model)).then(|| (record.position(), PREVIEW_MODEL_LIGHT)) })
+            Some(SetPlacement { record, colour, model: (class.kind == Some(ClassKind::Model)).then(|| (record.position(), PREVIEW_MODEL_LIGHT)), ground: None })
         })
         .collect();
     let mut entry = SetEntry::new(set);
     out.placements = placements.len();
-    let at = SetAt { set_index: 0, cluster: 0, cell: 0, root: [0.0; 3], local_centre: [0.0; 3] };
+    let at = SetAt { set_index: 0, cell: 0, root: [0.0; 3], local_centre: [0.0; 3] };
     set_drawables(&at, &mut entry, placements, materials, sink, &mut out);
     out
 }
 
-fn decorator_drawables(cx: &LoadCx<'_>, decorators: &Halo2Decorators, materials: &mut DecoratorMaterials<'_>, sink: &mut SceneSink) -> Result<DecoratorDrawables, LoadError> {
+/// The front of the level's structure or instances that a floating decal's
+/// ray meets (MCC Sapien `0x804740`, collision flags `0x800005`).
+fn decal_ground(level: &LoadedLevel, placed: &Placed) -> Option<([f32; 3], [f32; 3])> {
+    let position = decode_placement(0, &DecoratorGroup::default(), &placed.raw, placed.corner).position;
+    let ([x, y, z], [i, j, k]) = floating_decal_ray(position, &placed.record);
+    let hit = level.collision.test_vector(level.active, RealPoint3d { x, y, z }, RealVector3d { i, j, k }, CollisionTestFlags::front_facing())?;
+    Some((hit.point.to_array(), [hit.normal.i, hit.normal.j, hit.normal.k]))
+}
+
+fn decorator_drawables(cx: &LoadCx<'_>, level: &LoadedLevel, decorators: &Halo2Decorators, materials: &mut DecoratorMaterials<'_>, sink: &mut SceneSink) -> Result<DecoratorDrawables, LoadError> {
     let mut out = DecoratorDrawables::default();
     let root = root_corner(decorators);
     let mut sets: HashMap<u8, Option<SetEntry>> = HashMap::new();
     for (cell, corner) in decorators.leaf_cells() {
         cx.cancel.check()?;
         let Some(c) = decorators.cells.get(usize::from(cell)) else { continue };
-        // A cell's placements by (set, cluster), in group order.
-        let mut by_key: Vec<((u8, u16), Vec<Placed>)> = Vec::new();
+        // A cell's placements by set, in group order. The cluster a group
+        // stores is never read: the leaf is what the engine gathers by.
+        let mut by_set: Vec<(u8, Vec<Placed>)> = Vec::new();
         for gi in c.group_start..c.group_start + u32::from(c.group_count) {
             let Some(group) = decorators.groups.get(gi as usize) else { break };
             let Some(set_index) = group.set else { continue };
             let Some(block) = group.cache_block.and_then(|b| decorators.cache_blocks.get(usize::from(b))) else { continue };
-            let Ok(cluster) = u16::try_from(group.cluster) else { continue };
             for k in group.start..group.start.saturating_add(group.count) {
                 let Some(raw) = block.placements.get(usize::from(k)) else { break };
                 out.placements += 1;
                 let placed = Placed { group: gi as usize, record: placement_record(raw, corner, root), raw: *raw, corner };
-                match by_key.iter_mut().find(|(key, _)| *key == (set_index, cluster)) {
+                match by_set.iter_mut().find(|(key, _)| *key == set_index) {
                     Some((_, list)) => list.push(placed),
-                    None => by_key.push(((set_index, cluster), vec![placed])),
+                    None => by_set.push((set_index, vec![placed])),
                 }
             }
         }
-        for ((set_index, cluster), placed) in by_key {
-            let entry = sets.entry(set_index).or_insert_with(|| {
-                let tag = decorators.palette.get(usize::from(set_index)).and_then(Option::as_ref)?;
-                cx.tags.noted(cx.tags.runtime::<Halo2Set>(tag, &())).map(|set| SetEntry::new((*set).clone()))
-            });
-            let Some(entry) = entry.as_mut() else { continue };
+        for (set_index, placed) in by_set {
+            let Some(entry) = set_entry(cx, decorators, &mut sets, set_index) else { continue };
             // Each placement's colour, and a model's place and light row.
             let placements: Vec<SetPlacement> = placed
                 .iter()
@@ -774,41 +795,120 @@ fn decorator_drawables(cx: &LoadCx<'_>, decorators: &Halo2Decorators, materials:
                         let decoded = decode_placement(p.group as u32, &decorators.groups[p.group], &p.raw, p.corner);
                         (decoded.position, model_light_row(decoded.light_direction, decoded.light_scale, entry.set.light_terms))
                     });
-                    Some(SetPlacement { record: p.record, colour, model })
+                    let ground = match class_entry.kind {
+                        // Its ray finds the surface; one that meets none is not built.
+                        Some(ClassKind::FloatingDecal) => Some(decal_ground(level, p)?),
+                        // Cut from the boxes of `decals`, never from a
+                        // placement: `projected_decal_drawables`.
+                        Some(ClassKind::ProjectedDecal) => return None,
+                        _ => None,
+                    };
+                    Some(SetPlacement { record: p.record, colour, model, ground })
                 })
                 .collect();
-            let at = SetAt { set_index, cluster, cell, root, local_centre: std::array::from_fn(|k| corner[k] + CELL * 0.5 - root[k]) };
+            let at = SetAt { set_index, cell, root, local_centre: std::array::from_fn(|k| corner[k] + CELL * 0.5 - root[k]) };
             set_drawables(&at, entry, placements, materials, sink, &mut out);
+        }
+    }
+    for decals in level.assembly.halo2().map_or(&[][..], |assembly| assembly.projected_decals.as_slice()) {
+        cx.cancel.check()?;
+        if let Some(entry) = set_entry(cx, decorators, &mut sets, decals.set) {
+            projected_decal_drawables(decals, &entry.set, root, materials, sink, &mut out);
         }
     }
     Ok(out)
 }
 
+/// A palette row's set, read once.
+fn set_entry<'a>(cx: &LoadCx<'_>, decorators: &Halo2Decorators, sets: &'a mut HashMap<u8, Option<SetEntry>>, index: u8) -> Option<&'a mut SetEntry> {
+    let entry = sets.entry(index).or_insert_with(|| {
+        let tag = decorators.palette.get(usize::from(index)).and_then(Option::as_ref)?;
+        cx.tags.noted(cx.tags.runtime::<Halo2Set>(tag, &())).map(|set| SetEntry::new((*set).clone()))
+    });
+    entry.as_mut()
+}
+
+/// One group's projected decals as one draw, by the set-up that floating
+/// decals have too (MCC Sapien `0x820280` gives both `0xAA8A30`).
+fn projected_decal_drawables(decals: &ProjectedDecalMesh, set: &Halo2Set, root: [f32; 3], materials: &mut DecoratorMaterials<'_>, sink: &mut SceneSink, out: &mut DecoratorDrawables) {
+    let Some(perm) = set.classes.get(decals.class).and_then(|class| class.permutations.get(decals.permutation)) else { return };
+    let Some(shader) = perm.shader.and_then(|index| set.shaders.get(index)) else { return };
+    let count = decals.vertices.len() as u32;
+    let local_centre = std::array::from_fn(|k| decals.corner[k] + CELL * 0.5 - root[k]);
+    let parts = materials.parts(sink, shader, DecoratorSlot::Decal, fade_row(perm.fade), 0..count, local_centre);
+    if parts.is_empty() {
+        return;
+    }
+    let mut bytes = Vec::with_capacity(decals.vertices.len() * DECORATOR_STRIDE as usize);
+    let mut points = Vec::with_capacity(decals.vertices.len());
+    for vertex in &decals.vertices {
+        let position = std::array::from_fn(|axis| vertex.position[axis] - root[axis]);
+        let [r, g, b] = vertex.color;
+        DecoratorVertex { position, texcoord: vertex.texcoord, color: [r, g, b, 0.0], ..DecoratorVertex::default() }.write(&mut bytes);
+        points.push(position);
+    }
+    let indices: Vec<u32> = (0..count).collect();
+    let transform = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, root[0], root[1], root[2]];
+    out.instances.push(DecoratorInstanceDesc { mesh: out.meshes.len(), transform, cell: decals.cell });
+    out.meshes.push(MeshDesc::new(decorator_layout(), bytes, indices, parts, Aabb::from_points(points)));
+    out.drawn += 1;
+}
+
 /// Halo 2's octree decorator cells or a set stood on the preview patch.
 pub struct Halo2DecoratorLayer {
     slots: Vec<u32>,
+    /// By octree leaf, what stands in it; empty for a set on its own.
+    cells: HashMap<u16, Vec<u32>>,
+}
+
+/// What [`GameFrame::visible`](crate::render::render_game_frame::GameFrame::visible)
+/// gathers a level's decorators with.
+pub struct Halo2DecoratorCells {
+    assembly: Arc<LevelAssembly>,
+    cells: HashMap<u16, Vec<u32>>,
+}
+
+impl Halo2DecoratorCells {
+    /// The instances `render_submit_decorators` (tag_test `0x6BE220`) draws for
+    /// `view`: those of every leaf near the camera and inside the frustum,
+    /// whatever clusters the camera sees.
+    pub fn gather(&self, view: &View) -> Vec<u32> {
+        let decorators = self.assembly.halo2().and_then(|assembly| assembly.decorators.as_ref());
+        decorators.map_or_else(Vec::new, |decorators| gather_decorators(decorators, &self.cells, view))
+    }
 }
 
 impl Halo2DecoratorLayer {
     pub fn build(cx: &LoadCx<'_>, sink: &mut SceneSink) -> Result<Option<Self>, LoadError> {
         let build = cx.materials()?;
         let mut materials = DecoratorMaterials { build, built: HashMap::new() };
-        let (built, bsp) = if let Some(level) = cx.level {
+        let built = if let Some(level) = cx.level {
             let Some(decorators) = level.assembly.halo2().and_then(|assembly| assembly.decorators.as_ref()) else { return Ok(None) };
-            (decorator_drawables(cx, decorators, &mut materials, sink)?, level.bsps.first().map(|bsp| bsp.index))
+            decorator_drawables(cx, level, decorators, &mut materials, sink)?
         } else {
-            (set_preview_drawables(cx, &mut materials, sink), None)
+            set_preview_drawables(cx, &mut materials, sink)
         };
         let meshes: Vec<_> = built.meshes.into_iter().map(|desc| sink.mesh(desc)).collect();
-        let slots = built.instances.into_iter().enumerate().filter_map(|(i, row)| {
-            let &mesh = meshes.get(row.mesh)?;
-            Some(sink.instance(Instance {
+        let mut slots = Vec::new();
+        let mut cells: HashMap<u16, Vec<u32>> = HashMap::new();
+        for (i, row) in built.instances.into_iter().enumerate() {
+            let Some(&mesh) = meshes.get(row.mesh) else { continue };
+            let slot = sink.instance(Instance {
                 mesh, transform: row.transform, lighting: InstanceLighting::None, cubemap: None, fade: FadeRange::default(),
-                cluster: bsp.map(|bsp| (bsp, row.cluster)), tags: DrawableTags::DECORATOR,
+                cluster: None, tags: DrawableTags::DECORATOR,
                 pick: PickId::new(pick_kind::DECORATOR, i as u32), object: None, parts: PartChoice::All, layer: Layer::Decorators,
-            }))
-        }).collect::<Vec<_>>();
-        Ok((!slots.is_empty()).then_some(Self { slots }))
+            });
+            slots.push(slot);
+            if cx.level.is_some() {
+                cells.entry(row.cell).or_default().push(slot);
+            }
+        }
+        Ok((!slots.is_empty()).then_some(Self { slots, cells }))
+    }
+
+    /// Hands the leaves of a level over to its frame.
+    pub fn take_cells(&mut self, level: &LoadedLevel) -> Halo2DecoratorCells {
+        Halo2DecoratorCells { assembly: Arc::clone(&level.assembly), cells: std::mem::take(&mut self.cells) }
     }
 
     fn push(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo2Game>, warm: bool) {
@@ -826,7 +926,9 @@ impl Halo2DecoratorLayer {
             (Dx9Layer::Overlay, Halo2Slot::Overlay, StageId::Overlay, TargetRef::Ldr, DrawOrder::StateSorted),
         ] {
             let draw = DrawStage { select: Select { tags: DrawableTags::DECORATOR, pass: PassFilter::Opaque }, entry: layer_entry(layer), order, ..DrawStage::default() };
-            let stage = if color == TargetRef::Ldr {
+            let stage = if layer == Dx9Layer::Lightmap {
+                with_depth_digits(layer_stage(id, draw))
+            } else if color == TargetRef::Ldr {
                 layer_stage(id, draw)
             } else {
                 StageDesc {
@@ -841,7 +943,7 @@ impl Halo2DecoratorLayer {
 
 impl LayerOutput for Halo2DecoratorLayer {
     fn rebase(&mut self, at: SceneBase) {
-        for slot in &mut self.slots {
+        for slot in self.slots.iter_mut().chain(self.cells.values_mut().flatten()) {
             *slot += at.instance;
         }
     }
@@ -876,12 +978,6 @@ mod tests {
         assert_eq!((float(96), float(100)), (0.5, 0.25), "COLOR0 at 96");
         assert_eq!((float(116), float(120)), (4.0, 5.0), "TEXCOORD4 at 112");
         assert_eq!(float(132), 1.0, "TEXCOORD5 at 124");
-    }
-
-    /// A colour as a vertex's `D3DCOLOR` holds it: each channel cut to a byte, no alpha.
-    #[test]
-    fn vertex_colours_cut_to_a_byte() {
-        assert_eq!(vertex_colour([1.5, 0.5, 0.0]), [1.0, 127.0 / 255.0, 0.0, 0.0]);
     }
 
     /// `c53` for a permutation's fade: `(k, 3, 0, 1)`.

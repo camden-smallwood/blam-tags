@@ -130,6 +130,37 @@ fn fog_volumes_from_two_children_use_their_own_palette_and_finished_bounds() {
     }
 }
 
+/// A child's `structure bsps` stand behind the scenario's, a BSP listed again
+/// too (`ff154_hillside_e9_m3`), and its placements' BSP numbers go with them.
+/// A child that lists none counts the scenario's.
+#[test]
+fn a_childs_bsps_are_appended_and_its_numbers_follow() {
+    for game in [GameId::Halo4, GameId::Halo2Amp] {
+        let mut root = empty(game, "scenario");
+        let documents = Documents::alone(game);
+        for name in ["one", "two"] {
+            bsp(&mut root, "structure bsps", name);
+        }
+        for (child, own) in [("plain", None), ("first", Some("one")), ("second", Some("three"))] {
+            let i = add(&mut root, "child scenarios");
+            reference(&mut root, &format!("child scenarios[{i}]/tag"), *b"scnr", child);
+            let mut tag = empty(game, "scenario");
+            if let Some(own) = own {
+                bsp(&mut tag, "structure bsps", own);
+            }
+            add(&mut tag, "scenery");
+            set(&mut tag, "scenery[0]/object data/object id/origin bsp index", TagFieldData::ShortBlockIndex(0));
+            documents.open(*b"scnr", child, tag);
+        }
+        documents.open(*b"scnr", "map", root);
+        let model = load(&documents);
+        let bsps: Vec<_> = model.bsps.iter().filter_map(|bsp| bsp.structure.as_ref()).map(|tag| tag.path.as_str()).collect();
+        assert_eq!(bsps, ["one", "two", "one", "three"], "{game:?}");
+        let origins: Vec<_> = model.placements.living().map(|(_, placement)| placement.origin_bsp).collect();
+        assert_eq!(origins, [Some(0), Some(2), Some(3)], "{game:?}");
+    }
+}
+
 fn bsp(tag: &mut TagFile, block: &str, name: &str) {
     let i = add(tag, block);
     reference(tag, &format!("{block}[{i}]/structure bsp"), *b"sbsp", name);

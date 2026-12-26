@@ -5,7 +5,7 @@
 //!   each kind becomes.
 //! - `attached`: lights of objects and effects, the cheap ones among them, and
 //!   the shadow maps of lamps.
-//! - `programs`: the shader of a light over the picture, and its numbers.
+//! - `programs`: the kit's shaders of a light over the picture, and its numbers.
 
 use blam_sim::render::rasterizer_performance_throttles::{LevelThrottles, ThrottleSet};
 use blam_sim::visibility::visibility_collection::FadeRange;
@@ -22,7 +22,8 @@ mod programs;
 mod screen;
 
 pub(crate) use attached::{carrier_shown, carrier_shown_by};
-pub(in crate::render) use attached::{lamps_cast, lamps_draw_again, push_shadowed_lights, warm_shadowed_lights};
+pub(in crate::render) use attached::{depth_copy, lamps_cast, lamps_draw_again, push_shadowed_lights, warm_shadowed_lights};
+pub(in crate::render) use programs::{DEPTH_COPY, INSIDE, mark_state};
 pub use screen::{ReachLights, moving_light_spheres};
 
 /// Instances of one mesh that a view gives out anew in every frame, to its

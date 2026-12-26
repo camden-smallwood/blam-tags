@@ -71,6 +71,7 @@ fn read_flags(reflection: &TagStruct<'_>, rules: &FlareRules) -> ReflectionFlags
         mirror: placed("mirror across flare"),
         flip_u: placed("flip U coordinate"),
         flip_v: placed("flip V coordinate"),
+        world_space: rules.world_space && set("draw in world space instead of screen space"),
         ..ReflectionFlags::default()
     }
 }

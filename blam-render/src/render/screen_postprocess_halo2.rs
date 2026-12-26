@@ -4,18 +4,20 @@
 //! Fog, bloom, weather plates and decals of Halo 2 have no shader source in the
 //! kit: their Direct3D 11 blobs stand in its executables. `blam_shade::dxbc`
 //! finds them by [`Role`] and writes them as WGSL. [`H2BlobMaterial`] draws one
-//! with a vertex stage of ours.
+//! behind the vertex shader the game binds for the pass, a `vertex_shader` tag of
+//! the kit ([`kit_vertex`]).
 //!
 //! - **Bindings.** [`remap`] puts the shader's textures and samplers at the
-//!   standard places and its one constant buffer into the draw's block. What the
-//!   vertex stage needs of its own ([`BlobVertex`]) stands in the same block,
-//!   behind the shader's rows.
+//!   standard places and its one constant buffer into the draw's block. The
+//!   registers of the vertex shader ([`BlobRows::register`]) stand in the same
+//!   block, behind the pixel shader's rows and those of the feed.
 //! - **Vertex side of a pass over the picture**
-//!   (`rasterizer_fullscreen_pass_draw`, M `0x945310`): four corners `c` in
-//!   {0, 1}, position `(2 c.x - 1, 1 - 2 c.y, z, 1)`, white colors, and each
-//!   texture coordinate an affine function of the corner, `a c.x + b c.y + k`
-//!   ([`ScreenCoord`]): the corner itself, half a texel beside it, or a constant
-//!   (the fog's scale and offset of the depth).
+//!   (`rasterizer_fullscreen_pass_draw`, M `0x945310`): global vertex shader
+//!   `24 + n`, which is `screen_<n>_stage` for a pass of `n` texture coordinates
+//!   ([`screen_vertex`]). Its four vertices are the corners `c` in {0, 1}, with
+//!   white as their color, and each texture coordinate is an affine function of
+//!   the corner, `a c.x + b c.y + k` ([`ScreenCoord`]): the corner itself, half a
+//!   texel beside it, or a constant (the fog's scale and offset of the depth).
 //! - **Draws.** The passes of a feature are the parts of one [`BlobQuad`]. It
 //!   stands in the scene, and only the stages the quad makes list it.
 //!
@@ -33,30 +35,34 @@
 //! ## Depth as a color
 //!
 //! The fog and the weather plates do not read the depth buffer. The game's
-//! surface shaders write the distance as three digits of base 256 into a second
-//! target, white where nothing is drawn. It is bound for layers 1, 3 and 5 alone
-//! (`0x801E60`, `0x80213F`, `0xA90A10`): what is drawn later takes the fog of
-//! what lies behind it. Here a pass behind those layers makes the same picture
-//! from the depth buffer.
+//! surface shaders write the distance over far less near (`0x801EE5`) as three
+//! digits of base 256 into a second target, white where nothing is drawn. It is
+//! bound for layers 1, 3 and 5 alone (`0x801E60`, `0x80213F`, `0xA90A10`), and
+//! there beside the picture alone, so not in layer 1, which fills the texaccum
+//! target (M `0x9222C0`): what is drawn later takes the fog of what lies behind
+//! it. [`with_depth_digits`] binds it to those stages.
 
 use std::collections::HashMap;
-use std::fmt::Write as _;
+use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
 use blam_shade::dxbc::container::{Checksum, stored_checksum};
 use blam_shade::dxbc::scan::cached;
 use blam_shade::dxbc::{Library, Role};
-use blam_shade::engine_constants::{ConstantFamily, DRAW_WGSL};
+use blam_shade::engine_constants::ConstantFamily;
 use blam_shade::interface::{
-    Attribute, BlockLifetime, SamplerBinding, StorageBinding, TRANSLATED_BINDINGS, TextureBinding, TextureKind, UniformBlock, ValueType, WgpuInterface, remap,
+    BlockLifetime, SamplerBinding, StorageBinding, TRANSLATED_BINDINGS, TextureBinding, TextureKind, UniformBlock, WgpuInterface, remap,
     sampler_binding, texture_binding,
 };
+use blam_shade::shader_library::ShaderSources;
 use blam_shade::stage::ShaderStage;
-use blam_shade::uniform_writer::UniformValue;
+use blam_shade::translate::blob_vertex_halo2::{BlobFeed, BlobVertexShader};
 use blam_sim::bitmaps::bitmap_images::{ImageTexels, MadeImage};
 use blam_sim::render::render_view::View;
+use blam_sim::render_methods::shader_files::TagShaderFiles;
 use blam_sim::scenario::scenario_fog_halo2::{RENDER_GAMMA_AT_RESET, bloom_parameters, gamma};
 use blam_sim::scenario::scenario_level_assembly::LevelAssembly;
+use blam_sim::tag_files::Tags;
 use blam_sim::visibility::visibility_collection::FadeRange;
 use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 use blam_tags::math::real_math::Aabb;
@@ -77,7 +83,7 @@ use crate::render::render_mesh::{MeshDesc, MeshPart};
 use crate::render::render_patchy_fog_halo2::view_fog;
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_stages::{
-    Content, DrawOrder, DrawStage, PassFilter, Read, Select, StageDesc, StageView, TargetDesc, TargetRef, TargetSet,
+    ClearValues, Content, DrawOrder, DrawStage, PassFilter, Read, Select, StageDesc, StageView, TargetDesc, TargetRef, TargetSet,
 };
 use crate::render::render_studio::StudioInput;
 use crate::render::render_view_features::H2Bloom;
@@ -85,11 +91,11 @@ use crate::render::render_visibility::VisibleSet;
 use crate::render::render_world::WorldRef;
 use crate::render::views::game_views::{Halo2Game, Halo2View, Halo2ViewState};
 use crate::render::views::render_player_view_halo2::entries::SELFIBLOOMINATION;
+use crate::render_methods::material_build::fault_text;
 use crate::render_methods::render_method_submit::{
     DrawContext, EntryFacts, EntryName, MaterialEntry, MaterialPasses, MaterialTexture, ObjectRows, Pass, PassRef, PassRows, Sharing, StorageData, VertexKind,
     ViewVariant, next_revision,
 };
-use crate::render_methods::shader_pass::{DrawSlots, ShaderPass};
 
 // ---------------------------------------------------------------------------
 // A pass over the picture: its vertex side
@@ -171,55 +177,44 @@ impl ScreenVertex {
     }
 }
 
-/// The vertex stage before a pixel shader that reads `rows` rows of constants.
-/// Its block, at group 3 binding 3: the pixel shader's rows from byte 0,
-/// [`ScreenVertex::rows`] from byte `16 rows`.
-fn screen_vertex_stage(rows: u32) -> Arc<ShaderStage> {
-    let pixel_rows = pixel_rows(rows);
-    let mut outputs = String::new();
-    let mut writes = String::new();
-    for n in 0..SCREEN_COORDS {
-        let _ = writeln!(outputs, "    @location({}) tc{n}: vec4<f32>,", 3 + n);
-        let _ = writeln!(writes, "    out.tc{n} = coord({n}u, corner);");
-    }
-    let source = format!(
-        r"struct ScreenBlock {{
-{pixel_rows}    coords: array<vec4<f32>, {coord_rows}>,
-    misc: vec4<f32>,
-}}
-@group(3) @binding(3) var<uniform> screen: ScreenBlock;
-
-struct VsOut {{
-    @builtin(position) position: vec4<f32>,
-    @location(1) color0: vec4<f32>,
-    @location(2) color1: vec4<f32>,
-{outputs}}}
-
-fn coord(n: u32, c: vec2<f32>) -> vec4<f32> {{
-    let a = screen.coords[n * 3u].xyz;
-    let b = screen.coords[n * 3u + 1u].xyz;
-    let k = screen.coords[n * 3u + 2u].xyz;
-    return vec4<f32>(a * c.x + b * c.y + k, 1.0);
-}}
-
-@vertex
-fn vs_h2_screen(@location(0) corner: vec2<f32>) -> VsOut {{
-    var out: VsOut;
-    out.position = vec4<f32>(2.0 * corner.x - 1.0, 1.0 - 2.0 * corner.y, screen.misc.x, 1.0);
-    out.color0 = vec4<f32>(1.0);
-    out.color1 = vec4<f32>(1.0);
-{writes}    return out;
-}}
+/// The corner as the vertices of `rasterizer_fullscreen_pass_draw` have it. The
+/// game works the coordinates out on the CPU; here they are [`ScreenVertex::rows`].
+/// Our rows run from the bottom of the picture up, so y grows with the corner.
+const SCREEN_FEED: BlobFeed<'static> = BlobFeed {
+    attributes: &[("POSITION0", 0)],
+    rows: ScreenVertex::ROWS as u32,
+    buffer: false,
+    functions: "\
+vec4 screen_coord(int n) {
+    vec2 corner = mesh_POSITION0.xy;
+    return vec4(feed_rows[n * 3].xyz * corner.x + feed_rows[n * 3 + 1].xyz * corner.y + feed_rows[n * 3 + 2].xyz, 1.0);
+}
 ",
-        coord_rows = SCREEN_COORDS * 3,
-    );
-    ShaderStage::wgsl("halo 2 screen vertex", source, "vs_h2_screen")
+    code: "",
+    inputs: &[
+        ("POSITION0", "vec4(mesh_POSITION0.xy * 2.0 - 1.0, feed_rows[24].x, 1.0)"),
+        ("COLOR0", "vec4(1.0)"),
+        ("TEXCOORD0", "screen_coord(0)"),
+        ("TEXCOORD1", "screen_coord(1)"),
+        ("TEXCOORD2", "screen_coord(2)"),
+        ("TEXCOORD3", "screen_coord(3)"),
+        ("TEXCOORD4", "screen_coord(4)"),
+        ("TEXCOORD5", "screen_coord(5)"),
+        ("TEXCOORD6", "screen_coord(6)"),
+    ],
+    registers: &[],
+};
+
+/// The kit's vertex shader `name` of `rasterizer\vertex_shaders_dx9`, fed by
+/// `feed`. An error names the tag.
+pub fn kit_vertex(sources: &dyn ShaderSources, name: &str, feed: &BlobFeed<'_>) -> Result<BlobVertexShader, String> {
+    BlobVertexShader::load(sources, &format!(r"rasterizer\vertex_shaders_dx9\{name}"), feed).map_err(|fault| fault_text(&fault))
 }
 
-/// The first member of a vertex stage's block: the `rows` rows of the pixel
-/// shader behind it, which the vertex stage never reads. Empty without any.
-pub fn pixel_rows(rows: u32) -> String {
-    if rows > 0 { format!("    pixel_rows: array<vec4<f32>, {rows}>,\n") } else { String::new() }
+/// The vertex shader of a pass over the picture with `coords` texture
+/// coordinates, 0 to 7.
+pub fn screen_vertex(sources: &dyn ShaderSources, coords: usize) -> Result<BlobVertexShader, String> {
+    kit_vertex(sources, &format!("screen_{coords}_stage"), &SCREEN_FEED)
 }
 
 /// The state of a pass over the picture: every channel, no depth written,
@@ -232,22 +227,12 @@ pub fn screen_state(blend: BlendKey, compare: wgpu::CompareFunction) -> PassStat
 // A kit shader as a material
 
 /// What stands before a kit pixel shader.
-pub enum BlobVertex {
-    /// The game's pass over the picture. It is drawn on a [`BlobQuad`] and takes
-    /// a [`ScreenVertex`] ([`BlobRows::screen`]).
-    Screen,
-    /// A stage of the caller's for meshes of its own.
-    Own {
-        /// The stage for a pixel shader of so many rows. Its block at group 3
-        /// binding 3 begins with [`pixel_rows`]. It gives the pixel shader the
-        /// colors at locations 1 and 2 and `TEXCOORDn` at location `3 + n`, all
-        /// of four floats.
-        stage: fn(u32) -> Arc<ShaderStage>,
-        /// The rows its block has behind the pixel shader's.
-        rows: u32,
-        layout: VertexLayoutId,
-        attributes: Vec<Attribute>,
-    },
+pub enum BlobVertex<'a> {
+    /// The game's pass over the picture ([`screen_vertex`]). It is drawn on a
+    /// [`BlobQuad`] and takes a [`ScreenVertex`] ([`BlobRows::screen`]).
+    Screen(&'a BlobVertexShader),
+    /// Any vertex shader of the kit ([`kit_vertex`]), for meshes of `layout`.
+    Kit { shader: &'a BlobVertexShader, layout: VertexLayoutId },
 }
 
 /// Writes the values of one draw.
@@ -257,7 +242,7 @@ pub(super) type BlobStorage = Arc<dyn Fn(&DrawContext<'_>) -> StorageData + Send
 /// How a kit pixel shader is drawn.
 pub struct BlobRecipe<'a> {
     pub entry: EntryName,
-    pub vertex: BlobVertex,
+    pub vertex: BlobVertex<'a>,
     pub state: PassState,
     pub blend_constant: Option<[f64; 4]>,
     /// The picture of each slot `t<n>` that the shader samples.
@@ -267,7 +252,7 @@ pub struct BlobRecipe<'a> {
     pub values: BlobValues,
 }
 
-/// One pixel shader of the kit's executables, with a vertex stage of ours.
+/// One pixel shader of the kit's executables behind a vertex shader of its tags.
 pub struct H2BlobMaterial {
     revision: u64,
     entry: EntryName,
@@ -279,6 +264,9 @@ pub struct H2BlobMaterial {
     /// Bytes of the draw's block, and how many of them are the pixel shader's.
     size: u32,
     pixel_bytes: usize,
+    /// Rows of the vertex feed, and the registers behind them.
+    feed_rows: usize,
+    registers: Box<[u32]>,
     constants: Box<[ConstantPlace]>,
     values: BlobValues,
     storage: Option<BlobStorage>,
@@ -298,6 +286,8 @@ pub struct BlobRows<'a> {
     constants: &'a [ConstantPlace],
     pixel: &'a mut [u8],
     vertex: &'a mut [u8],
+    feed_rows: usize,
+    registers: &'a [u32],
 }
 
 impl BlobRows<'_> {
@@ -313,7 +303,7 @@ impl BlobRows<'_> {
         }
     }
 
-    /// Rows of the vertex stage's part of the block, from its row `first` on.
+    /// Rows of the vertex shader's feed, from its row `first` on.
     pub fn vertex(&mut self, first: usize, rows: &[[f32; 4]]) {
         let Some(bytes) = self.vertex.get_mut(first * 16..) else { return };
         for (bytes, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(rows.as_flattened()) {
@@ -321,10 +311,35 @@ impl BlobRows<'_> {
         }
     }
 
+    /// Registers of the vertex shader from `c<first>` on. One that the shader
+    /// does not read is dropped.
+    pub fn register(&mut self, first: u32, rows: &[[f32; 4]]) {
+        for (register, row) in (first..).zip(rows) {
+            if let Some(at) = self.registers.iter().position(|&known| known == register) {
+                self.vertex(self.feed_rows + at, &[*row]);
+            }
+        }
+    }
+
+    /// What every vertex shader of the kit that draws in the world has of the
+    /// view: the rows of its clip matrix in c0 to c3, and in c10 how depth
+    /// follows from w, here for our reversed depth.
+    pub fn view(&mut self, view: &View) {
+        let clip = view.view_projection();
+        self.register(0, &std::array::from_fn::<_, 4, _>(|row| std::array::from_fn(|column| clip[column][row])));
+        self.register(10, &[depth_of_w(view)]);
+    }
+
     /// The whole of [`BlobVertex::Screen`]'s part.
     pub fn screen(&mut self, vertex: &ScreenVertex) {
         self.vertex(0, &vertex.rows());
     }
+}
+
+/// `c[10]`: depth in clip space is `z + w * oPos.w`, for a view in perspective.
+fn depth_of_w(view: &View) -> [f32; 4] {
+    let projection = &view.projection;
+    [0.0, 0.0, projection[3][2], projection[2][2] / projection[2][3]]
 }
 
 /// A translated pixel shader, the same for every material that draws it.
@@ -373,14 +388,19 @@ impl H2BlobMaterial {
         self.texture_slots.iter().position(|&known| known == slot).map(|index| index as u32)
     }
 
-    /// The shaders of the kit that `cx` loads from. Without `halo2_tag_test.exe`
-    /// the user is told what is missing, once.
+    /// [`Self::library_of`] the kit that `cx` loads from.
     pub fn library(cx: &LoadCx<'_>) -> Option<Arc<Library>> {
-        let folder = cx.tags.kit().kit_folder().filter(|folder| folder.join("halo2_tag_test.exe").is_file());
-        if folder.is_none() {
-            cx.note("halo2_tag_test.exe is not beside the tags: Halo 2's fog, weather, decals and bloom are drawn with its shaders and are left out");
+        Self::library_of(cx.tags)
+    }
+
+    /// The shaders built into the kit's tools. Without `halo2_tag_test.exe` the
+    /// user is told what is missing, once for everything that asks.
+    pub fn library_of(tags: &Tags) -> Option<Arc<Library>> {
+        let exe = tags.kit().kit_path("halo2_tag_test.exe").filter(|exe| exe.is_file());
+        if exe.is_none() {
+            tags.note("halo2_tag_test.exe is not beside the tags: Halo 2's fog, weather, decals, light volumes, liquids, contrails, lens flares, antennas, bloom, gamma, sun glow, shadow blur and alpha clears are drawn with its shaders and are left out");
         }
-        folder.map(cached)
+        exe.as_deref().and_then(Path::parent).map(cached)
     }
 
     /// The shader of `role`, drawn as `recipe` says. An error names the role.
@@ -399,14 +419,12 @@ impl H2BlobMaterial {
             known.map(|(_, place)| *place).ok_or_else(|| format!("{}: it has no constant `{name}`", role.name()))
         });
         let constants = constants.collect::<Result<Box<[_]>, _>>()?;
-        let (vertex, vertex_rows, layout, attributes) = match recipe.vertex {
-            BlobVertex::Screen => {
-                let corner = Attribute { semantic: "POSITION0".to_owned(), location: 0, ty: ValueType::Vec2 };
-                (screen_vertex_stage(shader.rows), ScreenVertex::ROWS as u32, screen_quad_layout().id(), vec![corner])
-            }
-            BlobVertex::Own { stage, rows, layout, attributes } => (stage(shader.rows), rows, layout, attributes),
+        let (kit, layout) = match recipe.vertex {
+            BlobVertex::Screen(kit) => (kit, screen_quad_layout().id()),
+            BlobVertex::Kit { shader, layout } => (shader, layout),
         };
-        let size = (shader.rows + vertex_rows) * 16;
+        let registers: Box<[u32]> = kit.registers().into();
+        let size = (shader.rows + kit.feed_rows() + registers.len() as u32) * 16;
         let places = 0..shader.slots.len() as u32;
         let mut interface = WgpuInterface {
             textures: places
@@ -415,15 +433,17 @@ impl H2BlobMaterial {
                 .map(|(k, slot)| TextureBinding { name: format!("t{slot}"), kind: TextureKind::D2, binding: texture_binding(k), sampler_slot: k })
                 .collect(),
             samplers: places.map(|k| SamplerBinding { slot: k, binding: sampler_binding(k) }).collect(),
-            attributes,
+            attributes: kit.attributes().to_vec(),
             ..WgpuInterface::default()
         };
-        interface.blocks[BlockLifetime::Draw as usize] = Some(UniformBlock { size, members: Vec::new() });
-        if storage.is_some() {
+        if size > 0 {
+            interface.blocks[BlockLifetime::Draw as usize] = Some(UniformBlock { size, members: Vec::new() });
+        }
+        if kit.reads_buffer() {
             interface.buffers.push(StorageBinding { name: "quads".to_owned(), binding: 0 });
         }
         let pass = Pass {
-            vertex,
+            vertex: kit.stage(shader.rows),
             fragment: Some(Arc::clone(&shader.fragment)),
             layout,
             interface: Some(Arc::new(interface)),
@@ -439,6 +459,8 @@ impl H2BlobMaterial {
             blend_constant: recipe.blend_constant,
             size,
             pixel_bytes: shader.rows as usize * 16,
+            feed_rows: kit.feed_rows() as usize,
+            registers,
             constants,
             values: recipe.values,
             storage,
@@ -472,9 +494,13 @@ impl MaterialPasses for H2BlobMaterial {
     }
 
     fn bind_draw(&self, _entry: EntryName, draw: &DrawContext<'_>, out: &mut BindingWriter<'_>) {
+        if self.size == 0 {
+            return;
+        }
         out.block(BlockLifetime::Draw, self.size, &mut |bytes: &mut [u8]| {
             let (pixel, vertex) = bytes.split_at_mut(self.pixel_bytes.min(bytes.len()));
-            (self.values)(draw, &mut BlobRows { constants: &self.constants, pixel, vertex });
+            let mut rows = BlobRows { constants: &self.constants, pixel, vertex, feed_rows: self.feed_rows, registers: &self.registers };
+            (self.values)(draw, &mut rows);
         });
     }
 
@@ -599,149 +625,85 @@ pub(super) fn in_view(world: WorldRef<'_>, visible: &VisibleSet, entry: EntryNam
 }
 
 // ---------------------------------------------------------------------------
-// Alpha fills
+// Alpha clear
 
-/// Alpha to 0: before the bloom layer, and before water without a shore.
-pub const ALPHA_CLEAR: EntryName = EntryName("h2 object alpha clear");
-/// Alpha to 1 after a masked gel light.
-pub const ALPHA_FILL: EntryName = EntryName("h2 object alpha fill");
+/// Alpha to 0 before the bloom layer.
+const ALPHA_CLEAR: EntryName = EntryName("h2 bloom alpha clear");
 
-/// Writes one value into the picture's alpha and leaves its color, over a
+/// The quad of the masked clear: its color stands in its vertices.
+const CLEAR_FEED: BlobFeed<'static> = BlobFeed {
+    attributes: &[("POSITION0", 0)],
+    rows: 1,
+    buffer: false,
+    functions: "",
+    code: "",
+    inputs: &[
+        ("POSITION0", "vec4(mesh_POSITION0.xy * 2.0 - 1.0, 0.0, 1.0)"),
+        ("TEXCOORD0", "vec4(mesh_POSITION0.xy, 0.0, 1.0)"),
+        ("COLOR0", "feed_rows[0]"),
+    ],
+    registers: &[],
+};
+
+/// The clear of single channels (H2 Sapien `0xA69110`, flags 2 to 16): Direct3D
+/// clears only whole colors, so the game draws a quad with global vertex shader
+/// 10, `lens_flare`, and the pixel shader that gives back the vertex color. This
+/// one writes `alpha` into the picture's alpha and leaves its color, over a
 /// [`BlobQuad`].
-pub struct H2AlphaFill {
-    revision: u64,
-    entry: EntryName,
-    pass: PassRef,
+pub fn alpha_clear(library: &Library, sources: &dyn ShaderSources, entry: EntryName, alpha: f32) -> Result<Arc<H2BlobMaterial>, String> {
+    let vertex = kit_vertex(sources, "lens_flare", &CLEAR_FEED)?;
+    H2BlobMaterial::new(library, Role::VertexColor, BlobRecipe {
+        entry,
+        vertex: BlobVertex::Kit { shader: &vertex, layout: screen_quad_layout().id() },
+        state: alpha_clear_state(),
+        blend_constant: None,
+        texture: &|_| depth_digits(),
+        constants: &[],
+        values: Arc::new(move |_: &DrawContext<'_>, out: &mut BlobRows<'_>| out.vertex(0, &[[1.0, 1.0, 1.0, alpha]])),
+    })
 }
 
-impl H2AlphaFill {
-    /// The fill to `alpha` drawn for `entry`.
-    pub fn new(entry: EntryName, alpha: f32) -> Result<Self, String> {
-        let vertex = ShaderStage::wgsl("halo 2 alpha fill vertex", FILL_VERTEX, "vs_fill");
-        let fragment = ShaderStage::wgsl("halo 2 alpha fill", fill_pixel(alpha), "fs_fill");
-        let pass = Pass {
-            vertex,
-            fragment: Some(fragment),
-            layout: screen_quad_layout().id(),
-            interface: None,
-            state: Self::state(),
-            rows: PassRows { family: ConstantFamily::Plain, object: ObjectRows::None },
-        };
-        Ok(Self { revision: next_revision(), entry, pass: Arc::new(pass) })
-    }
-
-    /// Alpha only, not blended, no depth, nothing culled.
-    pub fn state() -> PassState {
-        PassState { write_mask: [wgpu::ColorWrites::ALPHA.bits() as u8, 0, 0, 0], ..screen_state(BlendKey::NONE, wgpu::CompareFunction::Always) }
-    }
-}
-
-const FILL_VERTEX: &str = r"@vertex
-fn vs_fill(@location(0) corner: vec2<f32>) -> @builtin(position) vec4<f32> {
-    return vec4<f32>(corner * 2.0 - vec2<f32>(1.0), 0.0, 1.0);
-}
-";
-
-fn fill_pixel(alpha: f32) -> String {
-    format!("@fragment\nfn fs_fill() -> @location(0) vec4<f32> {{\n    return vec4<f32>(1.0, 1.0, 1.0, {alpha:?});\n}}\n")
-}
-
-impl MaterialPasses for H2AlphaFill {
-    fn revision(&self) -> u64 {
-        self.revision
-    }
-
-    fn pass(&self, entry: EntryName, _vertex: VertexKind) -> Option<PassRef> {
-        (entry == self.entry).then(|| Arc::clone(&self.pass))
-    }
-
-    fn facts(&self, _entry: EntryName) -> EntryFacts {
-        EntryFacts { sharing: Sharing::Stage, animates: false, variant: ViewVariant::default(), copies_frame: None, instanced: false }
-    }
-
-    fn bind(&self, _entry: EntryName, _draw: &DrawContext<'_>, _out: &mut BindingWriter<'_>) {}
-
-    fn images(&self, _visit: &mut dyn FnMut(&MaterialTexture, TextureKind)) {}
-
-    fn passes(&self, visit: &mut dyn FnMut(EntryName, VertexKind, &PassRef)) {
-        visit(self.entry, VertexKind::World, &self.pass);
-    }
+/// Alpha only, not blended, no depth, nothing culled.
+fn alpha_clear_state() -> PassState {
+    PassState { write_mask: [wgpu::ColorWrites::ALPHA.bits() as u8, 0, 0, 0], ..screen_state(BlendKey::NONE, wgpu::CompareFunction::Always) }
 }
 
 // ---------------------------------------------------------------------------
 // Depth as a color
 
-const DEPTH_DIGITS: EntryName = EntryName("h2 depth digits");
+const DEPTH_DIGITS: TargetRef = TargetRef::Frame(TargetId::DepthAsColor);
 
 /// The distances along the camera's axis that the depth buffer holds as 1 and
 /// as 0: the view's near and far plane.
-pub(super) fn view_planes(view: &View) -> [f32; 2] {
+pub(crate) fn view_planes(view: &View) -> [f32; 2] {
     let [a, b, c, d] = view.depth_to_distance();
     [(a + b) / (c + d), a / c]
 }
 
-/// The picture of [`depth_digits_stage`] as the kit's shaders read it.
+/// The digits as the kit's shaders read them.
 pub(super) fn depth_digits() -> MaterialTexture {
-    MaterialTexture::frame(TargetRef::Frame(TargetId::DepthAsColor), SamplerState::point_clamp())
+    MaterialTexture::frame(DEPTH_DIGITS, SamplerState::point_clamp())
 }
 
 pub(super) fn depth_digits_target() -> TargetDesc {
     TargetDesc::full(TargetId::DepthAsColor, TARGET_FORMAT)
 }
 
-/// The pass of [`depth_digits_stage`]: the distance over far less near
-/// (`0x801EE5`) as three digits, `r = floor(256 d) / 256`,
-/// `g = fract(floor(65536 d) / 256)`, `b = fract(floor(16777216 d) / 256)`.
-pub(super) fn depth_digits_pass() -> Result<Arc<ShaderPass>, String> {
-    let vertex = ShaderStage::wgsl("halo 2 depth digits vertex", format!("{DRAW_WGSL}{FILL_VERTEX}"), "vs_fill");
-    let fragment = ShaderStage::wgsl("halo 2 depth digits", format!("{DRAW_WGSL}{DIGITS_WGSL}"), "fs_digits");
-    ShaderPass::wgsl(vertex, Some(fragment), &[TextureKind::D2])
-        .entry(DEPTH_DIGITS)
-        .layout(screen_quad_layout().id())
-        .state(screen_state(BlendKey::NONE, wgpu::CompareFunction::Always))
-        .texture("scene_depth", MaterialTexture::frame(TargetRef::Depth, SamplerState::point_clamp()))
-        .draw_values(
-            &["planes", "range"],
-            Arc::new(|draw: &DrawContext<'_>, slots: &mut DrawSlots<'_>| {
-                let [near, far] = view_planes(draw.view);
-                slots.set(0, UniformValue::Vec4(draw.view.depth_to_distance()));
-                slots.set(1, UniformValue::Float((far - near).max(1e-4)));
-            }),
-        )
-        .build()
-}
-
-/// `Digits`: `planes` at byte 0, `range` at 16; 32 bytes.
-const DIGITS_WGSL: &str = r"
-struct Digits {
-    // View::depth_to_distance.
-    planes: vec4<f32>,
-    range: f32,
-}
-@group(3) @binding(3) var<uniform> digits: Digits;
-@group(1) @binding(0) var scene_depth: texture_depth_2d;
-
-@fragment
-fn fs_digits(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
-    let depth = textureLoad(scene_depth, vec2<i32>(frag.xy), 0);
-    if (depth <= 0.0) {
-        return vec4<f32>(1.0);
+/// Before the first of them: white, as far as the digits go (M `0x69E1E0`).
+pub(super) fn depth_digits_clear() -> StageDesc {
+    StageDesc {
+        targets: TargetSet { color: vec![DEPTH_DIGITS], ..TargetSet::default() },
+        clear: Some(ClearValues { color: Some([1.0; 4]), depth: None, stencil: None }),
+        ..StageDesc::clear(StageId::DepthAsColor)
     }
-    let k = digits.planes;
-    let d = (k.x + k.y * depth) / (k.z + k.w * depth) / digits.range;
-    let r = floor(d * 256.0) / 256.0;
-    let g = fract(floor(d * 65536.0) / 256.0);
-    let b = fract(floor(d * 16777216.0) / 256.0);
-    return vec4<f32>(r, g, b, 1.0);
 }
-";
 
-/// The depth as three digits of a color. Push it into
-/// [`Halo2Slot::ObjectLightmap`], behind layers 1, 3 and 5. `quad` holds
-/// [`depth_digits_pass`].
-pub(super) fn depth_digits_stage(quad: &BlobQuad, view: &View) -> StageDesc {
-    let target = into_color(TargetRef::Frame(TargetId::DepthAsColor));
-    StageDesc { content: Content::Overwrite, ..quad.stage(StageId::DepthAsColor, DEPTH_DIGITS, view, target, &[TargetRef::Depth]) }
+/// `stage`, which draws render layer 3 or 5 onto the picture, with the digits
+/// as its second target (M `0x9222C0`). What it draws cannot read them.
+pub(crate) fn with_depth_digits(mut stage: StageDesc) -> StageDesc {
+    stage.targets.color.push(DEPTH_DIGITS);
+    stage.reads.retain(|(target, _)| *target != DEPTH_DIGITS);
+    stage
 }
 
 // ---------------------------------------------------------------------------
@@ -941,10 +903,11 @@ fn gamma_constants(gamma: f32) -> [f32; 2] {
 }
 
 /// The gamma pass: the picture read whole, point sampled, and written back.
-fn gamma_material(library: &Library) -> Result<Arc<dyn MaterialPasses>, String> {
+fn gamma_material(library: &Library, sources: &dyn ShaderSources) -> Result<Arc<dyn MaterialPasses>, String> {
+    let vertex = screen_vertex(sources, 1)?;
     let recipe = BlobRecipe {
         entry: GAMMA,
-        vertex: BlobVertex::Screen,
+        vertex: BlobVertex::Screen(&vertex),
         state: screen_state(BlendKey::NONE, wgpu::CompareFunction::Always),
         blend_constant: None,
         texture: &|_| MaterialTexture::frame(GAMMA_SOURCE, SamplerState::point_clamp()),
@@ -975,9 +938,10 @@ impl Halo2Bloom {
     /// `None`: the kit does not have every shader of the chain.
     pub fn load(cx: &LoadCx<'_>, sink: &mut SceneSink) -> Result<Option<Self>, LoadError> {
         let Some(library) = H2BlobMaterial::library(cx) else { return Ok(None) };
-        match Self::materials(&library) {
+        let sources = TagShaderFiles::new(cx.tags);
+        match Self::materials(&library, &*sources) {
             Ok(passes) => {
-                let gamma = match gamma_material(&library) {
+                let gamma = match gamma_material(&library, &*sources) {
                     Ok(pass) => Some(BlobQuad::new(sink, Layer::Post, vec![pass])),
                     Err(why) => {
                         cx.note(format!("Halo 2's gamma pass is left out: {why}"));
@@ -997,12 +961,13 @@ impl Halo2Bloom {
         }
     }
 
-    fn materials(library: &Library) -> Result<Vec<Arc<dyn MaterialPasses>>, String> {
-        let mut passes: Vec<Arc<dyn MaterialPasses>> = vec![Arc::new(H2AlphaFill::new(ALPHA_CLEAR, 0.0)?)];
+    fn materials(library: &Library, sources: &dyn ShaderSources) -> Result<Vec<Arc<dyn MaterialPasses>>, String> {
+        let mut passes: Vec<Arc<dyn MaterialPasses>> = vec![alpha_clear(library, sources, ALPHA_CLEAR, 0.0)?];
+        let vertex = screen_vertex(sources, 1)?;
         for BloomPass { entry, step, from, .. } in bloom_passes() {
             let recipe = BlobRecipe {
                 entry,
-                vertex: BlobVertex::Screen,
+                vertex: BlobVertex::Screen(&vertex),
                 state: step.state(),
                 blend_constant: None,
                 texture: &|_| MaterialTexture::frame(from, SamplerState::LINEAR_CLAMP),
@@ -1142,33 +1107,40 @@ mod tests {
         assert_eq!((rows.len() * 16, rows[24][0]), (ScreenVertex::BYTES, 0.25));
     }
 
+    /// The digits are cleared to white and stand beside the picture, where the
+    /// stage cannot read them.
     #[test]
-    fn our_own_stages_validate() {
-        for rows in [0, 3] {
-            let stage = screen_vertex_stage(rows);
-            validate(&stage);
-            let text = stage.source().text();
-            assert!(text.contains("@location(3) tc0") && text.contains("@location(10) tc7"));
-            assert_eq!(text.contains("pixel_rows"), rows > 0);
-        }
-        validate(&ShaderStage::wgsl("digits", format!("{DRAW_WGSL}{DIGITS_WGSL}"), "fs_digits"));
-        validate(&ShaderStage::wgsl("quad", format!("{DRAW_WGSL}{FILL_VERTEX}"), "vs_fill"));
-        assert!(depth_digits_pass().is_ok());
+    fn the_depth_digits_are_the_second_target() {
+        let clear = depth_digits_clear();
+        assert_eq!(clear.targets.color, [DEPTH_DIGITS]);
+        assert_eq!(clear.clear.and_then(|clear| clear.color), Some([1.0; 4]));
+        let reads = vec![(DEPTH_DIGITS, Read::Material), (TargetRef::Frame(TargetId::TexAccum), Read::Material)];
+        let stage = StageDesc { targets: into_picture(), reads, ..StageDesc::draw(StageId::Lightmap, DrawStage::default()) };
+        let stage = with_depth_digits(stage);
+        assert_eq!(stage.targets.color, [TargetRef::Ldr, DEPTH_DIGITS]);
+        assert_eq!(stage.reads, [(TargetRef::Frame(TargetId::TexAccum), Read::Material)]);
     }
 
-    /// Alpha alone and no depth test; each answers only its own entry.
+    /// Alpha alone and no depth test.
     #[test]
-    fn alpha_fills_write_alpha_only() {
-        for (entry, other, alpha) in [(ALPHA_CLEAR, ALPHA_FILL, 0.0), (ALPHA_FILL, ALPHA_CLEAR, 1.0)] {
-            let fill = H2AlphaFill::new(entry, alpha).expect("our own text");
-            let pass = fill.pass(entry, VertexKind::World).expect("its own entry");
-            validate(&pass.vertex);
-            let fragment = pass.fragment.as_ref().expect("a fragment stage");
-            validate(fragment);
-            assert!(fragment.source().text().contains(&format!("{alpha:?})")));
-            assert_eq!(pass.state.write_mask, [wgpu::ColorWrites::ALPHA.bits() as u8, 0, 0, 0]);
-            assert_eq!(pass.state.depth_compare.function(), wgpu::CompareFunction::Always);
-            assert!(fill.pass(other, VertexKind::World).is_none());
+    fn an_alpha_clear_writes_alpha_only() {
+        let state = alpha_clear_state();
+        assert_eq!(state.write_mask, [wgpu::ColorWrites::ALPHA.bits() as u8, 0, 0, 0]);
+        assert_eq!(state.depth_compare.function(), wgpu::CompareFunction::Always);
+        assert!(!state.depth_write && state.blend[0].state().is_none());
+    }
+
+    /// The depth a vertex shader of the kit works out from w is the view's own.
+    #[test]
+    fn depth_follows_from_w() {
+        for far in [None, Some(1024.0)] {
+            let view = View { projection: reversed_projection(1.0, 1.5, 0.06, far), ..View::default() };
+            let [_, _, z, w] = depth_of_w(&view);
+            for distance in [0.06f32, 1.0, 300.0] {
+                // A point straight ahead: view z is -distance, clip w the distance.
+                let clip = view.projection[2][2] * -distance + view.projection[3][2];
+                assert!((clip - (z + w * distance)).abs() < 1e-4, "{far:?} {distance}");
+            }
         }
     }
 
@@ -1177,15 +1149,16 @@ mod tests {
     #[test]
     fn constants_take_the_places_of_the_shader() {
         let constants = [ConstantPlace { offset: 16, columns: 3, floats: 6 }, ConstantPlace { offset: 4, columns: 1, floats: 1 }];
-        let (mut pixel, mut vertex) = ([0u8; 48], [0u8; 32]);
-        let mut rows = BlobRows { constants: &constants, pixel: &mut pixel, vertex: &mut vertex };
+        let (mut pixel, mut vertex) = ([0u8; 48], [0u8; 64]);
+        let mut rows = BlobRows { constants: &constants, pixel: &mut pixel, vertex: &mut vertex, feed_rows: 2, registers: &[7, 3] };
         rows.constant(0, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
         rows.constant(1, &[9.0, 8.0]);
         rows.constant(2, &[5.0]);
         rows.vertex(1, &[[1.0, 2.0, 3.0, 4.0]]);
+        rows.register(2, &[[9.0; 4], [6.0; 4], [9.0; 4]]);
         let floats = |bytes: &[u8]| bytes.as_chunks::<4>().0.iter().copied().map(f32::from_le_bytes).collect::<Vec<_>>();
         assert_eq!(floats(&pixel), [0.0, 9.0, 0.0, 0.0, 1.0, 2.0, 3.0, 0.0, 4.0, 5.0, 6.0, 0.0]);
-        assert_eq!(floats(&vertex), [0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(floats(&vertex), [0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 0.0, 0.0, 0.0, 0.0, 6.0, 6.0, 6.0, 6.0]);
     }
 
     #[test]
@@ -1257,6 +1230,8 @@ mod tests {
             return;
         };
         let library = cached(&root);
+        let Some(kit) = blam_sim::tag_files::test_kits::kit(GameId::Halo2) else { return };
+        let sources = TagShaderFiles::new(&kit.tags());
         let roles = [
             Role::FogAtmospheric,
             Role::FogSky,
@@ -1271,16 +1246,17 @@ mod tests {
             Role::BloomComposite,
             Role::ScreenGamma,
         ];
-        assert!(gamma_material(&library).is_ok(), "the gamma pass builds");
+        assert_eq!(gamma_material(&library, &*sources).err(), None, "the gamma pass builds");
         for role in roles {
             let shader = BlobShader::of(&library, role).unwrap_or_else(|why| panic!("{why}"));
             validate(&shader.fragment);
             assert!(Arc::ptr_eq(&shader, &BlobShader::of(&library, role).expect("translated")), "translated once");
         }
-        assert_eq!(Halo2Bloom::materials(&library).map(|passes| passes.len()), Ok(9));
+        assert_eq!(Halo2Bloom::materials(&library, &*sources).map(|passes| passes.len()), Ok(9));
+        let vertex = screen_vertex(&*sources, 1).unwrap_or_else(|why| panic!("{why}"));
         let recipe = BlobRecipe {
             entry: BLOOM_THRESHOLD,
-            vertex: BlobVertex::Screen,
+            vertex: BlobVertex::Screen(&vertex),
             state: BloomStep::Threshold.state(),
             blend_constant: None,
             texture: &|_| depth_digits(),
@@ -1288,6 +1264,35 @@ mod tests {
             values: BloomStep::Copy.values(),
         };
         assert!(H2BlobMaterial::new(&library, Role::BloomThreshold, recipe).is_err());
+    }
+
+    /// The kit's vertex shaders of the passes over the picture translate, stand
+    /// in naga and hand on as many texture coordinates as their name says. The
+    /// control: a shader the kit does not have is an error that names it.
+    #[test]
+    fn the_kits_screen_vertex_shaders_validate() {
+        use blam_shade::hlsl::emit::Stage;
+        use blam_shade::hlsl::naga_check::naga_check;
+
+        let Some(kit) = blam_sim::tag_files::test_kits::kit(GameId::Halo2) else { return };
+        let sources = TagShaderFiles::new(&kit.tags());
+        let check = |shader: &BlobVertexShader| {
+            for rows in [0, 3] {
+                let stage = shader.stage(rows);
+                let text = stage.source().text();
+                naga_check(text, Stage::Vertex).unwrap_or_else(|why| panic!("{why}\n{text}"));
+            }
+            shader.stage(0).source().text().to_string()
+        };
+        for coords in 0..=7 {
+            let shader = screen_vertex(&*sources, coords).unwrap_or_else(|why| panic!("{why}"));
+            let text = check(&shader);
+            assert_eq!(text.matches("= screen_coord(").count(), coords, "screen_{coords}_stage: {text}");
+        }
+        let text = check(&kit_vertex(&*sources, "lens_flare", &CLEAR_FEED).unwrap_or_else(|why| panic!("{why}")));
+        assert!(text.contains("a_COLOR0 = feed_rows[0];") && text.contains("layout(location = 1) out vec4 v_COLOR0;"), "{text}");
+        let missing = kit_vertex(&*sources, "no_such_shader", &CLEAR_FEED).expect_err("no such tag");
+        assert!(missing.contains("no_such_shader"), "{missing}");
     }
 
     /// The bloom layer comes after the sorted transparents, the shields among

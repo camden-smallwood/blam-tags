@@ -311,7 +311,7 @@ impl H4ModelRules {
                 // The builder puts the shader's key in.
                 let takes_ao = matches!(look, Look::Other(Blending::Opaque { .. })) && list == EntryList::Own;
                 let ao = ao.filter(|_| takes_ao);
-                let key = SurfaceKey { shader: None, at: MethodPlace::Tag, place: ObjectPlace { list, prt, uv, ao }.number() };
+                let key = SurfaceKey { shader: None, at: MethodPlace::Tag, place: ObjectPlace { list, prt, uv, ao, moves: part.face_moves }.number() };
                 PartMaterial { key, kind, role }
             })
             .collect()
@@ -320,8 +320,8 @@ impl H4ModelRules {
     fn material_with_ao(cx: &MaterialBuild<'_>, key: &SurfaceKey, lightmap: Option<&ModelAoPiece>) -> Option<MaterialEntry> {
         let shader = keyed_shader(cx, key);
         H4Surface::of(&shader)?;
-        let ObjectPlace { list, prt, uv, ao } = ObjectPlace::from_number(key.place);
-        let entries = halo4::object_entries(ao, uv);
+        let ObjectPlace { list, prt, uv, ao, moves } = ObjectPlace::from_number(key.place);
+        let entries = halo4::object_entries(ao, uv, moves);
         let inputs = match (lightmap, ao) {
             (Some(lightmap), Some(entry)) => model_ao_inputs(cx, lightmap, entry),
             _ => SurfaceInputs::default(),
@@ -330,7 +330,7 @@ impl H4ModelRules {
             let own = || Gen3Material::new(cx, shader, entries, LightKind::Probe, prt, inputs.clone());
             match list {
                 EntryList::Own => own().map(|material| material as Arc<dyn MaterialPasses>),
-                EntryList::Queue => queued_with(cx, shader, entries, halo4::object_shadow_policy(uv), LightKind::Probe, prt, inputs.clone()),
+                EntryList::Queue => queued_with(cx, shader, entries, halo4::object_shadow_policy(uv, moves), LightKind::Probe, prt, inputs.clone()),
                 EntryList::SoftEdge => own().map(soft_edge),
             }
         })
@@ -521,6 +521,8 @@ struct ObjectPlace {
     prt: PrtKind,
     uv: bool,
     ao: Option<Halo4Entry>,
+    /// The mesh is a face that can move, and so has its passes twice.
+    moves: bool,
 }
 
 impl ObjectPlace {
@@ -542,7 +544,7 @@ impl ObjectPlace {
             Some(Halo4Entry::StaticPerVertexAo) => 2,
             _ => 0,
         };
-        list | (prt << 2) | (u32::from(self.uv) << 5) | (ao << 6)
+        list | (prt << 2) | (u32::from(self.uv) << 5) | (ao << 6) | (u32::from(self.moves) << 8)
     }
 
     /// Only [`Self::number`] makes the numbers.
@@ -559,12 +561,12 @@ impl ObjectPlace {
             4 => PrtKind::Ambient,
             _ => PrtKind::None,
         };
-        let ao = match place >> 6 {
+        let ao = match (place >> 6) & 3 {
             1 => Some(Halo4Entry::StaticPerPixelAo),
             2 => Some(Halo4Entry::StaticPerVertexAo),
             _ => None,
         };
-        Self { list, prt, uv: place & (1 << 5) != 0, ao }
+        Self { list, prt, uv: place & (1 << 5) != 0, ao, moves: place & (1 << 8) != 0 }
     }
 }
 
@@ -704,15 +706,15 @@ mod tests {
             let session = stores.session(&tags);
             let cx = stores.build(GameId::Halo4, &tags, &session);
 
-            let place = ObjectPlace { list: EntryList::Queue, prt: PrtKind::None, uv: false, ao: None };
+            let place = ObjectPlace { list: EntryList::Queue, prt: PrtKind::None, uv: false, ao: None, moves: false };
             let key = SurfaceKey { shader: Some(key), at: MethodPlace::Tag, place: place.number() };
             let shader = keyed_shader(&cx, &key);
             let surface = H4Surface::of(&shader).unwrap_or_else(|| panic!("{option}: the document bakes"));
             assert!(surface.shadow_policy() == policy, "{option}");
             assert_eq!(drawn(Look::of(surface), kind), [(EntryList::Queue, kind, PartRole::Drawn)], "{option}: the queue alone");
             let made = |entries| Gen3Material::new(&cx, &shader, entries, LightKind::Probe, PrtKind::None, SurfaceInputs::default()).is_ok();
-            assert!(!made(halo4::object_entries(None, false)), "{option}: no object pass");
-            assert!(!made(halo4::object_shadow_policy(false)), "{option}: no policy pass");
+            assert!(!made(halo4::object_entries(None, false, false)), "{option}: no object pass");
+            assert!(!made(halo4::object_shadow_policy(false, false)), "{option}: no policy pass");
             let entry = H4ModelRules { game: GameId::Halo4 }.material(&cx, &key).unwrap_or_else(|| panic!("{option}: the part keeps its place"));
             let mut passes = 0;
             entry.passes.passes(&mut |_, _, _| passes += 1);
@@ -730,8 +732,10 @@ mod tests {
                     (Some(Halo4Entry::StaticPerPixelAo), true),
                     (Some(Halo4Entry::StaticPerVertexAo), false),
                 ] {
-                    let place = ObjectPlace { list, prt, uv, ao };
-                    assert_eq!(ObjectPlace::from_number(place.number()), place);
+                    for moves in [false, true] {
+                        let place = ObjectPlace { list, prt, uv, ao, moves };
+                        assert_eq!(ObjectPlace::from_number(place.number()), place);
+                    }
                 }
             }
         }

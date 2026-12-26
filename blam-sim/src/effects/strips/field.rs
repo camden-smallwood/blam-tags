@@ -3,9 +3,8 @@
 use blam_tags::math::real_math::BoundingSphere;
 
 use crate::effects::effect_world::CarriedNow;
-use crate::effects::particles::shader::{ParticleCorner, ParticleDraw};
 use crate::effects::strips::contrail::{ContrailRun, RunningContrail};
-use crate::effects::strips::geometry::{beam_bounds, beam_vertices, contrail_bounds, contrail_vertices};
+use crate::effects::strips::geometry::{StripFrame, beam_bounds, beam_frame, contrail_bounds, contrail_frame};
 use crate::effects::strips::load::{OWN_SEEDS, StripDefinition, StripKind, StripState};
 use crate::game::game_clock::{TimeWrap, game_time_input};
 use crate::math::random_math::indexed_seeds;
@@ -105,17 +104,12 @@ impl RunningStrip {
         }
     }
 
-    /// Its triangles, seen from `draw.view`.
-    pub(in crate::effects) fn vertices(
-        &self,
-        strip: &StripDefinition,
-        moment: &StripMoment<'_>,
-        draw: &ParticleDraw<'_>,
-        out: &mut Vec<ParticleCorner>,
-    ) {
+    /// What its vertex shader reads of it now; `lighting` as
+    /// [`contrail_frame`] takes it.
+    pub(in crate::effects) fn frame(&self, strip: &StripDefinition, moment: &StripMoment<'_>, lighting: &[[f32; 4]; 10]) -> Option<StripFrame> {
         match &strip.kind {
-            StripKind::Beam(beam) => beam_vertices(beam, &strip.look, moment, self.seeds, draw, out),
-            StripKind::Contrail(contrail) => contrail_vertices(contrail, &strip.look, &self.contrail, moment, self.seeds, draw, out),
+            StripKind::Beam(beam) => beam_frame(beam, &strip.look, moment, self.seeds),
+            StripKind::Contrail(contrail) => contrail_frame(contrail, &strip.look, &self.contrail, moment, self.seeds, lighting),
         }
     }
 }

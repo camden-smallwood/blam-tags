@@ -4,7 +4,8 @@
 //! [`gen3_entries`](crate::render_methods::gen3_entries)'. Halo CE's are in
 //! [`decals_halo1`](crate::effects::decals_halo1), Halo 2's in
 //! [`decals_halo2`](crate::effects::decals_halo2), the rules of Halo 4 in
-//! [`decals_halo4`](crate::effects::decals_halo4).
+//! [`decals_halo4`](crate::effects::decals_halo4). The decals Halo: Reach's
+//! effects leave are in [`decals_reach`](crate::effects::decals_reach).
 //!
 //! - **Order.** Decals blend over each other, so their order shows. The game
 //!   walks the BSPs, the clusters of each, a cluster's decals as the scenario
@@ -36,7 +37,7 @@ use blam_sim::render_methods::render_method_forms::MethodPlace;
 use blam_sim::render_methods::surface_shader::{SurfaceShader, embedded_shader};
 use blam_sim::scenario::scenario_zone_state::LoadedLevel;
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
-use blam_sim::structures::structure_runtime_decals::{DecalMesh, DecalPass, DecalSystemDefinition, DecalVertex, PlacedDecals};
+use blam_sim::structures::structure_runtime_decals::{DecalMesh, DecalPass, DecalSprite, DecalSystemDefinition, DecalVertex, PlacedDecals};
 use blam_sim::visibility::visibility_collection::{DistanceFade, FadeRange};
 use blam_tags::TagKey;
 use blam_tags::math::matrix_math::{IDENTITY_TRANSFORM, transform_point, transform_vector};
@@ -45,6 +46,7 @@ use blam_tags::render_geometry::{
     GeometryMeshFlags, GeometryParams, LevelVertexLayout, MeshFault, MeshLighting, MeshPlan, MeshReader, MeshVertexType, MeshWriter, RenderGeometry,
     IndexRange, TexcoordRounding, VertexIn, VertexRange, build_render_geometry,
 };
+use blam_tags_definitions::runtime::TagReference;
 
 use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
 use crate::render::render_frame_ids::{StageId, TargetId};
@@ -226,12 +228,15 @@ pub(super) fn embedded_decal(
 }
 
 /// The decal system and index, plus its optional sprite image.
-type DecalKey = (u16, u16, Option<u32>);
+pub(super) type DecalKey = (u16, u16, Option<u32>);
 
-fn decal_key(mesh: &DecalMesh) -> DecalKey {
-    let image = (mesh.sprite.right > mesh.sprite.left && mesh.sprite.bottom > mesh.sprite.top)
-        .then(|| u32::try_from(mesh.sprite.bitmap_index).ok()).flatten();
-    (mesh.system, mesh.decal, image)
+pub(super) fn decal_key(mesh: &DecalMesh) -> DecalKey {
+    (mesh.system, mesh.decal, sprite_image(&mesh.sprite))
+}
+
+/// The image a sprite lies in. `None`: the sprite has no size.
+pub(super) fn sprite_image(sprite: &DecalSprite) -> Option<u32> {
+    (sprite.right > sprite.left && sprite.bottom > sprite.top).then(|| u32::try_from(sprite.bitmap_index).ok()).flatten()
 }
 
 // ------------------------------------------------------------------- layer
@@ -259,7 +264,14 @@ struct LaidDecal {
 
 impl<R: DecalRules> DecalLayer<R> {
     pub fn build(cx: &LoadCx<'_>, sink: &mut SceneSink, rules: R, placed: &PlacedDecals) -> Result<Self, LoadError> {
-        let materials = decal_materials(cx, sink, &rules, placed)?;
+        // In the order they first appear, so that the numbers do not depend on
+        // which worker is done first.
+        let mut asked = HashSet::new();
+        let wanted: Vec<_> = placed.meshes.iter().map(decal_key).filter(|&key| asked.insert(key)).collect();
+        let materials = decal_materials(cx, sink, &rules, &wanted, |system| {
+            let (tag, definition) = placed.systems.get(usize::from(system))?;
+            Some((tag, definition.as_deref()?))
+        })?;
         let meshes: Vec<PlacedMesh<'_>> = placed
             .meshes
             .iter()
@@ -397,53 +409,69 @@ impl<R: DecalRules> DecalLayer<R> {
 
     pub(super) fn push<G: FrameGame>(&self, cx: &FrameContext<'_>, vision: f32, out: &mut StageList<G>, slot: fn(DecalStage) -> G::Slot) {
         let drawn = self.drawn(&cx.visible.set, vision);
-        let stages = self.rules.stages();
-        let visible = |decals| Arc::new(StageView { view: cx.input.view, visible: Some(VisibleSet::new(decals, Vec::new())), viewport: None });
-        if stages.contains(&DecalStage::Bump) {
-            // Both early passes bind the same targets. Complete each relief
-            // decal before the next placed decal can change its inputs.
-            let mut albedo = Vec::new();
-            for (id, fade) in drawn.iter().copied() {
-                let Some(decal) = self.decal(id) else { continue };
-                if decal.tags.intersects(DecalStage::Albedo.tag()) {
-                    albedo.push((id, fade));
-                }
-                if decal.tags.intersects(DecalStage::Bump.tag()) {
-                    out.push(slot(DecalStage::Albedo), self.stage(DecalStage::Albedo, visible(std::mem::take(&mut albedo))));
-                    out.push(slot(DecalStage::Albedo), self.stage(DecalStage::Bump, visible(vec![(id, fade)])));
-                }
+        let drawn: Vec<_> = drawn.into_iter().filter_map(|(id, fade)| Some((id, fade, self.decal(id)?.tags))).collect();
+        push_decals(&self.rules, cx, &drawn, self.overrides.as_ref(), out, slot);
+    }
+}
+
+/// One pass over the decals of `view`. Depth is tested and not written; the
+/// reference of the stencil test is the materials'.
+fn decal_stage<R: DecalRules>(rules: &R, stage: DecalStage, view: Arc<StageView>, overrides: Option<&Arc<DrawOverrides>>) -> StageDesc {
+    StageDesc {
+        targets: TargetSet { color: rules.targets(stage), depth: Some(TargetRef::Depth), inputs: Vec::new() },
+        view: Some(view),
+        ..StageDesc::draw(
+            stage.id(),
+            DrawStage {
+                select: Select { tags: stage.tag(), pass: PassFilter::All },
+                entry: stage.entry(),
+                order: DrawOrder::AsListed,
+                overrides: overrides.cloned(),
+                ..DrawStage::default()
+            },
+        )
+    }
+}
+
+/// The stages of `drawn`, each a slot, its fade and its tags, in drawing order
+/// and no slot twice.
+pub(super) fn push_decals<R: DecalRules, G: FrameGame>(
+    rules: &R,
+    cx: &FrameContext<'_>,
+    drawn: &[(u32, f32, DrawableTags)],
+    overrides: Option<&Arc<DrawOverrides>>,
+    out: &mut StageList<G>,
+    slot: fn(DecalStage) -> G::Slot,
+) {
+    let stages = rules.stages();
+    let stage_of = |stage: DecalStage, decals: Vec<(u32, f32)>| {
+        let view = StageView { view: cx.input.view, visible: Some(VisibleSet::new(decals, Vec::new())), viewport: None };
+        decal_stage(rules, stage, Arc::new(view), overrides)
+    };
+    if stages.contains(&DecalStage::Bump) {
+        // Both early passes bind the same targets. Complete each relief
+        // decal before the next placed decal can change its inputs.
+        let mut albedo = Vec::new();
+        for &(id, fade, tags) in drawn {
+            if tags.intersects(DecalStage::Albedo.tag()) {
+                albedo.push((id, fade));
             }
-            if !albedo.is_empty() {
-                out.push(slot(DecalStage::Albedo), self.stage(DecalStage::Albedo, visible(albedo)));
+            if tags.intersects(DecalStage::Bump.tag()) {
+                out.push(slot(DecalStage::Albedo), stage_of(DecalStage::Albedo, std::mem::take(&mut albedo)));
+                out.push(slot(DecalStage::Albedo), stage_of(DecalStage::Bump, vec![(id, fade)]));
             }
         }
-        for &stage in stages {
-            if stage == DecalStage::Bump || (stage == DecalStage::Albedo && stages.contains(&DecalStage::Bump)) {
-                continue;
-            }
-            let selected: Vec<_> = drawn.iter().copied().filter(|&(id, _)| self.decal(id).is_some_and(|decal| decal.tags.intersects(stage.tag()))).collect();
-            if !selected.is_empty() {
-                out.push(slot(stage), self.stage(stage, visible(selected)));
-            }
+        if !albedo.is_empty() {
+            out.push(slot(DecalStage::Albedo), stage_of(DecalStage::Albedo, albedo));
         }
     }
-
-    /// Depth is tested and not written; the reference of the stencil test is the
-    /// materials'.
-    fn stage(&self, stage: DecalStage, view: Arc<StageView>) -> StageDesc {
-        StageDesc {
-            targets: TargetSet { color: self.rules.targets(stage), depth: Some(TargetRef::Depth), inputs: Vec::new() },
-            view: Some(view),
-            ..StageDesc::draw(
-                stage.id(),
-                DrawStage {
-                    select: Select { tags: stage.tag(), pass: PassFilter::All },
-                    entry: stage.entry(),
-                    order: DrawOrder::AsListed,
-                    overrides: self.overrides.clone(),
-                    ..DrawStage::default()
-                },
-            )
+    for &stage in stages {
+        if stage == DecalStage::Bump || (stage == DecalStage::Albedo && stages.contains(&DecalStage::Bump)) {
+            continue;
+        }
+        let selected: Vec<_> = drawn.iter().filter(|(_, _, tags)| tags.intersects(stage.tag())).map(|&(id, fade, _)| (id, fade)).collect();
+        if !selected.is_empty() {
+            out.push(slot(stage), stage_of(stage, selected));
         }
     }
 }
@@ -480,7 +508,7 @@ fn halo3_slot(stage: DecalStage) -> Halo3Slot {
     }
 }
 
-fn reach_slot(stage: DecalStage) -> ReachSlot {
+pub(super) fn reach_slot(stage: DecalStage) -> ReachSlot {
     match stage {
         DecalStage::Albedo => ReachSlot::DecalsAlbedo,
         DecalStage::Bump => ReachSlot::DecalsBump,
@@ -515,13 +543,13 @@ impl FrameFeature<ReachGame> for DecalLayer<ReachDecalRules> {
 
 /// A material and the stages it has a pass for.
 #[derive(Debug, Clone, Copy)]
-struct DecalMaterial {
-    id: MaterialId,
-    stages: DecalPasses,
+pub(super) struct DecalMaterial {
+    pub(super) id: MaterialId,
+    pub(super) stages: DecalPasses,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct DecalPasses {
+pub(super) struct DecalPasses {
     albedo: bool,
     bump: bool,
     lit: bool,
@@ -534,28 +562,26 @@ impl DecalPasses {
     }
 }
 
-/// One material for each placed decal and sprite image of a system.
-fn decal_materials<R: DecalRules>(
+/// The materials of `wanted`, no key twice, whose systems `system` knows.
+pub(super) fn decal_materials<'a, R: DecalRules>(
     cx: &LoadCx<'_>,
     sink: &mut SceneSink,
     rules: &R,
-    placed: &PlacedDecals,
+    wanted: &[DecalKey],
+    system_of: impl Fn(u16) -> Option<(&'a TagReference, &'a DecalSystemDefinition)> + Sync,
 ) -> Result<HashMap<DecalKey, DecalMaterial>, LoadError> {
-    if placed.meshes.is_empty() {
+    if wanted.is_empty() {
         return Ok(HashMap::new());
     }
     let build = cx.materials()?;
-    // In the order they first appear, so that the numbers do not depend on
-    // which worker is done first.
-    let mut asked = HashSet::new();
-    let wanted: Vec<_> = placed.meshes.iter().map(decal_key).filter(|&key| asked.insert(key)).collect();
-    let made = cx.map(&wanted, |&(system, decal, image)| {
-        let Some((tag, Some(definition))) = placed.systems.get(usize::from(system)) else { return Ok(None) };
+    let made = cx.map(wanted, |&(system, decal, image)| {
+        let Some((tag, definition)) = system_of(system) else { return Ok(None) };
         let Some(key) = cx.tags.noted(cx.tags.key(tag)) else { return Ok(None) };
         Ok(guarded_material(build.tags, Some(&key), || rules.material(build, &key, definition, decal, image)))
     })?;
     Ok(wanted
-        .into_iter()
+        .iter()
+        .copied()
         .zip(made)
         .filter_map(|(key, entry)| {
             let entry = entry?;
@@ -567,7 +593,7 @@ fn decal_materials<R: DecalRules>(
 
 /// The stages a decal draws in: before the lights or over them as its
 /// definition says, or where its material has a pass at all. `None`: nowhere.
-fn decal_tags(pass: DecalPass, has: DecalPasses) -> Option<DrawableTags> {
+pub(super) fn decal_tags(pass: DecalPass, has: DecalPasses) -> Option<DrawableTags> {
     let early = if has.bump { DrawableTags::DECAL.union(DrawableTags::DECAL_BUMP) } else { DrawableTags::DECAL };
     match pass {
         DecalPass::PostStaticLighting if has.lit => Some(DrawableTags::DECAL_LIT),
@@ -577,14 +603,14 @@ fn decal_tags(pass: DecalPass, has: DecalPasses) -> Option<DrawableTags> {
 }
 
 /// `distance fade range` around the point the decal hit.
-fn distance_fade(system: &DecalSystemDefinition, center: [f32; 3]) -> FadeRange {
+pub(super) fn distance_fade(system: &DecalSystemDefinition, center: [f32; 3]) -> FadeRange {
     let (begin, end) = system.distance_fade_range;
     // The two are kept apart as the definition's own step keeps them.
     FadeRange { distance: Some(DistanceFade::LinearFrom { center, begin, disappear: end.max(begin + 0.0001) }), ..FadeRange::default() }
 }
 
 /// `sprite` of a rectangle `[left, top, right, bottom]`: corner and size.
-fn sprite_constant([left, top, right, bottom]: [f32; 4]) -> Option<[f32; 4]> {
+pub(super) fn sprite_constant([left, top, right, bottom]: [f32; 4]) -> Option<[f32; 4]> {
     let sprite = [left, top, right - left, bottom - top];
     // A rectangle without a size is that of a map without sprites.
     (sprite[2] != 0.0 && sprite[3] != 0.0 && sprite != [0.0, 0.0, 1.0, 1.0]).then_some(sprite)
@@ -592,27 +618,27 @@ fn sprite_constant([left, top, right, bottom]: [f32; 4]) -> Option<[f32; 4]> {
 
 /// Where the instance stands that a piece lies on. `None`: the piece lies on a
 /// cluster, whose space is the world.
-fn piece_transform(level: &LoadedLevel, mesh: &DecalMesh) -> Option<[f32; 12]> {
+pub(super) fn piece_transform(level: &LoadedLevel, mesh: &DecalMesh) -> Option<[f32; 12]> {
     let instance = usize::from(mesh.instance?);
     Some(transform_of(&level.bsp(mesh.cluster.bsp)?.structure.instances.get(instance)?.transform))
 }
 
-struct PlacedMesh<'a> {
+pub(super) struct PlacedMesh<'a> {
     /// In [`PlacedDecals::meshes`].
-    number: usize,
-    vertices: &'a [DecalVertex],
-    indices: &'a [u16],
-    transform: [f32; 12],
-    tags: DrawableTags,
-    material: MaterialId,
+    pub(super) number: usize,
+    pub(super) vertices: &'a [DecalVertex],
+    pub(super) indices: &'a [u16],
+    pub(super) transform: [f32; 12],
+    pub(super) tags: DrawableTags,
+    pub(super) material: MaterialId,
 }
 
 /// The pieces as the packer of all level meshes reads them: they share its
 /// buffers, a few for the whole level.
-struct DecalMeshes<'a> {
-    meshes: &'a [PlacedMesh<'a>],
-    layout: LevelVertexLayout,
-    triangles: &'a (dyn Fn(&[u16]) -> Vec<u32> + Sync),
+pub(super) struct DecalMeshes<'a> {
+    pub(super) meshes: &'a [PlacedMesh<'a>],
+    pub(super) layout: LevelVertexLayout,
+    pub(super) triangles: &'a (dyn Fn(&[u16]) -> Vec<u32> + Sync),
 }
 
 impl MeshReader for DecalMeshes<'_> {
@@ -671,7 +697,7 @@ fn turned(transform: &[f32; 12], direction: [f32; 3]) -> [f32; 3] {
 }
 
 /// Mesh `at` of `geometry` as one part. `None`: it has no triangle.
-fn mesh_desc(geometry: &RenderGeometry, at: usize, material: MaterialId) -> Option<MeshDesc> {
+pub(super) fn mesh_desc(geometry: &RenderGeometry, at: usize, material: MaterialId) -> Option<MeshDesc> {
     let mesh = geometry.mesh(at)?;
     let piece = mesh.pieces.first().filter(|piece| piece.indices.count > 0)?;
     let [min, max] = mesh.bounds;
@@ -788,7 +814,7 @@ mod tests {
             (DecalStage::Bump, StageId::DecalsBump, DrawableTags::DECAL_BUMP, DECAL_BUMP_ENTRY),
             (DecalStage::Lit, StageId::DecalsLit, DrawableTags::DECAL_LIT, DECAL_LIT_ENTRY),
         ] {
-            let desc = layer.stage(stage, Arc::clone(&view));
+            let desc = decal_stage(&layer.rules, stage, Arc::clone(&view), layer.overrides.as_ref());
             assert_eq!(desc.id, id);
             assert_eq!(desc.targets.color, Halo3DecalRules { odst: false }.targets(stage), "{stage:?}");
             assert_eq!(desc.targets.depth, Some(TargetRef::Depth));

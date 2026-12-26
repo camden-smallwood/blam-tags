@@ -251,7 +251,8 @@ pub(crate) fn rerender_with_casters<G: FeatureGame>(
             depth_read_only: true,
             scissor: Some(light.scissor),
             view: Some(Arc::new(StageView { view: cx.input.view, visible: Some(visible), viewport: None })),
-            reads: map.iter().map(|&map| (map, Read::Material)).collect(),
+            // Some materials take their color and normal from the surface pass.
+            reads: map.into_iter().chain([TargetRef::Frame(TargetId::Albedo), TargetRef::Frame(TargetId::Normal)]).map(|target| (target, Read::Material)).collect(),
             ..StageDesc::draw(StageId::RerenderLight, DrawStage {
                 entry: rules.entry,
                 select: Select { tags: DrawableTags::ALL, pass: PassFilter::All },

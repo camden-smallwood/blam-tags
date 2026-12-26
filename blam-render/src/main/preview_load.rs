@@ -46,6 +46,7 @@ use blam_sim::sky_atm::atmosphere::AttachmentKind;
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
 use blam_sim::tag_files::object_load::{ObjectLoadSettings, load_held, load_object, with_foreign_model};
 use blam_sim::tag_files::{LoadedTag, TagKit, Tags};
+use blam_sim::visibility::visibility_doors_level::always_active_roots;
 use blam_tags::game::GameId;
 use blam_tags::math::real_math::Aabb;
 use blam_tags::tag_file_backends::TagSource;
@@ -562,6 +563,8 @@ impl Job {
                     .and_then(|effect| tags.noted(tags.runtime::<ScreenEffectDefinition>(effect, &())));
                 effects.set_global_screen(global);
                 effects.set_throttles(&level.throttles);
+                effects.started.set_always_active(always_active_roots(&level.level, level.doors.as_deref(), objects));
+                effects.started.set_portals(Arc::clone(&level.level.portals));
                 Ok(Things { states, carried: Arc::new(carried), effects })
             }
             Subject::Object(object) => {
@@ -683,7 +686,7 @@ impl Job {
             complete,
             reads: self.tags.finish(),
             steps: std::mem::take(&mut self.steps.done),
-            notes: self.tags.report().notes(),
+            notes: self.tags.one_note_a_file(self.tags.report().notes()),
         }
     }
 }

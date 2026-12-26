@@ -52,7 +52,7 @@ impl StageReads {
     pub fn of(stage: &ShaderStage) -> Self {
         let mut reads = match stage.source() {
             StageSource::Wgsl(text) => wgsl_reads(&words(text), stage.entry()),
-            StageSource::Glsl { source, .. } => glsl_reads(&words(source)),
+            StageSource::Glsl { source, .. } | StageSource::Compute(source) => glsl_reads(&words(source)),
         };
         reads.sort_by_key(|(group, binding, _)| (*group, *binding));
         reads.dedup_by_key(|(group, binding, _)| (*group, *binding));

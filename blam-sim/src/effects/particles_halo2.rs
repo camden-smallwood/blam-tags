@@ -8,30 +8,21 @@ use blam_tags::{TagFile, TagStruct};
 use blam_tags_definitions::runtime::TagReference;
 
 use crate::effects::particles::look::{Halo2Look, read_particle_mesh, unallocated_properties};
-use crate::effects::particles::shader::clamped_plate;
 use crate::effects::particles::{
-    AlbedoConstants, Billboard, EmissionShape, Emitter, MOST_FRAMES, ParticleAlbedo, ParticleAxis,
+    Billboard, EmissionShape, Emitter, MOST_FRAMES, ParticleAxis,
     ParticleController, ParticleLook, ParticleMovements, ParticleProperty, ParticleTrigger, ParticleUpdate,
     SeedRule, SpriteShader, allocate_seeds, plate_aspect, sprite_corner, sprite_frame,
 };
 use crate::render_methods::material_resolve::slots::TextureSlot;
-use crate::render_methods::render_method_forms::BitmapUse;
 use crate::render_methods::surface_shader::{SurfaceShader, surface_shader};
 use crate::render::render_blend_dx9::{Dx9Blend, Dx9BlendEquation, Dx9BlendFactor};
 use crate::render_methods::render_method_definitions_halo2::H2ShaderTemplate;
 use crate::render_methods::render_method_definitions_halo2::passes::H2ShaderPass;
 use crate::render_methods::render_method_definitions_halo2::{
-    ComponentMask, Dx9ParameterValue, Dx9Pass, Halo2Shader, RegisterBank, particle_shader_halo2,
+    ComponentMask, Dx9ParameterValue, Dx9Pass, Halo2Shader, particle_model_shader_halo2, particle_shader_halo2,
 };
-use crate::render::parameter_animation::{AnimationOwner, Dx9AnimatedRow, Dx9Animation, Dx9RowForm, animated_vector};
-use crate::render::render_globals_dx9::DX9_TEXTURE_ROWS;
+use crate::render::parameter_animation::Dx9RowForm;
 use crate::render::render_layers_dx9::Dx9Layer;
-use crate::render_methods::material_rules::ConstantPrecision;
-use crate::bitmaps::bitmap_images::{LodBias, Sampler};
-use crate::render_methods::render_method_forms::MethodBitmap;
-use crate::render_methods::render_state_dx9::Dx9Address;
-use blam_shade::interface::TextureKind;
-use blam_tags::render_method::{BitmapAddressMode, BitmapFilterMode};
 use blam_tags::TagKey;
 use crate::tag_files::{Tags, runtime_tag::BuildContext};
 
@@ -79,31 +70,34 @@ pub fn read_h2_frames(
     (frames, sprite_corner(rect, center, [0.0; 2], plate_aspect(plate)))
 }
 
-/// `effect_shader_*`'s pixel stage, and whether it is alpha-tested, by the
-/// template that names the pass, by name alone: the distortion one lives
-/// under `particle\` too. The blend is the pass's own ([`h2_template_blend`]).
-/// `particle_alpha_test`'s pass (`particle_alphatest`) combines as the glass
-/// one does. `particle_plasma`'s pass combines two noise maps and three
-/// colors ([`H2PlasmaLook`]).
-pub fn h2_particle_pass(template: &str) -> Option<(ParticleAlbedo, bool)> {
-    use ParticleAlbedo::{BrightTint, Diffuse, FrameDistortion, H2Plasma, MultiplyAdd};
-    Some(
-        match template.rsplit(['\\', '/']).next().unwrap_or_default() {
-            "particle_additive" | "particle_alpha_blend" => (Diffuse, false),
-            "particle_additive_tint" | "particle_alpha_blend_tint" => (BrightTint, false),
-            "particle_alpha_multiply_add" => (MultiplyAdd, false),
-            // Its alpha test passes anything above nothing, which the albedo does.
-            "particle_alpha_blend_distortion" => (FrameDistortion, false),
-            "particle_alpha_test_no_lighting_fixed_for_glass" | "particle_alpha_test" => (Diffuse, true),
-            "particle_plasma" => (H2Plasma, false),
-            _ => return None,
-        },
-    )
+/// What a sprite's template asks for besides its pass, which draws it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum H2SpriteKind {
+    Plain,
+    AlphaTested,
+    /// The frame read where its bump map pushes.
+    Distortion,
+    /// `particle_plasma`: two noise maps read at the quad's corner, no sprite.
+    Plasma,
+}
+
+/// The kind of the template `template`, by name alone: the distortion one lives
+/// under `particle\` too. None for a template that is no sprite's.
+fn h2_sprite_kind(template: &str) -> Option<H2SpriteKind> {
+    Some(match template.rsplit(['\\', '/']).next().unwrap_or_default() {
+        "particle_additive" | "particle_alpha_blend" | "particle_additive_tint" | "particle_alpha_blend_tint" | "particle_alpha_multiply_add" => {
+            H2SpriteKind::Plain
+        }
+        "particle_alpha_blend_distortion" => H2SpriteKind::Distortion,
+        "particle_alpha_test_no_lighting_fixed_for_glass" | "particle_alpha_test" => H2SpriteKind::AlphaTested,
+        "particle_plasma" => H2SpriteKind::Plasma,
+        _ => return None,
+    })
 }
 
 /// The blend of a template's first pass, as its `shader_pass` stores it in
 /// `alpha-blend` of its first implementation (the sprite's).
-pub fn h2_template_blend(tags: &Tags, template: &H2ShaderTemplate) -> Option<AlphaBlendMode> {
+fn h2_template_blend(tags: &Tags, template: &H2ShaderTemplate) -> Option<AlphaBlendMode> {
     let pass = template.levels.first()?.passes.iter().map(|(_, pass)| pass).find(|pass| !pass.path.is_empty())?;
     let pass = tags.noted(tags.runtime::<H2ShaderPass>(pass, &()))?;
     h2_pass_blend(pass.implementations.first()?.blend)
@@ -111,7 +105,7 @@ pub fn h2_template_blend(tags: &Tags, template: &H2ShaderTemplate) -> Option<Alp
 
 /// A Halo 2 pass's blend as the sprite shader's mode; `None` for one it has
 /// no mode for.
-pub fn h2_pass_blend(blend: Option<Dx9Blend>) -> Option<AlphaBlendMode> {
+fn h2_pass_blend(blend: Option<Dx9Blend>) -> Option<AlphaBlendMode> {
     use Dx9BlendFactor::{DstAlpha, DstColor, One, OneMinusSrcAlpha, SrcAlpha, Zero};
     let Some(blend) = blend else { return Some(AlphaBlendMode::Opaque) };
     if blend.equation != Dx9BlendEquation::Add {
@@ -130,89 +124,7 @@ pub fn h2_pass_blend(blend: Option<Dx9Blend>) -> Option<AlphaBlendMode> {
 
 /// The pass of Halo 2's `transparent\particle_plasma` template, which sprite
 /// particles and particle models draw with.
-pub const H2_PLASMA_PASS: &str = r"shaders\shader_passes\transparent\particle_plasma";
-
-/// The colors `particle_plasma`'s pixel shader reads, in its order: pixel
-/// constants c2, c3 and c4 (`#const C2.rgb= $color_medium` and on, in the
-/// kit's `shaders_shader_passes_transparent_particle_plasma_0.psh` and
-/// `_1.psh`).
-pub const H2_PLASMA_COLORS: [&str; 3] = ["color_medium", "color_wide", "color_sharp"];
-
-/// What `particle_plasma`'s pass reads past the particle's own color, as one
-/// shader or `.particle` gives it. Its two texture stages are `noise_map_a`
-/// and `noise_map_b` (in [`SpriteShader::maps`]' first and fourth places),
-/// each read where its row of the vertex stage puts the quad's corner (the
-/// sprite's `particle_plasma` vertex shader) or the model's texture
-/// coordinate (`particle_model`): `T = uv · row.xy + row.zw`, rows `Cn 0` and
-/// `Cn 1` (c18, c19).
-#[derive(Debug, Clone, PartialEq)]
-pub struct H2PlasmaLook {
-    /// [`H2_PLASMA_COLORS`] at rest, as the pixel stage reads them.
-    pub colors: [[f32; 3]; 3],
-    /// What the shader animates of each color.
-    pub color_animations: [Vec<Dx9Animation>; 3],
-    /// The pass's vertex rows at rest; the first two are the noise maps'.
-    pub rows: [[f32; 4]; DX9_TEXTURE_ROWS],
-    pub animated_rows: Vec<Dx9AnimatedRow>,
-    /// A particle model's: the pass's second implementation
-    /// (`particle_plasma_1.psh`), whose mask takes the particle's alpha
-    /// (`T1a= T1b*D0a`) and which writes no alpha (`SRCALPHA= 0`). A sprite
-    /// draws the first, which writes the particle's alpha (`SRCALPHA= D1a`).
-    /// MCC Sapien's particle model draw (0x646090) takes the postprocess's
-    /// implementation 1 (0x6461E6) and its vertex shader; the sprite draw's
-    /// 0xA974A0 takes implementation 0 (0xA975F1).
-    pub model: bool,
-}
-
-impl H2PlasmaLook {
-    /// From the pass the shader resolved, as the pass submit fills its
-    /// constants: the pixel colors cut to bytes unless animated
-    /// ([`ConstantPrecision::Unorm8`]); the `Cn` rows by their maps' tiling and
-    /// their transform animations, from `[1, 1, 0, 0]`.
-    pub fn of(pass: &Dx9Pass, model: bool) -> Self {
-        let value = |name: &str| pass.parameters.iter().find(|(parameter, _)| parameter == name).map(|(_, value)| value);
-        let animations = |name: &str| pass.animations.get(name).cloned().unwrap_or_default();
-        let color_animations = H2_PLASMA_COLORS.map(|name| animations(name).into_iter().filter(|one| !one.is_transform()).collect::<Vec<_>>());
-        let colors = std::array::from_fn(|at| {
-            let [red, green, blue] = match value(H2_PLASMA_COLORS[at]) {
-                Some(Dx9ParameterValue::Color(color)) => *color,
-                Some(Dx9ParameterValue::Value(number)) => [*number; 3],
-                Some(Dx9ParameterValue::Bitmap(_) | Dx9ParameterValue::Extern(_) | Dx9ParameterValue::Missing) | None => [0.0; 3],
-            };
-            let [red, green, blue, _] = ConstantPrecision::Unorm8.pixel_constant([red, green, blue, 1.0], !color_animations[at].is_empty());
-            [red, green, blue]
-        });
-        let mut rows = [[1.0, 1.0, 0.0, 0.0]; DX9_TEXTURE_ROWS];
-        let mut animated_rows = Vec::new();
-        for constant in pass.vertex_constants.iter().filter(|constant| constant.bank == RegisterBank::Cn) {
-            let Some(row) = usize::try_from(constant.register).ok().and_then(|at| rows.get_mut(at)) else { continue };
-            let [x, y] = pass.scale(&constant.parameter);
-            let Some(form) = h2_scale_row(row, constant.components, [x, y]) else { continue };
-            let moves: Vec<_> = animations(&constant.parameter).into_iter().filter(Dx9Animation::is_transform).collect();
-            if !moves.is_empty() {
-                animated_rows.push(Dx9AnimatedRow { register: usize::try_from(constant.register).unwrap_or(0), form, scale: [x, y, x], animations: moves });
-            }
-        }
-        Self { colors, color_animations, rows, animated_rows, model }
-    }
-
-    /// The three colors and the noise maps' two rows at `time`, for a draw no
-    /// object stands behind (as an effect's: Halo 2's beams are drawn so).
-    pub fn at(&self, time: f64, owner: AnimationOwner<'_>) -> ([[f32; 3]; 3], [[f32; 4]; 2]) {
-        let colors = std::array::from_fn(|at| match animated_vector(&self.color_animations[at], time, owner) {
-            Some(animated) => {
-                let [red, green, blue, _] = ConstantPrecision::Unorm8.pixel_constant(animated, true);
-                [red, green, blue]
-            }
-            None => self.colors[at],
-        });
-        let mut rows = self.rows;
-        for row in &self.animated_rows {
-            row.apply(&mut rows, time, owner);
-        }
-        (colors, [rows[0], rows[1]])
-    }
-}
+const H2_PLASMA_PASS: &str = r"shaders\shader_passes\transparent\particle_plasma";
 
 /// A `Cn` row filled from a bitmap parameter's tiling in the form its
 /// `component mask` names, as the pass submit fills it; `None` for a mask that
@@ -255,47 +167,25 @@ pub fn h2_scale_row(row: &mut [f32; 4], components: ComponentMask, [x, y]: [f32;
 /// bytes; `particle_plasma`'s vertex shader reads no texture coordinate (its
 /// noise maps are read at the quad's corner through c18 and c19), so its
 /// noise is never mirrored.
-pub fn h2_random_mirror(flagged: bool, albedo: ParticleAlbedo) -> bool {
-    flagged && albedo != ParticleAlbedo::H2Plasma
+fn h2_random_mirror(flagged: bool, kind: H2SpriteKind) -> bool {
+    flagged && kind != H2SpriteKind::Plasma
 }
 
 /// The `particle_plasma` pass a shader draws in its transparent layer, at the
 /// first level.
-pub fn h2_plasma_pass(shader: &Halo2Shader) -> Option<&Dx9Pass> {
+fn h2_plasma_pass(shader: &Halo2Shader) -> Option<&Dx9Pass> {
     let level = shader.levels.first()?;
     level.layers[Dx9Layer::Transparent as usize].iter().find(|pass| pass.path.eq_ignore_ascii_case(H2_PLASMA_PASS))
 }
 
-/// The bitmap of texture stage `stage` of `pass`, sampled as the stage says,
-/// with the game's empty map for a stage that names none.
-fn h2_stage_map(tags: &Tags, pass: &Dx9Pass, stage: usize) -> Option<(MethodBitmap, Option<TagKey>)> {
-    let texture = pass.textures.get(stage)?;
-    let path = match &texture.value {
-        Dx9ParameterValue::Bitmap(path) => path.as_str(),
-        Dx9ParameterValue::Value(_) | Dx9ParameterValue::Color(_) | Dx9ParameterValue::Extern(_) | Dx9ParameterValue::Missing => "",
+/// The bitmap of the first texture stage of `pass`, where the kit has it.
+fn h2_first_bitmap(tags: &Tags, pass: &Dx9Pass) -> Option<TagKey> {
+    let path = match &pass.textures.first()?.value {
+        Dx9ParameterValue::Bitmap(path) if !path.is_empty() => path.as_str(),
+        Dx9ParameterValue::Bitmap(_) | Dx9ParameterValue::Value(_) | Dx9ParameterValue::Color(_) | Dx9ParameterValue::Extern(_)
+        | Dx9ParameterValue::Missing => return None,
     };
-    let key = (!path.is_empty()).then(|| tags.key((b"bitm", path)).ok()).flatten();
-    let bitmap = match &key {
-        Some(key) if tags.exists(key) => BitmapUse::Tag(key.clone()),
-        Some(key) => BitmapUse::Missing(key.clone()),
-        None => tags.rules().materials.empty.of(TextureKind::D2, tags),
-    };
-    let address = texture.sampler.as_ref().map(|sampler| sampler.address).or(texture.address).unwrap_or([Dx9Address::Wrap; 3]);
-    let mode = |address: Dx9Address| match address {
-        Dx9Address::Wrap => BitmapAddressMode::Wrap,
-        Dx9Address::Mirror => BitmapAddressMode::Mirror,
-        Dx9Address::Clamp => BitmapAddressMode::Clamp,
-    };
-    let sampler = Sampler { address: [mode(address[0]), mode(address[1])], address_w: mode(address[2]), filter: BitmapFilterMode::Bilinear, mips: [None; 2] };
-    Some((MethodBitmap { bitmap, image: 0, sampler, lod_bias: LodBias::NONE }, key.filter(|key| tags.exists(key))))
-}
-
-/// `maps` and the plasma of a sprite shader drawn with `particle_plasma`'s
-/// `pass`: the noise maps first and fourth, as the plasma albedo reads them.
-fn h2_plasma_maps(tags: &Tags, pass: &Dx9Pass, model: bool) -> ([Option<MethodBitmap>; 4], Arc<H2PlasmaLook>) {
-    let noise_a = h2_stage_map(tags, pass, 0).map(|(map, _)| map);
-    let noise_b = h2_stage_map(tags, pass, 1).map(|(map, _)| map);
-    ([noise_a, None, None, noise_b], Arc::new(H2PlasmaLook::of(pass, model)))
+    tags.key((b"bitm", path)).ok().filter(|key| tags.exists(key))
 }
 
 /// A Halo 2 system's look and emitters, for the particle reader's table.
@@ -330,7 +220,7 @@ pub(crate) fn read_h2_look(cx: &BuildContext<'_>, tag: &TagFile) -> Option<Parti
         return read_h2_model(cx, tag, carried_systems);
     }
     let template = root.read_tag_ref_path("shader template")?;
-    let (albedo, alpha_test) = h2_particle_pass(template.trim_end_matches(".shader_template"))?;
+    let kind = h2_sprite_kind(template.trim_end_matches(".shader_template"))?;
     let template = cx.noted(cx.runtime::<H2ShaderTemplate>(root.reference("shader template")?, &()))?;
     let blend = h2_template_blend(cx, &template)?;
     let parameters = root.elements("shader parameters");
@@ -339,29 +229,19 @@ pub(crate) fn read_h2_look(cx: &BuildContext<'_>, tag: &TagFile) -> Option<Parti
             .iter()
             .find(|entry| entry.read_string_id("name").as_deref() == Some(name))
     };
-    let distorts = albedo == ParticleAlbedo::FrameDistortion;
-    let map_name = if distorts {
-        "bump_map"
-    } else {
-        "alpha_map_texture"
-    };
+    let own = cx.noted(particle_shader_halo2(cx, root)).map(Arc::new);
     // `particle_plasma` reads no sprite map: its pass is made from the
     // `.particle`'s parameters as a shader's is (Sapien 0x6C607B, 0x818960).
     // The sprite writer takes the plate from the postprocess's first bitmap
     // property (0x6C70E0: `bitmap properties[0]` at +88h, its bitmap at +4h,
     // the image's width over height): the template's first bitmap,
     // `noise_map_a`, which is also its pass's first stage.
-    let (map, maps, plasma) = if albedo == ParticleAlbedo::H2Plasma {
-        let shader = cx.noted(particle_shader_halo2(cx, root))?;
-        let pass = h2_plasma_pass(&shader)?;
-        let (_, key) = h2_stage_map(cx, pass, 0)?;
-        let (maps, plasma) = h2_plasma_maps(cx, pass, false);
-        (key?, maps, Some(plasma))
-    } else {
-        let key = cx.noted(Tags::key(cx, parameter(map_name)?.reference("bitmap")?))?;
-        let maps = [Some(clamped_plate(BitmapUse::Tag(key.clone()))), None, None, None];
-        (key, maps, None)
-    };
+    let named = |name: &str| cx.noted(Tags::key(cx, parameter(name)?.reference("bitmap")?));
+    let map = match kind {
+        H2SpriteKind::Plasma => h2_first_bitmap(cx, h2_plasma_pass(own.as_ref()?)?),
+        H2SpriteKind::Distortion => named("bump_map"),
+        H2SpriteKind::Plain | H2SpriteKind::AlphaTested => named("alpha_map_texture"),
+    }?;
     let plate = cx.noted(cx.runtime::<BitmapHeader>(&map, &()))?;
     let flagged = |wanted: &str| root.has_flag("flags", wanted);
     let first = root
@@ -379,29 +259,16 @@ pub(crate) fn read_h2_look(cx: &BuildContext<'_>, tag: &TagFile) -> Option<Parti
     } else {
         Vec::new()
     };
-    // The distortion's pixel shader reads `distortion_scale` where the others
-    // read `modulation_factor`; its template's default is 1.
-    let modulation = if distorts {
-        parameter("distortion_scale")
-            .and_then(|entry| entry.read_real("const value"))
-            .unwrap_or(1.0)
-    } else {
-        parameter("modulation_factor")
-            .and_then(|entry| entry.read_real("const value"))
-            .unwrap_or(0.0)
-    };
+    // The template's default is 1.
+    let distortion = (kind == H2SpriteKind::Distortion)
+        .then(|| parameter("distortion_scale").and_then(|entry| entry.read_real("const value")).unwrap_or(1.0));
     let shader = SpriteShader {
-        albedo,
-        alpha_test,
+        alpha_test: kind == H2SpriteKind::AlphaTested,
         // The plasma's vertex stage reads no sprite: nothing to blend.
-        frame_blend: !flagged("disable frame blending") && albedo != ParticleAlbedo::H2Plasma,
-        distortion: distorts.then_some(modulation),
-        maps,
-        constants: AlbedoConstants {
-            modulation,
-            ..Default::default()
-        },
-        h2_plasma: plasma,
+        frame_blend: !flagged("disable frame blending") && kind != H2SpriteKind::Plasma,
+        distortion,
+        h2_plasma: kind == H2SpriteKind::Plasma,
+        material: own.map_or_else(|| SurfaceShader::Failed { shader: None, why: "the particle's shader did not load".into() }, SurfaceShader::Halo2),
         ..SpriteShader::plain(blend)
     };
     let billboard = Billboard::named(
@@ -422,8 +289,8 @@ pub(crate) fn read_h2_look(cx: &BuildContext<'_>, tag: &TagFile) -> Option<Parti
     Some(ParticleLook {
         billboard,
         still_moves: false,
-        flip_u: h2_random_mirror(flagged("random u mirror"), albedo),
-        flip_v: h2_random_mirror(flagged("random v mirror"), albedo),
+        flip_u: h2_random_mirror(flagged("random u mirror"), kind),
+        flip_v: h2_random_mirror(flagged("random v mirror"), kind),
         random_rotation: false,
         intensity_fades: false,
         model: None,
@@ -470,7 +337,6 @@ pub(crate) fn read_h2_look(cx: &BuildContext<'_>, tag: &TagFile) -> Option<Parti
         shader: Arc::new(shader),
         halo2: Some(Halo2Look { scale: [scale.clone(), scale.clone(), scale], rotation }),
         halo4: None,
-        exposed: false,
         later_look: false,
         cheap: false,
         used_states: 0,
@@ -483,33 +349,21 @@ fn read_h2_model(cx: &BuildContext<'_>, tag: &TagFile, carried_systems: Option<T
     let material = surface_shader(cx, root.reference("shader"));
     let SurfaceShader::Halo2(shader) = &material else { return None };
     let transparent = shader.transparent();
-    // A model drawn with `particle_plasma` reads its two noise maps and three
-    // colors (the pass's second implementation, `particle_model`'s: `T =
-    // uv · row.xy + row.zw`, the particle's color in D0), and blends as its
-    // pass does.
-    let plasma = h2_plasma_pass(shader).map(|pass| {
-        let second = cx.noted(cx.runtime::<H2ShaderPass>((b"spas", pass.path.as_str()), &()));
-        let blend = second.and_then(|second| h2_pass_blend(second.implementations.get(1)?.blend));
-        (h2_plasma_maps(cx, pass, true), blend)
+    // A model draws the second implementation of `particle_plasma`'s pass (MCC
+    // Sapien 0x646090 takes implementation 1 at 0x6461E6), and blends as it does.
+    let plasma = h2_plasma_pass(shader);
+    let pass_blend = plasma.and_then(|pass| {
+        let pass = cx.noted(cx.runtime::<H2ShaderPass>((b"spas", pass.path.as_str()), &()))?;
+        h2_pass_blend(pass.implementations.get(1)?.blend)
     });
-    let textures = material.slots();
-    let alpha_test = textures.get(TextureSlot::AlphaTest);
-    let base = textures.get(TextureSlot::Base).or(alpha_test).map(|slot| slot.map.clone());
     let blend = if transparent { AlphaBlendMode::AlphaBlend } else { AlphaBlendMode::Opaque };
-    let shader = match plasma {
-        Some(((maps, plasma), pass_blend)) => SpriteShader {
-            albedo: ParticleAlbedo::H2Plasma,
-            maps,
-            h2_plasma: Some(plasma),
-            ..SpriteShader::plain(pass_blend.unwrap_or(blend))
-        },
-        None => SpriteShader {
-            alpha_test: alpha_test.is_some(),
-            maps: [base, None, None, None],
-            ..SpriteShader::plain(blend)
-        },
+    let drawn = cx.noted(particle_model_shader_halo2(cx, root.reference("shader")?))?;
+    let shader = SpriteShader {
+        material: SurfaceShader::Halo2(Arc::new(drawn)),
+        alpha_test: plasma.is_none() && material.slots().get(TextureSlot::AlphaTest).is_some(),
+        h2_plasma: plasma.is_some(),
+        ..SpriteShader::plain(pass_blend.unwrap_or(blend))
     };
-    let shader = SpriteShader { material, ..shader };
     let [mut x, mut y, mut z, mut rotation] =
         unallocated_properties(root, ["scale x", "scale y", "scale z", "rotation"])?;
     allocate_seeds(&mut [&mut x, &mut y, &mut z, &mut rotation], SeedRule::InTurnHalo2, 0);
@@ -555,7 +409,6 @@ fn read_h2_model(cx: &BuildContext<'_>, tag: &TagFile, carried_systems: Option<T
         shader: Arc::new(shader),
         halo2: Some(Halo2Look { scale: [x, y, z], rotation }),
         halo4: None,
-        exposed: false,
         later_look: false,
         cheap: false,
         used_states: 0,
@@ -689,7 +542,7 @@ mod tests {
         let address = (b"PRTM", r"effects\particle_models\leaves\alder_leaves");
         let look = tags.runtime::<ParticleLook>(address, &()).expect("the alder leaf model reads");
         assert!(look.model.as_deref().is_some_and(|meshes| meshes.iter().any(|mesh| mesh.len() >= 3)));
-        assert!(matches!(look.material(), SurfaceShader::Halo2(_)));
+        assert!(matches!(look.shader.material, SurfaceShader::Halo2(_)));
         let again = tags.runtime::<ParticleLook>(address, &()).expect("the cached model reads");
         assert!(Arc::ptr_eq(&look, &again));
     }
@@ -714,52 +567,18 @@ mod tests {
         assert_eq!(read(r"effects\particle_physics\leaf_falling"), (vec![Physics, Collider, Wind], false), "control: no swarm of its own");
     }
 
-    /// The pixel stage of a Halo 2 particle by its template's name alone:
-    /// the distortion one, under `particle\`, reads the frame; the two
-    /// alpha-tested templates combine alike.
+    /// The kind of a Halo 2 sprite by its template's name alone, whichever folder
+    /// it is in.
     #[test]
-    fn halo_2_passes_come_from_their_templates_and_distortion_reads_the_frame() {
-        let pass = |folder: &str, name: &str| h2_particle_pass(&format!("shaders\\shader_templates\\{folder}\\{name}"));
-        assert_eq!(pass("transparent", "particle_additive"), Some((ParticleAlbedo::Diffuse, false)));
-        assert_eq!(pass("transparent", "particle_alpha_blend_tint"), Some((ParticleAlbedo::BrightTint, false)));
-        assert_eq!(pass("transparent", "particle_alpha_multiply_add"), Some((ParticleAlbedo::MultiplyAdd, false)));
-        assert_eq!(pass("particle", "particle_alpha_blend_distortion"), Some((ParticleAlbedo::FrameDistortion, false)));
-        assert_eq!(pass("transparent", "particle_alpha_test_no_lighting_fixed_for_glass"), Some((ParticleAlbedo::Diffuse, true)));
-        assert_eq!(pass("particle", "particle_alpha_test"), Some((ParticleAlbedo::Diffuse, true)));
-        assert_eq!(pass("transparent", "particle_plasma"), Some((ParticleAlbedo::H2Plasma, false)));
-    }
-
-    /// `particle_plasma`'s colors are the pass's, cut to bytes as the
-    /// compiler packs them; its noise maps' rows (`Cn 0`, `Cn 1`) are filled
-    /// by their tiling in the form their mask names, from `[1, 1, 0, 0]`.
-    #[test]
-    fn a_halo_2_plasma_reads_its_colors_and_its_noise_rows() {
-        use crate::render_methods::render_method_definitions_halo2::Dx9VertexConstant;
-        let constant = |parameter: &str, register| Dx9VertexConstant {
-            parameter: parameter.to_owned(),
-            bank: RegisterBank::Cn,
-            register,
-            components: ComponentMask::SimpleXform,
-        };
-        let pass = Dx9Pass {
-            path: H2_PLASMA_PASS.to_owned(),
-            parameters: vec![
-                ("color_medium".to_owned(), Dx9ParameterValue::Color([0.5, 0.25, 1.0])),
-                ("color_sharp".to_owned(), Dx9ParameterValue::Color([2.0, -1.0, 0.1])),
-            ],
-            vertex_constants: vec![constant("noise_map_a", 0), constant("noise_map_b", 1)],
-            scales: [("noise_map_b".to_owned(), [4.0, 2.0])].into_iter().collect(),
-            ..Dx9Pass::default()
-        };
-        let plasma = H2PlasmaLook::of(&pass, true);
-        assert!(plasma.model);
-        assert_eq!(plasma.colors[0], [127.0 / 255.0, 63.0 / 255.0, 1.0], "cut to bytes, rounded down");
-        assert_eq!(plasma.colors[1], [0.0; 3], "what nothing gives is black");
-        assert_eq!(plasma.colors[2], [1.0, 0.0, 25.0 / 255.0], "cut to 0..1");
-        assert_eq!(plasma.rows[0], [1.0, 1.0, 0.0, 0.0]);
-        assert_eq!(plasma.rows[1], [4.0, 2.0, 0.0, 0.0]);
-        let owner = AnimationOwner::Level { number: 0.0, interpolators: crate::objects::object_functions::names::FunctionsAt::EMPTY };
-        assert_eq!(plasma.at(3.0, owner), (plasma.colors, [plasma.rows[0], plasma.rows[1]]), "nothing animates it");
+    fn a_halo_2_sprites_kind_comes_from_its_template() {
+        let kind = |folder: &str, name: &str| h2_sprite_kind(&format!("shaders\\shader_templates\\{folder}\\{name}"));
+        assert_eq!(kind("transparent", "particle_additive"), Some(H2SpriteKind::Plain));
+        assert_eq!(kind("transparent", "particle_alpha_multiply_add"), Some(H2SpriteKind::Plain));
+        assert_eq!(kind("particle", "particle_alpha_blend_distortion"), Some(H2SpriteKind::Distortion));
+        assert_eq!(kind("transparent", "particle_alpha_test_no_lighting_fixed_for_glass"), Some(H2SpriteKind::AlphaTested));
+        assert_eq!(kind("particle", "particle_alpha_test"), Some(H2SpriteKind::AlphaTested));
+        assert_eq!(kind("transparent", "particle_plasma"), Some(H2SpriteKind::Plasma));
+        assert_eq!(kind("transparent", "one_add"), None, "control: no sprite's");
     }
 
     /// A random mirror flips a sprite's texture coordinates (0x6C6E55):
@@ -767,28 +586,21 @@ mod tests {
     /// mirror.
     #[test]
     fn a_halo_2_plasma_sprite_does_not_mirror_its_noise() {
-        assert!(!h2_random_mirror(true, ParticleAlbedo::H2Plasma));
-        assert!(h2_random_mirror(true, ParticleAlbedo::Diffuse));
-        assert!(!h2_random_mirror(false, ParticleAlbedo::Diffuse));
+        assert!(!h2_random_mirror(true, H2SpriteKind::Plasma));
+        assert!(h2_random_mirror(true, H2SpriteKind::Plain));
+        assert!(!h2_random_mirror(false, H2SpriteKind::Plain));
     }
 
     /// With `BLAM_TEST_H2EK`: a particle model drawn with a
-    /// `transparent\particle_plasma` shader (`plasma_ring`) reads its two
-    /// noise maps and three colors as the model implementation of that pass.
-    /// Control: `alder_leaves`, whose shader is no plasma, keeps its base map.
+    /// `transparent\particle_plasma` shader (`plasma_ring`) reads as one.
+    /// Control: `alder_leaves`, whose shader is no plasma, does not.
     #[test]
-    fn kit_a_halo_2_plasma_model_reads_its_noise_maps_and_colors() {
+    fn kit_a_halo_2_plasma_model_reads_as_one() {
         let Some(kit) = kit(GameId::Halo2) else { return };
         let tags = kit.tags();
-        let look = tags.runtime::<ParticleLook>((b"PRTM", r"effects\particle_models\mesh_fx\plasma_ring"), &()).expect("the plasma ring reads");
-        assert_eq!(look.shader.albedo, ParticleAlbedo::H2Plasma);
-        assert!(look.shader.maps[0].is_some() && look.shader.maps[3].is_some(), "noise_map_a and noise_map_b");
-        let plasma = look.shader.h2_plasma.as_deref().expect("its colors and rows");
-        assert!(plasma.model);
-        assert!(plasma.colors.iter().any(|color| color.iter().any(|channel| *channel > 0.0)), "{:?}", plasma.colors);
-        let leaves = tags.runtime::<ParticleLook>((b"PRTM", r"effects\particle_models\leaves\alder_leaves"), &()).expect("the alder leaf model reads");
-        assert_eq!(leaves.shader.albedo, ParticleAlbedo::Diffuse);
-        assert!(leaves.shader.h2_plasma.is_none());
+        let plasma = |path: &str| tags.runtime::<ParticleLook>((b"PRTM", path), &()).unwrap_or_else(|error| panic!("{path}: {error}")).shader.h2_plasma;
+        assert!(plasma(r"effects\particle_models\mesh_fx\plasma_ring"));
+        assert!(!plasma(r"effects\particle_models\leaves\alder_leaves"));
     }
 
     /// The blend modes of the sprite shader stand for the pass blends of the

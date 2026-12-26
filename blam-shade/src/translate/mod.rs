@@ -9,9 +9,11 @@
 //! registers, and what stands in front of a finished stage.
 //! [`link_dx9`](crate::link_dx9) joins the stages.
 
+pub mod blob_vertex_halo2;
 mod decorator_vertex_shaders_halo2;
 pub mod translate_halo1;
 pub mod translate_halo2;
+mod vertex_registers;
 pub mod vertex_stages;
 #[cfg(test)]
 mod vertex_stages_tests;
@@ -21,7 +23,7 @@ use std::fmt::Write as _;
 
 use blam_tags::bitmap::SamplerKind;
 
-use crate::hlsl::emit::SHADED_DEPTH;
+use crate::hlsl::emit::{LAST_WHOLE_POWER, SHADED_DEPTH, WHOLE_POWERS};
 use crate::hlsl::parse::{Expression, Scalar, Type, Variable, parse};
 use crate::hlsl::pre::{Include, Preprocessor, Token, TokenKind, tokenize};
 use crate::interface::{SamplerBinding as WgpuSampler, TEXTURE_GROUP, TextureBinding, TextureKind, WgpuInterface, sampler_binding, texture_binding};
@@ -115,6 +117,7 @@ fn pixel_stage(textures: &[SamplerBinding], registers: Vec<ConstantBinding>, cod
     text.push_str(SAMPLING_MACROS);
     text.push_str(HELPERS);
     text.push_str(&promoting_helpers());
+    text.push_str(&whole_power_helpers(code));
     text.push_str(code);
     Dx9Pixel { text, interface, registers: registers.into(), samplers: samplers.into() }
 }
@@ -549,6 +552,31 @@ fn promoting_helpers() -> String {
     out
 }
 
+/// The exponent of the `pow` whose arguments `call` starts with, where the
+/// kits' compiler makes a product of it ([`WHOLE_POWERS`]).
+fn whole_power(call: &str) -> Option<usize> {
+    let arguments = call.trim_start();
+    let close = closing(arguments.as_bytes(), 0)?;
+    let (_, power) = arguments[..close].rsplit_once(',')?;
+    let power: f64 = power.trim().trim_end_matches(['f', 'F']).parse().ok()?;
+    (2..=LAST_WHOLE_POWER).find(|&whole| power == whole as f64)
+}
+
+/// The products that `code` calls for. The exponent stays an argument, which
+/// its number has settled.
+fn whole_power_helpers(code: &str) -> String {
+    let mut out = String::new();
+    for (power, product) in (2..).zip(WHOLE_POWERS) {
+        let name = format!("hlsl_pow{power}");
+        if word_count(code, &name) > 0 {
+            for ty in ["float", "vec2", "vec3", "vec4"] {
+                let _ = writeln!(out, "{ty} {name}({ty} x, float power) {{ {ty} y = x * x; return {product}; }}");
+            }
+        }
+    }
+    out
+}
+
 /// Generated files can end in a `/* */` copy of their combiner source, which
 /// reads as code to anything working line by line.
 fn strip_block_comments(source: &str) -> String {
@@ -609,7 +637,10 @@ fn translate_statement(code: &str) -> String {
                 "lerp" => out.push_str("hlsl_lerp"),
                 "dot" => out.push_str("hlsl_dot"),
                 "max" => out.push_str("hlsl_max"),
-                "pow" => out.push_str("hlsl_pow"),
+                "pow" => match whole_power(&code[end..]) {
+                    Some(power) => { let _ = write!(out, "hlsl_pow{power}"); }
+                    None => out.push_str("hlsl_pow"),
+                },
                 "any" => out.push_str("hlsl_any"),
                 _ => out.push_str(word),
             }

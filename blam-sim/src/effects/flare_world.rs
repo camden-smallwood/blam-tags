@@ -10,7 +10,7 @@ use crate::effects::effect_world::{CarriedNow, PartKey, WorldStep};
 use crate::effects::effects::definition::EffectPartKind;
 use crate::effects::effects::projectiles::ProjectileWorld;
 use crate::effects::effects::started::{EffectHost, PartAt};
-use crate::effects::lens_flares::{FlareInput, FlareMath, FlareSprite, LensFlareDefinition};
+use crate::effects::lens_flares::{FlareInput, FlareMath, FlareSprite, LensFlareDefinition, split_color};
 use crate::objects::light_definitions::{LightDefinition, LitLight};
 use crate::objects::light_world::{LightWorld, RunningLight};
 use crate::objects::object_attachments::Carried;
@@ -123,7 +123,7 @@ impl FlareWorld {
         self.flights.extend(projectiles.iter().map(|flight| (flight.id, flight.age)));
         for part in cx.started.parts() {
             let EffectPartKind::Flare(definition) = &part.part.kind else { continue };
-            let Some(progress) = part.age(cx.moment.time) else { continue };
+            let Some(progress) = part.flare_age(cx.moment.time) else { continue };
             let flight_age = match &part.run.host {
                 EffectHost::Object(_) | EffectHost::World { .. } => None,
                 EffectHost::Flight { projectile } => {
@@ -181,18 +181,23 @@ fn light_flare(light: &RunningLight, lights: &LightWorld, cx: &WorldStep<'_>) ->
     let light_definition = lights.definition(light.key)?;
     let definition = light_definition.flare()?;
     let now = lights.now(light.key, cx.states)?;
-    let input = match light.lit.as_ref()? {
-        LitLight::Halo1(lit) => input_at_light(lit.position, lit.forward, lit.up, lit.color, 0.0),
-        LitLight::Halo2(_) => {
-            let LightDefinition::Halo2(halo2) = light_definition.as_ref() else { return None };
+    let input = match (light_definition.as_ref(), light.lit.as_ref()) {
+        // By the light's datum, which counts where the light itself may draw
+        // nothing.
+        (LightDefinition::Halo4(halo4), _) if light.on => {
+            let (color, scale) = halo4.flare_glow(&now)?;
+            input_at(&now, color, scale, now.age)
+        }
+        (LightDefinition::Halo2(halo2), Some(LitLight::Halo2(_))) => {
             let (color, scale) = halo2.flare_glow(&now, light.key)?;
             input_at(&now, color, scale, 0.0)
         }
-        LitLight::Halo3(lit) => input_at_light(lit.position, lit.forward, lit.up, lit.color, now.age),
+        (_, Some(LitLight::Halo1(lit))) => input_at_light(lit.position, lit.forward, lit.up, lit.color, 0.0),
+        (_, Some(LitLight::Halo3(lit))) => scaled_with_its_light(input_at_light(lit.position, lit.forward, lit.up, lit.color, now.age), &now),
         // At the marker (Reach Sapien 0x1410A2C56 takes the marker's own place),
         // not at a frustum's tip, which lies behind it.
-        LitLight::Reach(lit) => input_at_light(lit.position, lit.forward, lit.up, lit.color, now.age),
-        LitLight::Halo4(lit) => input_at_light(lit.position, lit.forward, lit.up, lit.color, now.age),
+        (_, Some(LitLight::Reach(lit))) => scaled_with_its_light(input_at_light(lit.position, lit.forward, lit.up, lit.color, now.age), &now),
+        (_, Some(LitLight::Halo2(_) | LitLight::Halo4(_)) | None) => return None,
     };
     Some(RunningFlare {
         key: light.key,
@@ -203,6 +208,15 @@ fn light_flare(light: &RunningLight, lights: &LightWorld, cx: &WorldStep<'_>) ->
         source: FlareSourceKind::Light,
         first_person_only: light.policy.first_person_only || definition.flags.first_person_only,
     })
+}
+
+/// A light's flare with the scale that the light's datum holds: the value of its
+/// attachment's primary scale, which an attached light's color has in it as
+/// well, or what the effect that made it gave. Halo 3 Sapien 0x140967F90 passes
+/// what 0x140968990 wrote, ODST 0x140A04C50 what 0x140A05650 wrote, and Reach
+/// 0x1410A2B60 what 0x1410A3770 wrote.
+fn scaled_with_its_light(input: FlareInput, now: &CarriedNow<'_>) -> FlareInput {
+    FlareInput { scale: now.scales[0].or_zero(), ..input }
 }
 
 fn effect_flare(
@@ -224,22 +238,24 @@ fn effect_flare(
         .map(|(_, scale)| scale.or_zero())
         .product::<f32>();
     let duration = part.run.times.duration(part.event);
-    if definition.rules.math == FlareMath::Halo2 {
-        scale *= halo2_event_dimming(definition.falloff, duration, progress);
-    } else if definition.flags.autofades && duration.is_some_and(|duration| duration > 0.0) {
-        // Halo 3 0x1404F66B0: a running effect uses the part's age, and
-        // reduces its scale by the tag's falloff over the event.
-        scale *= 1.0 - transition_function_evaluate(definition.falloff, progress);
-    }
+    let mut color = now.change_color.unwrap_or([1.0; 3]);
     let age = match definition.rules.math {
-        FlareMath::Halo1 | FlareMath::Halo2 => 0.0,
+        FlareMath::Halo1 => 0.0,
+        FlareMath::Halo2 => {
+            scale *= halo2_event_dimming(definition.falloff, duration, progress);
+            0.0
+        }
         // The projectile's own attachments share a synthetic event that
-        // outlasts any flight; its duration is not their age. A real effect
-        // riding the projectile still reads the current progress of its part.
+        // outlasts any flight; its duration is not their age, nor do they fade
+        // by it. A real effect riding the projectile still reads the current
+        // progress of its part.
         FlareMath::Later if part.run.definition.tag.group == Some(u32::from_be_bytes(*b"proj")) => flight_age.unwrap_or(progress),
-        FlareMath::Later => progress,
+        FlareMath::Later => {
+            (color, scale) = event_fade(definition, duration, progress, color, scale);
+            progress
+        }
     };
-    let input = input_at(&now, now.change_color.unwrap_or([1.0; 3]), scale, age);
+    let input = input_at(&now, color, scale, age);
     let cluster = cx.around.cluster(input.position).or_else(|| match &part.run.host {
         EffectHost::Object(host) => cx.states.row(host.object).cluster,
         EffectHost::World { cluster, .. } => *cluster,
@@ -254,6 +270,23 @@ fn effect_flare(
         source: if flight_age.is_some() { FlareSourceKind::Projectile } else { FlareSourceKind::Effect },
         first_person_only: definition.flags.first_person_only,
     })
+}
+
+/// What an effect's lens flare keeps of `color` and `scale` at `age`, its share
+/// of an event of `duration` seconds, from Halo 3 on. The scale falls by the
+/// tag's `falloff function` whatever the flags say (Halo 3 Sapien 0x1404F66B0,
+/// ODST 0x14055E180, Reach 0x1405BFA30, Halo 4 0x14064C880, Halo 2 Anniversary
+/// 0x14064A760). The submit then moves what the color has over 1 into the scale
+/// and, without `don't autofade`, darkens the color by the age (0x1408378F0,
+/// 0x1408C4370, 0x140B943C0, 0x140C2CC30, 0x140C2BDC0).
+fn event_fade(definition: &LensFlareDefinition, duration: Option<f32>, age: f32, color: [f32; 3], scale: f32) -> ([f32; 3], f32) {
+    let lasts = duration.is_some_and(|duration| duration != 0.0);
+    let scale = if lasts { scale * (1.0 - transition_function_evaluate(definition.falloff, age)) } else { scale };
+    if !definition.flags.autofades {
+        return (color, scale);
+    }
+    let (color, scale) = split_color(color, scale);
+    (color.map(|channel| channel * (1.0 - age)), scale)
 }
 
 /// An event Halo 2 fades a flare over whatever its age: one longer than this.
@@ -333,6 +366,22 @@ mod tests {
         // Another falloff bends the same fade.
         let bent = halo2_event_dimming(3, Some(2.0), 0.25);
         assert_eq!(bent, 1.0 - halo2_transition(3, 0.25));
+    }
+
+    /// From Halo 3 on an effect's flare shrinks over its event with or without
+    /// `don't autofade`, which only keeps its color from darkening; that takes
+    /// place after the color's part over 1 went into the scale. Falloff 0 is
+    /// the age itself.
+    #[test]
+    fn a_later_effect_flare_shrinks_whatever_its_autofade() {
+        let mut flare = LensFlareDefinition::bare(&FlareRules::HALO4, vec![FlareReflection::bare()]);
+        flare.falloff = 0;
+        flare.flags.autofades = false;
+        let fade = |flare: &LensFlareDefinition, duration| event_fade(flare, duration, 0.25, [4.0, 2.0, 0.0], 1.0);
+        assert_eq!(fade(&flare, Some(2.0)), ([4.0, 2.0, 0.0], 0.75));
+        flare.flags.autofades = true;
+        assert_eq!(fade(&flare, Some(2.0)), ([0.75, 0.375, 0.0], 3.0));
+        assert_eq!(fade(&flare, Some(0.0)), ([0.75, 0.375, 0.0], 4.0), "an event of no length has no falloff");
     }
 
     use blam_tags::game::GameId;
@@ -507,6 +556,25 @@ mod tests {
         assert_eq!(extent(&attachment_input(&now, FlareMath::Halo2)), [6.0; 2], "the control: an attachment's");
     }
 
+    /// A Halo 3, ODST or Reach light at half its primary scale submits a flare
+    /// of half the scale, besides the color that has the half in it.
+    #[test]
+    fn a_lights_flare_shrinks_with_its_primary_scale() {
+        let now = CarriedNow {
+            object: None,
+            frame: translation([10.0, 0.0, 0.0]),
+            functions: FunctionsAt::EMPTY,
+            change_color: None,
+            scales: [FunctionValue { value: 0.5, on: true }, FunctionValue { value: 0.25, on: true }],
+            time: 0.0,
+            age: 0.0,
+            made_by_effect: false,
+        };
+        let lit = input_at_light([10.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.5; 3], 2.0);
+        let input = scaled_with_its_light(lit, &now);
+        assert_eq!((input.scale, input.color, input.age), (0.5, [0.5; 3], 2.0));
+    }
+
     /// The grid, in cluster 2 past x 50.
     #[derive(Debug, Default)]
     struct Clustered(GridSurroundings);
@@ -530,8 +598,8 @@ mod tests {
         fn light(&self, at: [f32; 3]) -> SurroundingLight {
             self.0.light(at)
         }
-        fn sheltered(&self, at: [f32; 3]) -> bool {
-            self.0.sheltered(at)
+        fn sheltered(&self, at: [f32; 3], top: f32) -> bool {
+            self.0.sheltered(at, top)
         }
         fn light_listing(&self, search: &LightSearch) -> Option<LightListing> {
             self.0.light_listing(search)
@@ -588,10 +656,10 @@ mod tests {
     }
 
     /// A part that its effect's scale does not touch (`type-specific scale`
-    /// off) burns whole while it runs, whatever the function its effect was
-    /// played with reads.
+    /// off) keeps out of its scale what the function its effect was played with
+    /// reads; only its age shrinks it.
     #[test]
-    fn an_effects_flare_burns_whole_while_its_function_is_on() {
+    fn an_effects_flare_ignores_a_function_its_part_does_not_take() {
         let name = FunctionName::of("test flare scale");
         let played = Scales { primary: name, secondary: FunctionName::NONE };
         let Some((flares, states)) = kit_effect_flares(&GridSurroundings::default(), played, |states| {
@@ -601,8 +669,11 @@ mod tests {
             return;
         };
         assert_eq!(states.function(ObjectIndex(0), name), FunctionValue { value: 0.25, on: true }, "the control: the function reads 0.25");
-        let on_object: Vec<f32> = flares.iter().filter(|flare| flare.object == Some(ObjectIndex(0))).map(|flare| flare.input.scale).collect();
-        assert_eq!(on_object, [1.0; 2]);
+        let on_object: Vec<&RunningFlare> = flares.iter().filter(|flare| flare.object == Some(ObjectIndex(0))).collect();
+        assert_eq!(on_object.len(), 2);
+        for flare in on_object {
+            assert_eq!(flare.input.scale, 1.0 - transition_function_evaluate(flare.definition.falloff, flare.input.age));
+        }
     }
 
     /// With `BLAM_TEST_H2EK`: the energy sword's `blade_aged` effect has a

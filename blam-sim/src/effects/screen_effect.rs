@@ -191,12 +191,20 @@ impl Gen3ScreenSettings {
 
     /// `c_player_view::render_postprocess_blur`: how much of the blurred copy
     /// covers the picture, `min(300 · blur, 255)` in whole steps of 1/255. None
-    /// with neither blur on. The kernel is fixed: ODST works out a spread from
-    /// both blurs and then never reads it (0x1408CBD40).
+    /// with neither blur on. ODST's kernel is fixed: it works out a spread from
+    /// both blurs and then never reads it (0x1408CBD40). The later games' is
+    /// [`Self::blur_widths`].
     pub fn blur(&self) -> Option<f32> {
         let [horizontal, vertical] = self.blur;
         let steps = (horizontal.max(vertical) * BLUR_BLEND).min(BLUR_STEPS).floor();
         (steps > 0.0).then_some(steps / BLUR_STEPS)
+    }
+
+    /// The deviations of Reach's and Halo 4's blur across and down, in texels of
+    /// its quarter-size copy: at least 0.35, which is nearly none (Reach
+    /// `0x140B74190`, Halo 4 `0x140C71710`).
+    pub fn blur_widths(&self) -> [f32; 2] {
+        self.blur.map(|blur| (blur - 0.5).max(0.35))
     }
 
     /// How much wider the view is than the preview's lens, by
@@ -633,7 +641,9 @@ fn read_shader(cx: &BuildContext<'_>, element: TagStruct<'_>) -> Option<ScreenSh
 /// nobody's unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Viewer {
-    /// Halo 3 and ODST: a third person looking at what the effect is on.
+    /// Halo 3 and ODST: a third person looking at what the effect is on. On
+    /// nothing, an effect naming a person does not show (Halo 3 Sapien
+    /// 0x1405C6760), and in ODST one naming `unattached` does (0x14064D880).
     ThirdPerson,
     /// Reach (the 360's 0x83033AB0): `render_object_is_third_person`
     /// (0x82752FC0) and its first person twin hold only for the viewer's own
@@ -664,7 +674,7 @@ impl Viewer {
             return true;
         }
         match self {
-            Self::ThirdPerson => element.third_person,
+            Self::ThirdPerson => if on_object { element.third_person } else { element.unattached },
             Self::Nobody => element.unattached,
             Self::ByObject => screen_effect_halo4::sees(element, on_object),
         }
@@ -1249,7 +1259,7 @@ mod tests {
         for on_object in [false, true] {
             let sees = |game, element| Viewer::of(game).sees(element, on_object);
             for game in [GameId::Halo3, GameId::Halo3Odst] {
-                assert_eq!([&plain, &third, &first, &unattached].map(|element| sees(game, element)), [true, true, false, false]);
+                assert_eq!([&plain, &third, &first, &unattached].map(|element| sees(game, element)), [true, on_object, false, !on_object]);
             }
             assert_eq!([&plain, &third, &first, &unattached].map(|element| sees(GameId::HaloReach, element)), [true, false, false, true]);
             assert!(!sees(GameId::Halo4, &ScreenEffectElement { debug_disable: true, ..element() }));

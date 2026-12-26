@@ -734,7 +734,86 @@ mod tests {
     use crate::objects::widgets_halo1::glow::trailing_speed;
     use crate::objects::widgets_halo1::glow::trailing_step;
     use crate::objects::widgets_halo1::glow::wrap;
-    use super::{GlowParticle, GlowPool, MOST_GLOW_PARTICLES, RunningGlow};
+    use super::{CeGlowDefinition, Driven, GlowFlags, GlowParticle, GlowPool, MOST_GLOW_PARTICLES, RunningGlow, additive};
+    use super::super::{CeWidgets, WidgetDefinition};
+    use crate::objects::object_attachments::{Carried, CarriedSource, Scales};
+    use crate::objects::object_definitions::AttachmentPolicy;
+    use crate::objects::object_functions::names::FunctionName;
+    use crate::objects::object_markers::{Follow, MarkerAt};
+    use crate::objects::object_placement::ObjectIndex;
+    use blam_tags::math::matrix_math::translation;
+    use blam_tags_definitions::runtime::TagReference;
+    use std::sync::Arc;
+
+    /// A glow on one marker that makes no particle.
+    fn bare_glow() -> WidgetDefinition {
+        let still = Driven { source: None, value: 0.0, low: 0.0, high: 0.0 };
+        WidgetDefinition::Glow(CeGlowDefinition {
+            marker: String::new(), most_markers: 1, particle_count: 0, boundary: None, normal_distribution: None, trailing_distribution: None,
+            flags: GlowFlags {
+                modify_color_by_t: false, reverse: false, alternate: false, trailing_fade: false, trailing_shrink: false, trailing_slow: false,
+            },
+            rotation: still, translation: still, distance_source: None, distance: [0.0; 2], distance_multiplier: [0.0; 2],
+            size_source: None, size: [0.0; 2], color_source: None, colors: [[1.0; 3]; 2], color_rate: 0.0, fading: 0.0, generation: 0.0,
+            lifetime: 0.0, trailing_velocity: 0.0, trailing_t: [0.0; 2], dimension: 1.0, rect: [0.0; 4], registration: [0.0; 2], image_width: 1.0,
+            image: 0, look: additive(TagReference::default(), false),
+        })
+    }
+
+    fn worn(definition: &Arc<WidgetDefinition>, object: u32) -> Carried<WidgetDefinition> {
+        Carried {
+            definition: Arc::clone(definition),
+            at: MarkerAt { object: ObjectIndex(object), marker: None, node: 0, local: translation([0.0; 3]), follow: Follow::Node },
+            scales: Scales { primary: FunctionName::NONE, secondary: FunctionName::NONE },
+            change_color: None,
+            source: CarriedSource::Widget { index: 0 },
+            policy: AttachmentPolicy::default(),
+        }
+    }
+
+    /// The draw steps a glow (0x735B70): one of an object that no view draws
+    /// stands still, and goes on from there.
+    #[test]
+    fn a_glow_nobody_draws_stands_still() {
+        use crate::animations::clip_poses::ObjectClips;
+        use crate::effects::effect_world::WorldStep;
+        use crate::effects::effects::started::StartedEffects;
+        use crate::effects::particles::collision_heap::ParticleHeap;
+        use crate::effects::surroundings::GridSurroundings;
+        use crate::game::world_clock::WorldClock;
+        use crate::objects::object_placement::{LevelObjects, test_placed_object};
+        use crate::objects::object_states::{ObjectMoment, ObjectStates};
+        use crate::render::rasterizer_performance_throttles::LevelThrottles;
+        use crate::render::render_view::{View, look_along, reversed_projection};
+        use blam_tags::game::GameId;
+
+        let tags = crate::tag_files::test_kits::documents(GameId::HaloCe, Vec::new()).tags();
+        let objects = LevelObjects { game: GameId::HaloCe, objects: vec![test_placed_object(0, "", translation([10.0, 0.0, 0.0]))], ..LevelObjects::default() };
+        let states = ObjectStates::new(Arc::new(objects), &ObjectClips::new(&tags));
+        let mut world = CeWidgets::new(vec![worn(&Arc::new(bare_glow()), 0)]);
+        let mut clock = WorldClock::for_game(GameId::HaloCe);
+        let mut ticks_after = |forward: [f32; 3]| {
+            let eyes = [View {
+                forward,
+                view: look_along([0.0; 3], forward, [0.0, 0.0, 1.0]),
+                projection: reversed_projection(std::f32::consts::FRAC_PI_2, 1.0, 0.1, None),
+                ..View::default()
+            }];
+            for _ in 0..3 {
+                let step = clock.advance_ticks(1);
+                world.step(&WorldStep {
+                    states: &states, started: &StartedEffects::default(), around: &GridSurroundings { floor: -1.0e6 },
+                    moment: ObjectMoment { time: clock.seconds(), dt: step.seconds() as f32, step, eyes: &eyes },
+                    throttles: &LevelThrottles::default(), heap: &ParticleHeap::default(),
+                });
+            }
+            world.parts.values().next().expect("its glow").glow.accumulated_ticks
+        };
+        let drawn = ticks_after([1.0, 0.0, 0.0]);
+        assert!(drawn > 0);
+        assert_eq!(ticks_after([-1.0, 0.0, 0.0]), drawn);
+        assert_eq!(ticks_after([1.0, 0.0, 0.0]), drawn + 3);
+    }
 
     #[test]
     fn glows_share_the_whole_pool_and_return_their_slots_on_removal() {

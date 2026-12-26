@@ -7,14 +7,16 @@
 //!
 //! Hosts' own tests reach these with the `test-support` feature.
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use blam_tags::game::GameId;
 use blam_tags::tag_file_backends::TagSource;
+use blam_tags::tag_files::tag_files_sync::TagFileStamp;
 use blam_tags::tag_files::{TagFileName, TagFilesBackend, TagFilesError};
-use blam_tags::{OpenTag, OpenTags, StoreId, TagFile, TagInstances, TagInstancesPolicy, TagStore, TagVersion};
+use blam_tags::{OpenTag, OpenTags, SkimmedFile, StoreId, TagBytes, TagFile, TagInstances, TagInstancesPolicy, TagStore, TagVersion};
 
 use super::runtime_tag::RuntimeTags;
 use super::{TOOL_KEPT_BYTES, TagKit};
@@ -51,7 +53,97 @@ pub fn kit_source_at(root: impl Into<PathBuf>, game: GameId) -> TagSource {
 /// The game's editing kit with its own tables, or `None` (it says which variable
 /// to set).
 pub fn kit(game: GameId) -> Option<TagKit> {
-    Some(TagKit::of_source(&kit_source(game)?, &definitions_root()))
+    kit_in(game, &OpenTags::default())
+}
+
+/// [`kit`] with the tags that `open` holds, now or later, in place of its files.
+pub(crate) fn kit_in(game: GameId, open: &OpenTags) -> Option<TagKit> {
+    let instances = TagInstances::new(TagInstancesPolicy { kept_bytes: TOOL_KEPT_BYTES });
+    let store = TagStore::new(Arc::new(kit_source(game)?), instances, open.clone());
+    Some(TagKit::new(store, definitions_root().into(), RuntimeTags::new(TOOL_KEPT_BYTES)))
+}
+
+/// [`kit`] without the files and folders `missing`, by their paths under the kit
+/// folder: a tag as `tags\shaders\final_composite_hlsl.hlsl_include`. The kit on
+/// the disk stays as it is.
+pub fn kit_without(game: GameId, missing: &[&str]) -> Option<TagKit> {
+    let files = LessFiles { files: kit_source(game)?, missing: missing.iter().map(|path| path.to_ascii_lowercase()).collect() };
+    let instances = TagInstances::new(TagInstancesPolicy { kept_bytes: TOOL_KEPT_BYTES });
+    let store = TagStore::new(Arc::new(files), instances, OpenTags::default());
+    Some(TagKit::new(store, definitions_root().into(), RuntimeTags::new(TOOL_KEPT_BYTES)).hiding(missing))
+}
+
+/// A kit's tags without those whose files are `missing`.
+struct LessFiles {
+    files: TagSource,
+    missing: Vec<String>,
+}
+
+impl LessFiles {
+    fn check(&self, tag: &TagFileName) -> Result<(), TagFilesError> {
+        if self.hides(tag) { Err(TagFilesError::NotFound(format!("{}: taken away", tag.name).into())) } else { Ok(()) }
+    }
+
+    fn hides(&self, tag: &TagFileName) -> bool {
+        let file = format!(r"tags\{}.{}", tag.name, tag.group_name).to_ascii_lowercase();
+        self.missing.contains(&file)
+    }
+}
+
+impl TagFilesBackend for LessFiles {
+    fn store_id(&self) -> StoreId {
+        self.files.store_id()
+    }
+
+    fn game(&self) -> Option<GameId> {
+        TagFilesBackend::game(&self.files)
+    }
+
+    fn root_directory_path(&self) -> &Path {
+        self.files.root_directory_path()
+    }
+
+    fn load_from_backend(&self, tag: &TagFileName) -> Result<Arc<TagFile>, TagFilesError> {
+        self.check(tag)?;
+        self.files.load_from_backend(tag)
+    }
+
+    fn load_stamped_from_backend(&self, tag: &TagFileName) -> Result<(Arc<TagFile>, Option<TagFileStamp>), TagFilesError> {
+        self.check(tag)?;
+        self.files.load_stamped_from_backend(tag)
+    }
+
+    fn tag_version(&self, tag: &TagFileName) -> TagVersion {
+        if self.hides(tag) { TagVersion::Missing } else { self.files.tag_version(tag) }
+    }
+
+    fn tag_file_read_only(&self, tag: &TagFileName) -> bool {
+        self.files.tag_file_read_only(tag)
+    }
+
+    fn tag_file_path(&self, tag: &TagFileName) -> Option<PathBuf> {
+        self.files.tag_file_path(tag)
+    }
+
+    fn tag_file_name_from_path(&self, path: &Path) -> Option<TagFileName> {
+        self.files.tag_file_name_from_path(path)
+    }
+
+    fn supports_direct_ranges(&self) -> bool {
+        self.files.supports_direct_ranges()
+    }
+
+    fn read_range(&self, tag: &TagFileName, version: &TagVersion, range: Range<u64>) -> Option<Result<TagBytes, TagFilesError>> {
+        if let Err(error) = self.check(tag) {
+            return Some(Err(error));
+        }
+        self.files.read_range(tag, version, range)
+    }
+
+    fn skim_from_backend(&self, tag: &TagFileName) -> Result<SkimmedFile, TagFilesError> {
+        self.check(tag)?;
+        self.files.skim_from_backend(tag)
+    }
 }
 
 /// A kit of documents only, for tests without files. Every other tag is missing.

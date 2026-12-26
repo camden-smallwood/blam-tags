@@ -1,13 +1,19 @@
 //! Halo 2 atmospheric, sky and patchy fog. The translated pixel shaders share
 //! the view's depth-as-color target with weather plates.
+//!
+//! Vertex side, by the texture coordinates of each pass: `screen_4_stage` for
+//! the atmospheric fog (`0x934A40`) and the patchy layers, `screen_3_stage` for
+//! the patchy composite (`0x934AD0`), `screen_0_stage` for the sky's.
 
 use std::sync::Arc;
 
 use blam_shade::dxbc::{Library, Role};
 use blam_shade::interface::TextureKind;
+use blam_shade::shader_library::ShaderSources;
 use blam_sim::render::render_patchy_fog_halo2::{PatchyFogDefinition, PatchyFogView, halo2_patchy_fog_load, patchy_fog_draws, render_patchy_fog};
 use blam_sim::render::render_view::{View, view_frame_of};
 use blam_sim::render_methods::render_method_forms::BitmapUse;
+use blam_sim::render_methods::shader_files::TagShaderFiles;
 use blam_sim::scenario::scenario_fog_halo2::{Halo2FogLevel, Halo2RenderFog, PatchyFog, fog_rows};
 use blam_sim::scenario::scenario_level_assembly::LevelAssembly;
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
@@ -26,7 +32,7 @@ use crate::render::render_stages::{Content, DrawOverrides, StageDesc, StageKind,
 use crate::render::render_view_features::{H2FogView, H2ScreenFog};
 use crate::render::screen_postprocess_halo2::{
     BlobQuad, BlobRecipe, BlobVertex, H2BlobMaterial, ScreenCoord, ScreenVertex, TARGET_FORMAT,
-    depth_digits, gradient_texture, into_color, into_picture, screen_state, view_planes,
+    depth_digits, gradient_texture, into_color, into_picture, screen_state, screen_vertex, view_planes,
 };
 use crate::render::views::game_views::{Halo2Game, Halo2View, Halo2ViewState};
 use crate::render_methods::render_method_submit::{DrawContext, EntryName, MaterialPasses, MaterialTexture};
@@ -138,14 +144,15 @@ impl Halo2Fog {
         let noise = load_noise(cx, &level.fog, textures);
         let mut feature = Self { assembly: Arc::clone(assembly), quad: None, noise, atmosphere: false, sky: false, patchy: [None; 2] };
         if let Some(library) = H2BlobMaterial::library(cx) {
+            let sources = TagShaderFiles::new(cx.tags);
             let mut passes = Vec::new();
-            feature.atmosphere = add(cx, &mut passes, atmosphere_material(&library, textures, false)).is_some();
-            feature.sky = add(cx, &mut passes, atmosphere_material(&library, textures, true)).is_some();
+            feature.atmosphere = add(cx, &mut passes, atmosphere_material(&library, &*sources, textures, false)).is_some();
+            feature.sky = add(cx, &mut passes, atmosphere_material(&library, &*sources, textures, true)).is_some();
             if let Some(fallback) = feature.noise.first().and_then(|noise| noise.images.first()) {
                 for (i, roles) in PATCHY_PASSES.into_iter().enumerate() {
                     let [layers, composite] = roles;
-                    let layers = add(cx, &mut passes, patchy_material(&library, layers, fallback, false, i != 0));
-                    let composite = add(cx, &mut passes, patchy_material(&library, composite, fallback, true, i != 0));
+                    let layers = add(cx, &mut passes, patchy_material(&library, &*sources, layers, fallback, false, i != 0));
+                    let composite = add(cx, &mut passes, patchy_material(&library, &*sources, composite, fallback, true, i != 0));
                     if let (Some(layers), Some(_)) = (layers, composite) {
                         feature.patchy[i] = Some(std::array::from_fn(|slot| layers.texture_index(slot as u32)));
                     }
@@ -218,6 +225,7 @@ impl FrameFeature<Halo2Game> for Halo2Fog {
             sky_alpha: if out.sky.is_some() { fog.sky_fog_alpha } else { 0.0 },
             screen,
             render: Some(Arc::new(fog)),
+            assembly: Some(Arc::clone(&self.assembly)),
         });
     }
 
@@ -287,7 +295,8 @@ fn add(cx: &LoadCx<'_>, passes: &mut Vec<Arc<dyn MaterialPasses>>, material: Res
     }
 }
 
-fn atmosphere_material(library: &Library, textures: &TextureTable, sky: bool) -> Result<Arc<H2BlobMaterial>, String> {
+fn atmosphere_material(library: &Library, sources: &dyn ShaderSources, textures: &TextureTable, sky: bool) -> Result<Arc<H2BlobMaterial>, String> {
+    let vertex = screen_vertex(sources, if sky { 0 } else { 4 })?;
     let (blend, constant) = fog_blend();
     let (role, entry, compare, constants): (_, _, _, &[_]) = if sky {
         (Role::FogSky, SKY, wgpu::CompareFunction::GreaterEqual, &["fog_sky_color"])
@@ -296,7 +305,7 @@ fn atmosphere_material(library: &Library, textures: &TextureTable, sky: bool) ->
     };
     H2BlobMaterial::new(library, role, BlobRecipe {
         entry,
-        vertex: BlobVertex::Screen,
+        vertex: BlobVertex::Screen(&vertex),
         state: screen_state(blend, compare),
         blend_constant: Some(constant),
         texture: &|slot| if slot == 0 { depth_digits() } else { gradient_texture(textures) },
@@ -322,7 +331,8 @@ fn atmosphere_material(library: &Library, textures: &TextureTable, sky: bool) ->
     })
 }
 
-fn patchy_material(library: &Library, (role, entry): (Role, EntryName), noise: &MaterialTexture, composite: bool, separate: bool) -> Result<Arc<H2BlobMaterial>, String> {
+fn patchy_material(library: &Library, sources: &dyn ShaderSources, (role, entry): (Role, EntryName), noise: &MaterialTexture, composite: bool, separate: bool) -> Result<Arc<H2BlobMaterial>, String> {
+    let vertex = screen_vertex(sources, if composite { 3 } else { 4 })?;
     let (blend, constant) = fog_blend();
     let constants: &[_] = match (composite, separate) {
         (false, _) => &["layers"],
@@ -331,7 +341,7 @@ fn patchy_material(library: &Library, (role, entry): (Role, EntryName), noise: &
     };
     H2BlobMaterial::new(library, role, BlobRecipe {
         entry,
-        vertex: BlobVertex::Screen,
+        vertex: BlobVertex::Screen(&vertex),
         state: screen_state(if composite { blend } else { BlendKey::NONE }, wgpu::CompareFunction::Always),
         blend_constant: composite.then_some(constant),
         texture: &|slot| match (composite, slot) {

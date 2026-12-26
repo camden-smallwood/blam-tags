@@ -122,6 +122,7 @@ pub fn base_defines(
     let stage = match stage {
         Stage::Vertex => "VERTEX_SHADER",
         Stage::Pixel => "PIXEL_SHADER",
+        Stage::Compute => "COMPUTE_SHADER",
     };
     let mut defines = vec![
         ("vertex_type", vertex),

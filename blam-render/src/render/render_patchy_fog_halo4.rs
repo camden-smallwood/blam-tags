@@ -1,5 +1,6 @@
 //! Halo 4's patchy fog: explicit shader 56, a quarter-size density pass
-//! followed by the fog sheet apply (Sapien `0x14090D980`).
+//! followed by the fog sheet apply (Halo 4 Sapien `0x140C9A630`,
+//! Halo 2 Anniversary Sapien `0x140C9D8B0`).
 
 use std::{ops::Range, sync::Arc};
 
@@ -188,13 +189,15 @@ impl MaterialPasses for SortedPatchy {
     }
 }
 
-fn view_depth(view: &View) -> (f32, [f32; 4]) {
+/// The stored depth one unit ahead of the eye, and the row that turns a stored
+/// depth into `-1` and `1 / distance`.
+pub(super) fn view_depth(view: &View) -> (f32, [f32; 4]) {
     let p = view.projection;
     (p[3][2] - p[2][2], [0.0, -p[2][3] / p[3][2], -1.0, p[2][2] / p[3][2]])
 }
 
 /// The stored screen position already follows the renderer's clip convention.
-fn proj_to_world_relative(view: &View) -> Option<[f32; 16]> {
+pub(super) fn proj_to_world_relative(view: &View) -> Option<[f32; 16]> {
     let mut matrix = invert(&view.view_projection())?;
     for column in &mut matrix {
         for (axis, eye) in view.position.into_iter().enumerate() {

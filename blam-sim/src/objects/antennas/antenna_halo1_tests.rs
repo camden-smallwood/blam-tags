@@ -19,7 +19,7 @@ fn segment(offset: [f32; 3], image: u16) -> AntennaVertex {
 fn quads(vertices: Vec<AntennaVertex>) -> Vec<VolumeQuad> {
     let antenna = AntennaDefinition {
         tag: TagReference::default(), marker: String::new(), bitmap: None, vertices,
-        curve: None, spring: None, fade_pixels: 100.0, shader: None, classic: true, total_length: 0.1,
+        curve: None, spring: None, fade_pixels: 100.0, shader: None, classic: true, chained: true, total_length: 0.1,
         constants: PhysicsConstants::of(GameId::HaloCe),
     };
     let mut points = Vec::new();
@@ -71,6 +71,56 @@ fn a_pitched_antenna_vertex_bends_its_link_off_the_last() {
     assert!((start(&quads[1])[0] - 0.05).abs() < 1e-5, "{:?}", start(&quads[1]));
     assert!((end(&quads[1])[0] - 0.1).abs() < 1e-5, "{:?}", end(&quads[1]));
     assert!((end(&quads[1])[2] - 1.0).abs() < 0.02);
+}
+
+/// Halo 2 draws an antenna, and so keeps it awake, with the object its own hangs
+/// on (0x8210B0), however far off the antenna is; one that no view draws
+/// stands still (0xA67710).
+#[test]
+fn a_halo2_antenna_sleeps_by_the_root_of_its_object() {
+    use crate::animations::clip_poses::ObjectClips;
+    use crate::effects::effects::started::StartedEffects;
+    use crate::effects::particles::collision_heap::ParticleHeap;
+    use crate::effects::surroundings::GridSurroundings;
+    use crate::game::world_clock::WorldClock;
+    use crate::objects::object_placement::{LevelObjects, test_placed_object};
+    use crate::objects::object_states::ObjectMoment;
+    use crate::render::rasterizer_performance_throttles::LevelThrottles;
+    use crate::render::render_view::{look_along, reversed_projection};
+    use blam_tags::math::matrix_math::translation;
+
+    let forward = [1.0, 0.0, 0.0];
+    let eyes = [View {
+        forward,
+        view: look_along([0.0; 3], forward, [0.0, 0.0, 1.0]),
+        projection: reversed_projection(std::f32::consts::FRAC_PI_2, 1.0, 0.1, None),
+        ..View::default()
+    }];
+    let tags = crate::tag_files::test_kits::documents(GameId::Halo2, Vec::new()).tags();
+    let followed = |root: f32| {
+        let mut child = test_placed_object(0, "", translation([-50.0, 0.0, 0.0]));
+        child.parent = Some(ObjectIndex(0));
+        let objects = vec![test_placed_object(0, "", translation([root, 0.0, 0.0])), child];
+        let mut states = ObjectStates::new(Arc::new(LevelObjects { game: GameId::Halo2, objects, ..LevelObjects::default() }), &ObjectClips::new(&tags));
+        let mut world = AntennaWorld::new(vec![super::tests::carried(Arc::new(super::tests::halo2_antenna()), 1)]);
+        let mut clock = WorldClock::for_game(GameId::Halo2);
+        let mut step = |world: &mut AntennaWorld, states: &ObjectStates| {
+            let step = clock.advance_ticks(1);
+            world.step(&WorldStep {
+                states, started: &StartedEffects::default(), around: &GridSurroundings { floor: -1.0e6 },
+                moment: ObjectMoment { time: clock.seconds(), dt: step.seconds() as f32, step, eyes: &eyes },
+                throttles: &LevelThrottles::default(), heap: &ParticleHeap::default(),
+            });
+        };
+        for _ in 0..8 {
+            step(&mut world, &states);
+        }
+        states.set_transform(ObjectIndex(1), translation([-60.0, 0.0, 0.0]));
+        step(&mut world, &states);
+        world.runs.values().next().expect("its antenna").points()[0][0]
+    };
+    assert_eq!(followed(10.0), -60.0, "its root is in the view");
+    assert_eq!(followed(-30.0), -50.0, "nothing of it is");
 }
 
 #[test]

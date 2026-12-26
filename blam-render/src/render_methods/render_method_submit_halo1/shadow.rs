@@ -18,8 +18,8 @@
 //! holds the base map's alpha as it is.
 //!
 //! A shader with `not alpha-tested` binds nothing: t0 holds what the draw
-//! before left there, which no draw of ours can repeat. It is drawn here as
-//! the shared solid caster is, all of its pixels 1.
+//! before left there, which no draw of ours can repeat. It is drawn here
+//! solid, all of its pixels 1.
 
 use crate::render_methods::render_method_submit_dx9::Dx9DrawPass;
 use crate::render_methods::render_method_submit_halo1::base::{RGB, cull, map, request, wrapped};

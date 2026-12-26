@@ -3,11 +3,17 @@
 //!
 //! - **Halo 3, ODST and Reach** draw through the kit's own HUD shaders
 //!   (`chud_meter`), which the shader library knows as shaders of the engine.
-//! - **Halo 2 and CE** draw through the kit's own too, each over the `screen`
-//!   vertex shader: Halo 2's `pixel_shaders_dx9`, CE's `shaders\\fx`. Their
-//!   vertices come placed on the screen ([`HudPass::placed`]).
+//! - **Halo 2 and CE** draw through the kit's own too: Halo 2's
+//!   `pixel_shaders_dx9` over the `screen` vertex shader, CE's `shaders\\fx`
+//!   over `screen.vsh`, `screen2.vsh` or `convolution.vsh`. Their vertices come
+//!   placed on the screen ([`HudPass::placed`]).
 //! - **Bitmaps** ([`Look::Bitmaps`](super::chud_draw::Look)) draw each bitmap as
-//!   it is, bent through the curvature by `BITMAPS_VERTEX`.
+//!   it is, bent through the curvature by `BITMAPS_VERTEX`. This look is the
+//!   app's, for every game and without the kit's shader source. No one
+//!   shader of the games draws it: Halo 3's and Reach's read a bitmap's channels
+//!   as masks for the widget's colors (`chud_simple`: green picks one of two,
+//!   blue adds a third).
+//!   [`Look::Game`](super::chud_draw::Look) never falls back to it.
 //!
 //! Every vertex stage also reads the HUD's own block (`HUD_BLOCK`): its
 //! placement, for our vertex stage, and [`HudVertex::clip`], which every stage
@@ -36,11 +42,12 @@ pub struct HudPass {
     /// own block is not in it.
     pub interface: Arc<WgpuInterface>,
     /// Its vertices are sent in clip space, placed on the whole screen,
-    /// with the bitmap's own texture coordinates and a white color, as
-    /// Halo 2 and CE send theirs; else across the sprite, 0 to 1.
+    /// with the bitmap's own texture coordinates and the widget's vertex
+    /// color, as Halo 2 (white) and CE send theirs; else across the sprite, 0
+    /// to 1.
     pub placed: bool,
     /// What the vertex stage of a placed pass reads: it leaves the vertices
-    /// where they are.
+    /// where they are. A widget can give rows of its own in their place.
     pub vertex_registers: Registers,
     /// The register of a texture that is sampled without a filter.
     pub point_sampled: Option<u32>,

@@ -398,6 +398,7 @@ fn generic_pass(shader: &Halo1GenericShader, image: u32, place: Dx9Place) -> Dx9
     }
     function += "main";
     let mut pass = transparent_pass(transparent, "transparent_generic_shader.psh", &function, image);
+    pass.map_registers = if transparent.maps.is_empty() { 0 } else { 8 };
     pass.constants = constants;
     pass.ce_sky_fog = sky_fog.then_some(fade_stage as u32);
     pass
@@ -445,6 +446,7 @@ fn chicago_pass(shader: &Halo1ChicagoShader, image: u32, sky: bool) -> Dx9DrawPa
 
     let function = if transparent.first_map.is_cube() { "#define USE_CUBE 1\nmain" } else { "#define USE_CUBE 0\nmain" };
     let mut pass = transparent_pass(transparent, "chicago_shader.psh", function, image);
+    pass.map_registers = 8;
     pass.constants = constants;
     pass.ce_sky_fog = sky_fog.then_some(0);
     pass
@@ -521,6 +523,24 @@ mod tests {
             vertex: Halo1Vertex::Kit(file), ..
         } if file == "transparent_generic_lit.vsh"));
         assert!(matches!(first(Dx9Place::Object), PassRequest::Halo1 { vertex: Halo1Vertex::TransparentLit, .. }));
+    }
+
+    /// MCC Sapien `0x7B1800` uploads the transforms of a generic that has a map,
+    /// `0x7B22D0` a chicago's always. A layer has its own.
+    #[test]
+    fn a_group_fills_the_registers_of_its_maps() {
+        let stage = Halo1StageMap {
+            bitmap: BitmapUse::Empty(DefaultImage::OpaqueBlack),
+            unfiltered: false,
+            address: [Dx9Address::Wrap; 3],
+            alpha_replicate: false,
+            color_function: ChicagoFunction::Current,
+            alpha_function: ChicagoFunction::Current,
+        };
+        let generic = |transparent| Halo1Shader::TransparentGeneric(Halo1GenericShader { transparent, stages: Box::default() });
+        let filled = |shader: &Halo1Shader| transparent_passes(shader, 0, Dx9Place::Structure).iter().map(|pass| pass.map_registers).collect::<Vec<_>>();
+        assert_eq!(filled(&generic(Halo1TransparentShader { maps: [stage].into(), ..plain() })), [8]);
+        assert_eq!(filled(&generic(Halo1TransparentShader { extra_layers: [chicago(plain())].into(), ..plain() })), [8, 0]);
     }
 
     /// The layers come first, each in full, under the surface's own entry.

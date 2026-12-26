@@ -21,6 +21,7 @@ pub(super) fn read_contrail_halo2(cx: &BuildContext<'_>) -> Result<ClassicTrailD
     let root = tag.root();
     let blend = ContrailBlend::Halo2 {
         blend: blend_named(&root.option("framebuffer blend function")),
+        nonlinear_tint: root.has_flag("shader flags", "nonlinear tint"),
         own_color: root.has_flag("flags", "dont't inherit object change color"),
     };
     let contrail = ClassicTrailDefinition::read(cx, root, &ContrailRules::HALO2, blend, SortBias::default());
@@ -33,11 +34,14 @@ pub(super) fn read_contrail_halo2(cx: &BuildContext<'_>) -> Result<ClassicTrailD
     Ok(contrail)
 }
 
-/// What `framebuffer blend function` names. `subtract`, `component min` and
-/// the two constant color blends have no blend here, and draw as alpha blend.
+/// What `framebuffer blend function` names (halo2_tag_test `0x90ED60`). The
+/// game stops with an error at the two constant color blends (`0x9262B0`);
+/// they draw as alpha blend here.
 fn blend_named(name: &str) -> AlphaBlendMode {
     match name {
         "add" => AlphaBlendMode::Additive,
+        "subtract" => AlphaBlendMode::RevSubtract,
+        "component min" => AlphaBlendMode::Minimum,
         "multiply" => AlphaBlendMode::Multiply,
         "double multiply" => AlphaBlendMode::DoubleMultiply,
         "alpha-multiply add" => AlphaBlendMode::PreMultipliedAlpha,
@@ -61,9 +65,13 @@ pub(super) fn point_velocity(contrail: &ClassicTrailDefinition, forward: [f32; 3
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blam_tags::game::GameId;
 
-    /// `framebuffer blend function` by its option name. What the four without
-    /// a blend here draw as is not the game's, so it is not held.
+    use crate::effects::trail_world::TrailDefinition;
+    use crate::tag_files::test_kits::kit;
+
+    /// `framebuffer blend function` by its option name. The two the game does
+    /// not draw are not held.
     #[test]
     fn a_blend_comes_from_its_option_name() {
         assert_eq!(blend_named("add"), AlphaBlendMode::Additive);
@@ -72,6 +80,25 @@ mod tests {
         assert_eq!(blend_named("multiply"), AlphaBlendMode::Multiply);
         assert_eq!(blend_named("double multiply"), AlphaBlendMode::DoubleMultiply);
         assert_eq!(blend_named("component max"), AlphaBlendMode::Maximum);
+        assert_eq!(blend_named("component min"), AlphaBlendMode::Minimum);
+        assert_eq!(blend_named("subtract"), AlphaBlendMode::RevSubtract);
         assert_eq!(blend_named("none"), AlphaBlendMode::Opaque);
+    }
+
+    /// With `BLAM_TEST_H2EK`: the battle rifle's contrail adds and has
+    /// `nonlinear tint`; the hunter's beam has `sort bias` alone.
+    #[test]
+    fn kit_contrails_read_nonlinear_tint() {
+        let Some(kit) = kit(GameId::Halo2) else { return };
+        let tags = kit.tags();
+        for (path, flagged) in [
+            (r"effects\objects\weapons\rifle\battle_rifle\battle_rifle_bullet", true),
+            (r"effects\objects\characters\hunter\hunter_beam", false),
+        ] {
+            let trail = tags.runtime::<TrailDefinition>((b"cont", path), &()).unwrap_or_else(|error| panic!("{path}: {error}"));
+            let TrailDefinition::Classic(trail) = &*trail else { panic!("{path}: a classic contrail") };
+            let ContrailBlend::Halo2 { blend, nonlinear_tint, .. } = trail.blend else { panic!("{path}: Halo 2's blend") };
+            assert_eq!((blend, nonlinear_tint), (AlphaBlendMode::Additive, flagged), "{path}");
+        }
     }
 }

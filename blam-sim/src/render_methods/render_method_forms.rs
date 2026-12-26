@@ -36,7 +36,7 @@ use crate::bitmaps::bitmap_images::{LodBias, Sampler, reach_lod_bias};
 use crate::objects::object_functions::names::FunctionName;
 use crate::render::parameter_animation::{Gen3Animated, Gen3Animation, Gen3Clock, MaterialFunction};
 use crate::render::render_blend::RenderMethodDefinitionBlend;
-use crate::render_methods::material_halo4::h4_sampler;
+use crate::render_methods::material_halo4::{h4_extern_texture, h4_sampler};
 use crate::render_methods::material_submit_halo4::{H4Submit, HologramKind};
 use crate::render_methods::material_resolve::slots::{MATERIAL_SLOT_PARAMETERS, SLOT_PARAMETERS, TextureSlot};
 use crate::render_methods::render_method_definitions::{DecalRenderPass, RenderMethodCategory, RenderMethodOptions};
@@ -279,7 +279,6 @@ pub enum ExternTexture {
     AnalyticGobo,
     SunGel,
     CloudTexture,
-    WetnessRipples,
     TableCc0236,
     TableDd0236,
     TableC78d78,
@@ -287,6 +286,9 @@ pub enum ExternTexture {
     Default(DefaultImage),
     /// Reach's per-BSP packed vertex wetness bitmap, read by a vertex load.
     VertexWetness,
+    /// `depth_map` of Halo 3's `soft_fade`: the scene's depth by the camera
+    /// planes that `common.fx` compiles in.
+    SoftFadeDepth,
 }
 
 /// One bitmap of a finished shader. The bitmap's header gives its size, format
@@ -1274,9 +1276,10 @@ impl ShaderReader<'_, '_> {
         let authored = source.bitmap.as_deref().filter(|path| !path.is_empty());
         let baked = Some(texture.bitmap.as_str()).filter(|path| *path != DEFAULT_BITMAP);
         let unresolved = || [&source.bitmap_path, &declared.bitmap_path].into_iter().map(String::as_str).find(|path| !path.is_empty());
-        let bitmap = match authored.or(baked).or_else(unresolved) {
-            Some(path) => self.parameter_bitmap(path, kind, reading)?.0,
-            None => self.empty(kind),
+        let bitmap = match (h4_extern_texture(texture), authored.or(baked).or_else(unresolved)) {
+            (Some(picture), _) => BitmapUse::Extern(picture),
+            (None, Some(path)) => self.parameter_bitmap(path, kind, reading)?.0,
+            (None, None) => self.empty(kind),
         };
         Ok(MethodBitmap {
             bitmap,

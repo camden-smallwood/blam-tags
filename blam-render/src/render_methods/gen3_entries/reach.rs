@@ -8,7 +8,7 @@ use blam_tags::render_method::AlphaBlendMode;
 use super::halo3::{CHANGE_COLORS, NO_CAMOUFLAGE, after_the_lights, before_the_lights, bump_decal, specular_decal};
 use super::{
     ALBEDO, CAMO, CAMO_OPAQUE, CubeChoice, DECAL, DECAL_ALBEDO_ENTRY, DECAL_BUMP_ENTRY, DECAL_LIT_ENTRY, DYNAMIC_LIGHT, EntryCase, EntrySpec,
-    ExposureForm, FogRule, GameMeshes, LIT, LIT_WITHOUT_TRANSFER, LodBiasRule, MARKING_STENCIL_REFERENCE, MeshLayout, RGB, RGBA, SINGLE_PASS, SINGLE_PASS_FAR, SamplerSlots, TRANSPARENT_WITHOUT_TRANSFER,
+    ExposureForm, FogRule, GameMeshes, LIT, LIT_WITHOUT_TRANSFER, LodBiasRule, MARKING_STENCIL_REFERENCE, MeshLayout, RGB, RGBA, SINGLE_PASS, SINGLE_PASS_FAR, SINGLE_PASS_WITHOUT_TRANSFER, TRANSPARENT_WITHOUT_TRANSFER,
     ShaderEntry, StateRule, Z_PREPASS, alpha_tested, always, blend_state, camouflage, clusters_and_instances, decal_bias, early_decal, finished_method,
     for_a_light, is_blended, is_opaque, is_painted, is_probe_lit, joined, late_decal, lit, modulates_specular, over, part_decal, point,
     scenario_decal_state, see_through, solid, solid_with_holes, specular_multiplier, surface,
@@ -104,6 +104,18 @@ pub static REACH_STRUCTURE: &[EntrySpec] = &joined::<{ 2 * STRUCTURE.len() + STR
     STRUCTURE_BY_KIND,
 ]);
 
+/// A rain blocker in the shelter map. The walk (0x140BB39D0) asks for entry 10
+/// whatever the blend is (0x140B9DE90), and `invis`, the shader of invisible
+/// blockers, adds: a blended surface casts here, and in no other map.
+pub static REACH_RAIN_BLOCKER: &[EntrySpec] = &[
+    on_an_instance(level(SHADOW_GENERATE, point("shadow_generate"), with_holes, StateRule::Shadow)),
+    on_an_instance(level(SHADOW_GENERATE, point("albedo"), always, StateRule::Shadow)),
+];
+
+fn with_holes(case: &EntryCase<'_>) -> bool {
+    alpha_tested(case.form)
+}
+
 fn two_pass(case: &EntryCase<'_>) -> bool {
     solid(case) && !is_foliage(case.form)
 }
@@ -178,15 +190,24 @@ fn blended_late_decal(case: &EntryCase<'_>) -> bool {
 /// Sapien 0x140B9DE90); else the object's probe. The other transfer orders are
 /// lit by the probe alone.
 ///
-/// Foliage on an object draws in two passes as every other shader.
+/// **Foliage** `cannot render two pass` here as on the structure: the game sets
+/// the flag when it loads the model (Sapien 0x14062BBF0), the passes 1 and 2
+/// leave such a part out and pass 6 takes it (0x140BAEDC0).
+///
+/// **No depth before the albedo.** The game lays that of whole objects' parts
+/// without an alpha test (Sapien 0x140BB2380). The same parts then draw opaque
+/// at that depth and write every flag of the stencil, so no picture shows it.
 const OBJECT: &[EntrySpec] = &[
-    object(ALBEDO, point("albedo"), solid, StateRule::Opaque),
-    object(LIT, point("static_per_vertex_color"), solid_painted, StateRule::Lit),
-    object(LIT, point("static_prt_ambient"), solid_ambient, StateRule::Lit),
-    object(LIT, point("static_sh"), solid, StateRule::Lit),
-    object(LIT, point("static_per_vertex"), solid, StateRule::Lit),
-    object(LIT, point("default"), solid, StateRule::Lit),
-    object(LIT, point("albedo"), solid, StateRule::Lit),
+    object(ALBEDO, point("albedo"), two_pass, StateRule::Opaque),
+    object(LIT, point("static_per_vertex_color"), two_pass_painted, StateRule::Lit),
+    object(LIT, point("static_prt_ambient"), two_pass_ambient, StateRule::Lit),
+    object(LIT, point("static_sh"), two_pass, StateRule::Lit),
+    object(LIT, point("static_per_vertex"), two_pass, StateRule::Lit),
+    object(LIT, point("default"), two_pass, StateRule::Lit),
+    object(LIT, point("albedo"), two_pass, StateRule::Lit),
+    object(SINGLE_PASS, point("static_per_vertex_color"), foliage_painted, StateRule::Opaque),
+    object(SINGLE_PASS, point("single_pass_single_probe_ambient"), foliage_ambient, StateRule::Opaque),
+    object(SINGLE_PASS, point("single_pass_single_probe"), foliage_by_the_probe, StateRule::Opaque),
     object(TRANSPARENT_ENTRY, point("static_per_vertex_color"), see_through_painted, StateRule::Blend),
     object(TRANSPARENT_ENTRY, point("single_pass_single_probe_ambient"), see_through_ambient, StateRule::Blend),
     object(TRANSPARENT_ENTRY, point("single_pass_single_probe"), see_through, StateRule::Blend),
@@ -210,10 +231,11 @@ const OBJECT: &[EntrySpec] = &[
 /// The PRT switch of an object page off: a part with transfer is lit as one
 /// without it. No level draws these, so only an object page's list has them.
 const WITHOUT_TRANSFER: &[EntrySpec] = &[
-    object(LIT_WITHOUT_TRANSFER, point("static_sh"), solid_ambient, StateRule::Lit),
-    object(LIT_WITHOUT_TRANSFER, point("static_per_vertex"), solid_ambient, StateRule::Lit),
-    object(LIT_WITHOUT_TRANSFER, point("default"), solid_ambient, StateRule::Lit),
-    object(LIT_WITHOUT_TRANSFER, point("albedo"), solid_ambient, StateRule::Lit),
+    object(LIT_WITHOUT_TRANSFER, point("static_sh"), two_pass_ambient, StateRule::Lit),
+    object(LIT_WITHOUT_TRANSFER, point("static_per_vertex"), two_pass_ambient, StateRule::Lit),
+    object(LIT_WITHOUT_TRANSFER, point("default"), two_pass_ambient, StateRule::Lit),
+    object(LIT_WITHOUT_TRANSFER, point("albedo"), two_pass_ambient, StateRule::Lit),
+    object(SINGLE_PASS_WITHOUT_TRANSFER, point("single_pass_single_probe"), foliage_ambient, StateRule::Opaque),
     object(TRANSPARENT_WITHOUT_TRANSFER, point("single_pass_single_probe"), see_through_ambient, StateRule::Blend),
     object(TRANSPARENT_WITHOUT_TRANSFER, point("static_sh"), see_through_ambient, StateRule::Blend),
     object(TRANSPARENT_WITHOUT_TRANSFER, point("static_per_vertex"), see_through_ambient, StateRule::Blend),
@@ -226,12 +248,28 @@ pub static REACH_OBJECT: &[EntrySpec] = OBJECT;
 /// An object page's: [`REACH_OBJECT`] and the parts lit without transfer.
 pub static REACH_OBJECT_PAGE: &[EntrySpec] = &joined::<{ OBJECT.len() + WITHOUT_TRANSFER.len() }>(&[OBJECT, WITHOUT_TRANSFER]);
 
-fn solid_painted(case: &EntryCase<'_>) -> bool {
-    solid(case) && is_painted(case)
+fn two_pass_painted(case: &EntryCase<'_>) -> bool {
+    two_pass(case) && is_painted(case)
 }
 
-fn solid_ambient(case: &EntryCase<'_>) -> bool {
-    solid(case) && !is_painted(case) && case.prt == PrtKind::Ambient
+fn has_ambient_transfer(case: &EntryCase<'_>) -> bool {
+    !is_painted(case) && case.prt == PrtKind::Ambient
+}
+
+fn two_pass_ambient(case: &EntryCase<'_>) -> bool {
+    two_pass(case) && has_ambient_transfer(case)
+}
+
+fn foliage_painted(case: &EntryCase<'_>) -> bool {
+    solid_foliage(case) && is_painted(case)
+}
+
+fn foliage_ambient(case: &EntryCase<'_>) -> bool {
+    solid_foliage(case) && has_ambient_transfer(case)
+}
+
+fn foliage_by_the_probe(case: &EntryCase<'_>) -> bool {
+    solid_foliage(case) && !is_painted(case) && !has_ambient_transfer(case)
 }
 
 fn see_through_painted(case: &EntryCase<'_>) -> bool {
@@ -239,7 +277,7 @@ fn see_through_painted(case: &EntryCase<'_>) -> bool {
 }
 
 fn see_through_ambient(case: &EntryCase<'_>) -> bool {
-    see_through(case) && !is_painted(case) && case.prt == PrtKind::Ambient
+    see_through(case) && has_ambient_transfer(case)
 }
 
 // ----------------------------------------------------------- decals, water
@@ -326,7 +364,6 @@ impl Gen3Rules {
         exposure: ExposureForm::Reach,
         change_colors: CHANGE_COLORS,
         lod_bias: LodBiasRule::ViewHeight,
-        samplers: SamplerSlots::PerTexture,
         camo_factor: NO_CAMOUFLAGE,
         tree_timer,
         environment_blend,
@@ -348,7 +385,8 @@ fn tree_timer(time: f32) -> [f32; 4] {
 /// Sapien 0x140B5A0E0 computes this offset in scratch storage. Whether
 /// 0x140B5A710 submits it to 0x570001 for ordinary draws still needs a
 /// capture. Use the signed stored byte, without the Xbox size adjustment.
-fn environment_blend(cube: Option<CubeChoice>) -> [f32; 4] {
-    let sharpness = cube.map_or(0.0, |cube| f32::from(cube.sharpness as i8) * 0.25 - 6.0);
-    [sharpness, 0.0, 0.0, 1.0]
+/// `templated\environment_mapping` reads x, y and w.
+fn environment_blend(cubes: [Option<CubeChoice>; 2], blend: f32) -> [f32; 4] {
+    let [first, second] = cubes.map(|cube| cube.map_or(0.0, |cube| f32::from(cube.sharpness as i8) * 0.25 - 6.0));
+    [first, second, 0.0, blend]
 }

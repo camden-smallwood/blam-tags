@@ -194,6 +194,11 @@ pub struct Dx9DrawPass {
     /// Halo CE's `scale first map with distance` (0x7B1800, 0x7B22D0): the
     /// scales in rows 0 and 1 times the depth of the object along the view.
     pub first_map_by_distance: bool,
+    /// Halo CE: how many registers from c13 on the group's draw fills with its
+    /// maps' transforms (rows 0 and on), over whatever they held: eight for a
+    /// generic with a map (MCC Sapien `0x7B1800`) and for both chicagos
+    /// (`0x7B22D0`, `0x7B2F90`), six for a plasma (`0x7B3BB0`).
+    pub map_registers: u8,
     /// Constant components the object's change colors fill: register,
     /// component, color.
     pub change_colors: Vec<(u32, usize, usize)>,
@@ -271,6 +276,7 @@ impl Dx9DrawPass {
             texture_rows: [[0.0; 4]; DX9_TEXTURE_ROWS],
             tints: Dx9Tints::default(),
             first_map_by_distance: false,
+            map_registers: 0,
             change_colors: Vec::new(),
             camo_amounts: Vec::new(),
             externs: Vec::new(),
@@ -296,9 +302,6 @@ impl Dx9DrawPass {
 
 /// Any size, any distance.
 pub(crate) const ALWAYS: Range<f32> = 0.0..f32::INFINITY;
-
-/// Reflection vectors in the game carry a scale of about 2.
-pub const DX9_REFLECTION_SCALE: f32 = 2.0;
 
 /// Rows of an identity 2D transform: `x` in even registers, `y` in odd ones.
 pub fn identity_rows() -> [[f32; 4]; DX9_TEXTURE_ROWS] {

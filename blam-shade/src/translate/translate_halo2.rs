@@ -42,19 +42,40 @@ const INCOMPLETE: &str = "The pixel shader file is incomplete.";
 /// left out reads 0), under the pass's alpha test. The game's own rule for a
 /// test against 0 counts: `greater` drops what is fully transparent.
 pub fn translate_halo2(text: &str, cases: &[(Box<str>, i32)], alpha_test: Option<AlphaTest>) -> Result<Dx9Pixel, ShaderFault> {
-    translate_halo2_with_mip_bias(text, cases, alpha_test, 0)
+    translate_halo2_with(text, cases, alpha_test, Halo2Variant::default())
 }
 
-/// As [`translate_halo2`], with the original Xbox mip bias on the indicated
-/// bitmap slots. The bias uses the current view, not the size at translation.
-pub(crate) fn translate_halo2_with_mip_bias(
-    text: &str, cases: &[(Box<str>, i32)], alpha_test: Option<AlphaTest>, og_xbox_mip_slots: u8,
+/// What of a pixel shader is not said by its cases and its alpha test.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Halo2Variant {
+    /// The bitmap slots with the original Xbox mip bias. The bias uses the
+    /// current view, not the size at translation.
+    pub og_xbox_mip_slots: u8,
+    /// The files' `MRT` branch: the depth as digits goes to a second target,
+    /// [`DEPTH_OUTPUT`]. The game compiles it as variant 2 of every pixel
+    /// shader (tag_test `0x915300`).
+    pub depth_target: bool,
+}
+
+/// The second output of a pixel stage with [`Halo2Variant::depth_target`]. A
+/// file without an `MRT` branch does not have it.
+pub(crate) const DEPTH_OUTPUT: &str = "layout(location = 1) out vec4 out_depth;";
+
+/// What the game divides the distance by for the digits of the depth, the same
+/// for every draw of a view (tag_test `0x69EF35`): c16 of each file. A stage
+/// with [`Halo2Variant::depth_target`] reads it from the View row, so that no
+/// draw has to bring it.
+const DEPTH_RANGE: &str = "zwriteout";
+
+/// As [`translate_halo2`], of `variant`.
+pub(crate) fn translate_halo2_with(
+    text: &str, cases: &[(Box<str>, i32)], alpha_test: Option<AlphaTest>, variant: Halo2Variant,
 ) -> Result<Dx9Pixel, ShaderFault> {
-    translated(text, cases, alpha_test, og_xbox_mip_slots)
+    translated(text, cases, alpha_test, variant)
         .map_err(|why| ShaderFault { what: "a Halo 2 pixel shader".to_owned(), why: ShaderFaultKind::Translate(why) })
 }
 
-fn translated(text: &str, cases: &[(Box<str>, i32)], alpha_test: Option<AlphaTest>, og_xbox_mip_slots: u8) -> Result<Dx9Pixel, String> {
+fn translated(text: &str, cases: &[(Box<str>, i32)], alpha_test: Option<AlphaTest>, variant: Halo2Variant) -> Result<Dx9Pixel, String> {
     let source = strip_block_comments(&text.replace("\r\n", "\n"));
     let (header, section) = select_section(&source, cases)?;
     if !section.match_indices("main").any(|(at, name)| section[at + name.len()..].trim_start().starts_with('(')) {
@@ -65,7 +86,7 @@ fn translated(text: &str, cases: &[(Box<str>, i32)], alpha_test: Option<AlphaTes
         .filter_map(|line| line.strip_prefix("#const"))
         .map(parse_constant)
         .collect::<Result<Vec<_>, _>>()?;
-    let lines = live_code(section, alpha_test)?;
+    let lines = live_code(section, alpha_test, variant.depth_target)?;
 
     let mut textures = Vec::new();
     let mut constants = Vec::new();
@@ -73,10 +94,12 @@ fn translated(text: &str, cases: &[(Box<str>, i32)], alpha_test: Option<AlphaTes
     // before `main` (Halo 2 Rebalanced's scopes).
     let mut helpers = String::new();
     let mut main = None;
+    let mut outputs = None;
     let mut lines = lines.iter().map(String::as_str);
     while let Some(code) = lines.next() {
-        if code.starts_with("struct ") {
-            lines.by_ref().take_while(|line| *line != "}").for_each(drop);
+        if let Some(name) = code.strip_prefix("struct ") {
+            let members: Vec<&str> = lines.by_ref().take_while(|line| *line != "}").collect();
+            outputs = outputs.or_else(|| two_outputs(name, &members));
         } else if code.contains("main(") {
             if lines.next() != Some("{") {
                 return Err(INCOMPLETE.to_owned());
@@ -91,6 +114,11 @@ fn translated(text: &str, cases: &[(Box<str>, i32)], alpha_test: Option<AlphaTes
             let _ = writeln!(helpers, "const {}", translate_statement(&renamed(constant)));
         } else {
             declaration(code, &mut textures, &mut constants)?;
+            if variant.depth_target {
+                for constant in constants.iter_mut().filter(|constant| constant.name == DEPTH_RANGE) {
+                    constant.value = Some(DEPTH_RANGE.to_owned());
+                }
+            }
         }
     }
     let Some((signature, body)) = main.filter(|(_, body)| word_count(body, "return") > 0) else {
@@ -98,12 +126,47 @@ fn translated(text: &str, cases: &[(Box<str>, i32)], alpha_test: Option<AlphaTes
     };
 
     let mut code = helpers;
-    code.push_str("vec4 pixel_main() {\n");
-    write_inputs(&mut code, signature, &body)?;
+    // What `main` returns, and where that goes.
+    let two = outputs.and_then(|outputs| Some((signature.strip_prefix(outputs.name)?.strip_prefix(' ')?, outputs)));
+    let (inputs, ending) = match &two {
+        Some((rest, TwoOutputs { name, color, depth })) => {
+            let _ = write!(code, "{DEPTH_OUTPUT}\nstruct {name} {{\n    vec4 {color};\n    vec4 {depth};\n}};\n{name} pixel_main() {{\n");
+            let ending = format!("    {name} drawn = pixel_main();\n    out_color = drawn.{color};\n    out_depth = drawn.{depth};\n");
+            (format!("float4 {rest}"), ending)
+        }
+        None => {
+            code.push_str("vec4 pixel_main() {\n");
+            (signature.to_owned(), "    out_color = pixel_main();\n".to_owned())
+        }
+    };
+    write_inputs(&mut code, &inputs, &body)?;
     code.push_str(&body);
-    let _ = write!(code, "}}\nvoid main() {{\n    out_color = pixel_main();\n{}}}\n", shaded_depth());
-    bias_samples(&mut code, &textures, og_xbox_mip_slots);
+    let _ = write!(code, "}}\nvoid main() {{\n{ending}{}}}\n", shaded_depth());
+    bias_samples(&mut code, &textures, variant.og_xbox_mip_slots);
+    if variant.depth_target && word_count(&code, DEPTH_RANGE) > 0 {
+        code.insert_str(0, &format!("#define {DEPTH_RANGE} vec4(1.0, 0.0, baboon_draw_params.x, 1.0)\n"));
+    }
     Ok(pixel_stage(&textures, registers, &code))
+}
+
+/// The struct a file's `MRT` branch returns: `COLOR0` and `COLOR1`.
+struct TwoOutputs<'a> {
+    name: &'a str,
+    color: &'a str,
+    depth: &'a str,
+}
+
+/// The struct `name` as such a return, if it is one. Its members come as
+/// `float4 color :COLOR0;`, however spaced.
+fn two_outputs<'a>(name: &'a str, members: &[&'a str]) -> Option<TwoOutputs<'a>> {
+    let member = |wanted: &str| {
+        members.iter().find_map(|member| {
+            let (variable, semantic) = member.strip_suffix(';')?.split_once(':')?;
+            let name = variable.trim().strip_prefix("float4 ")?;
+            semantic.trim().eq_ignore_ascii_case(wanted).then_some(name.trim())
+        })
+    };
+    Some(TwoOutputs { name: name.trim(), color: member("COLOR0")?, depth: member("COLOR1")? })
 }
 
 /// The generated DX11 sources use texture `.Sample` or the legacy DX11
@@ -281,11 +344,14 @@ fn parse_constant(text: &str) -> Result<ConstantBinding, String> {
 
 /// The section's code, one statement to a line, under what the game's compile
 /// defines.
-fn live_code(section: &str, alpha_test: Option<AlphaTest>) -> Result<Vec<String>, String> {
+fn live_code(section: &str, alpha_test: Option<AlphaTest>, depth_target: bool) -> Result<Vec<String>, String> {
     // A `;` in front makes a line a remark of the generator.
     let source: Vec<&str> = section.lines().filter(|line| !line.starts_with(';') || line.trim_end() == ";").collect();
     let reference = float_literal(alpha_test.map_or(0.0, |test| test.reference));
     let mut defines = vec![("DX11", "1")];
+    if depth_target {
+        defines.push(("MRT", "1"));
+    }
     if let Some(test) = alpha_test {
         defines.push(("ALPHA_TEST", reference.as_str()));
         defines.push(match test.compare {
@@ -475,6 +541,36 @@ mod tests {
         linked(&pixel).unwrap();
     }
 
+    /// The generated files' own shape: with a second target `main` returns
+    /// both colors; without one, and in a file with no such branch, one.
+    #[test]
+    fn the_mrt_branch_writes_a_second_target() {
+        let source = "float4 zwriteout : register(c16);\n\
+            struct MRT_return\n{\n    float4 color :COLOR0;\n    float4 depth :COLOR1;\n};\n\
+            #ifndef MRT\nfloat4 main(\n#else\nMRT_return main(\n#endif\n\
+            \x20   float4 pos_unused : SV_POSITION,\n    float4 color0 : COLOR0,\n    float4 tc7 : TEXCOORD7\n)\n\
+            #ifndef MRT\n    : COLOR\n#endif\n{\n    float4 r0 = color0;\n\
+            \x20   float linear_depth = tc7.w / zwriteout.z;\n    float3 depth_stripe;\n\
+            \x20   depth_stripe.r = floor(linear_depth*256)/256;\n    depth_stripe.g = frac(floor(linear_depth*65536)/256);\n\
+            \x20   depth_stripe.b = frac(floor(linear_depth*65536*256)/256);\n\
+            #ifndef MRT\n    return r0;\n#else\n    MRT_return retval;\n    retval.color = r0;\n\
+            \x20   retval.depth.rgb = depth_stripe.rgb;\n    retval.depth.a = r0.a;\n    return retval;\n#endif\n}\n";
+        let with_depth = Halo2Variant { depth_target: true, ..Halo2Variant::default() };
+        let two = translate_halo2_with(source, &[], None, with_depth).unwrap();
+        assert!(two.text.contains(DEPTH_OUTPUT), "{}", two.text);
+        assert!(two.text.contains("out_depth = drawn.depth;"), "{}", two.text);
+        // The range of the depth is the view's, not a register of each draw.
+        assert!(two.text.contains("baboon_draw_params.x") && !two.text.contains("c[16]"), "{}", two.text);
+        linked(&two).unwrap();
+        let one = translate_halo2(source, &[], None).unwrap();
+        assert!(!one.text.contains("out_depth") && !one.text.contains("MRT_return"), "{}", one.text);
+        assert!(one.text.contains("c[16].z") && !one.text.contains("baboon_draw_params"), "{}", one.text);
+        linked(&one).unwrap();
+        let plain = translate_halo2_with(FIXTURE, &[], None, with_depth).unwrap();
+        assert!(!plain.text.contains("out_depth"), "{}", plain.text);
+        linked(&plain).unwrap();
+    }
+
     #[test]
     fn original_xbox_bias_changes_only_the_selected_sampler_calls() {
         let source = "\
@@ -484,7 +580,7 @@ float4 main(float4 tc : TEXCOORD0) : COLOR {
     return s0tex.Sample(s0, tc.xy) + DX11_tex2Dproj(s0, tc) + DX11_tex2D(s1, tc.xy);
 }";
         let plain = translate_halo2(source, &[], None).unwrap();
-        let biased = translate_halo2_with_mip_bias(source, &[], None, 1).unwrap();
+        let biased = translate_halo2_with(source, &[], None, Halo2Variant { og_xbox_mip_slots: 1, ..Halo2Variant::default() }).unwrap();
         assert_eq!(plain.interface.textures, biased.interface.textures);
         assert!(!plain.text.contains("baboon_draw_params"));
         assert!(plain.text.contains("texture(s0,") && plain.text.contains("DX11_tex2Dproj(s0,"));
@@ -514,11 +610,11 @@ float4 main(float4 tc : TEXCOORD0) : COLOR {
     #[test]
     fn the_comparison_picks_its_branch() {
         let source = "#ifdef ALPHA_TEST\n#ifdef ALPHA_TEST_NOT_EQUAL\nnot_equal;\n#elif ALPHA_TEST_GREATER\ngreater;\n#elif ALPHA_TEST_LESS\nless;\n#endif\n#endif\n";
-        let live = |compare| live_code(source, Some(AlphaTest { compare, reference: 0.0 })).unwrap();
+        let live = |compare| live_code(source, Some(AlphaTest { compare, reference: 0.0 }), false).unwrap();
         assert_eq!(live(AlphaCompare::NotEqual), ["not_equal;"]);
         assert_eq!(live(AlphaCompare::Greater), ["greater;"]);
         assert_eq!(live(AlphaCompare::Less), ["less;"]);
-        assert!(live_code(source, None).unwrap().is_empty());
+        assert!(live_code(source, None, false).unwrap().is_empty());
     }
 
     #[test]
@@ -550,16 +646,16 @@ float4 main(float4 tc : TEXCOORD0) : COLOR {
 
     #[test]
     fn unbalanced_conditionals_are_errors() {
-        assert!(live_code("#ifdef DX11\n", None).is_err());
-        assert!(live_code("#endif\n", None).is_err());
+        assert!(live_code("#ifdef DX11\n", None, false).is_err());
+        assert!(live_code("#endif\n", None, false).is_err());
     }
 
     #[test]
     fn an_unknown_directive_in_live_code_is_refused_rather_than_dropped() {
-        assert!(live_code("#pragma once\na;\n", None).is_err());
+        assert!(live_code("#pragma once\na;\n", None, false).is_err());
         // A `#const` binding changes no code, and dead code may hold anything.
-        assert_eq!(live_code("; remark\n#const C1.rgb= $tint\na;\n", None).unwrap(), ["a;"]);
-        assert_eq!(live_code("#ifdef NOPE\n#if X\nb;\n#pragma once\n#endif\nc;\n#endif\nd;\n", None).unwrap(), ["d;"]);
+        assert_eq!(live_code("; remark\n#const C1.rgb= $tint\na;\n", None, false).unwrap(), ["a;"]);
+        assert_eq!(live_code("#ifdef NOPE\n#if X\nb;\n#pragma once\n#endif\nc;\n#endif\nd;\n", None, false).unwrap(), ["d;"]);
     }
 
     #[test]
@@ -597,7 +693,7 @@ float4 main(float4 tc : TEXCOORD0) : COLOR {
 
     /// With `BLAM_TEST_H2EK`, every variant of every pixel shader the kit
     /// ships links with a vertex stage and passes naga, under each kind of
-    /// alpha test.
+    /// alpha test, with a second target and without.
     #[test]
     fn every_kit_pixel_shader_validates() {
         let Some(root) = blam_tags::test_kits::kit_tags("BLAM_TEST_H2EK") else {
@@ -618,8 +714,9 @@ float4 main(float4 tc : TEXCOORD0) : COLOR {
             let name = entry.file_name().to_string_lossy().into_owned();
             let source = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
             for (index, cases) in variants(&source).iter().enumerate() {
-                for alpha_test in tests {
-                    let done = translate_halo2(&source, cases, alpha_test).map_err(|fault| fault.why);
+                for (alpha_test, depth_target) in tests.into_iter().flat_map(|test| [(test, false), (test, true)]) {
+                    let variant = Halo2Variant { depth_target, ..Halo2Variant::default() };
+                    let done = translate_halo2_with(&source, cases, alpha_test, variant).map_err(|fault| fault.why);
                     match done.map(|pixel| linked(&pixel)) {
                         Ok(Ok(())) => validated += 1,
                         Ok(Err(why)) => failures.push(format!("{name}#{index}: {}", why.lines().take(3).collect::<Vec<_>>().join(" "))),

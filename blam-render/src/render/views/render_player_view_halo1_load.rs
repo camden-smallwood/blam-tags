@@ -31,7 +31,7 @@ use crate::render::render_structure_halo1::surfaces::SurfaceGeometry;
 use crate::render::render_sun_glow::SunGlow;
 use crate::render::render_transparents_halo1::CeRipplePicture;
 use crate::render::render_world::WorldKind;
-use crate::render::views::render_player_view_halo1::{FrameParts, Halo1Features, Halo1Frame};
+use crate::render::views::render_player_view_halo1::{ColorCorrection, FrameParts, Halo1Features, Halo1Frame};
 use crate::structures::structure_detail_objects_halo1::CeDetailObjects;
 
 pub static HALO1_LOAD: Halo1Load = Halo1Load;
@@ -89,12 +89,13 @@ impl GameLoad for Halo1Load {
         if let Some(layer) = &objects {
             share_sort_points(cx, scene, layer);
         }
-        let (shadows, lights, shields, sun) = SceneSink::over(scene, |sink| {
+        let (shadows, lights, shields, sun, color_correction) = SceneSink::over(scene, |sink| {
             let shadows = Halo1Shadows::load(cx, sink, surfaces.as_ref())?;
             let lights = Halo1Lights::load(cx, sink, surfaces.as_ref())?;
             let shields = objects.as_ref().map(|objects| ShieldLayer::build(cx, sink, &Halo1ShieldRules, objects)).transpose()?;
             let sun = SunGlow::load(cx, sink)?;
-            Ok((shadows, lights, shields, sun))
+            let color_correction = ColorCorrection::load(cx, sink)?;
+            Ok((shadows, lights, shields, sun, color_correction))
         })?;
 
         let mut features = Halo1Features::default();
@@ -123,7 +124,7 @@ impl GameLoad for Halo1Load {
         features.push(None, Some(OverlayFeature));
 
         let editor = objects.as_ref().map(|layer| Arc::new(LevelEditor::new(GameId::HaloCe, layer, None)) as Arc<dyn WorldEditor>);
-        let parts = FrameParts { level: cx.level.cloned(), surfaces, objects, skies, features, editor };
+        let parts = FrameParts { level: cx.level.cloned(), surfaces, objects, skies, features, editor, color_correction };
         Ok(Box::new(Halo1Frame::new(cx, scene, parts)))
     }
 }

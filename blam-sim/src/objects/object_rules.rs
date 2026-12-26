@@ -21,13 +21,6 @@ pub struct ObjectRules {
     /// CE or Halo 2). After `Ray` it casts `sideways` in place of the ordinary rays,
     /// before `Ray` it casts both.
     pub lighting: LightingRules,
-    /// Whether the lights, flares and effects of a placement marked `not
-    /// placed` (`not automatically`) run where such an object is shown. Sapien
-    /// makes it as it makes any other: Halo CE's never reads the flag
-    /// (0x4DC800, 0x4A2A90), and with the option to draw them on, Halo 2
-    /// (0x9DBA70) and Halo 3 (0x14095F890) hand them to the ordinary
-    /// `object_new` with everything attached.
-    pub runs_not_placed: bool,
     /// Whether a held weapon places the hands by the graph's `weapon ik`. Halo
     /// 4's graphs use data-driven animation, which places them by IK sets and
     /// chains (`biped_postprocess_node_matrices`, X 0x84B1A738).
@@ -259,7 +252,7 @@ const HALO1_LIGHTING: LightingRules = LightingRules {
     bounce: false,
     authored_probe: false,
     mountain: MountainRule::None,
-    blend: LightBlend::AtOnce,
+    blend: LightBlend::Halo1,
 };
 
 const HALO2_LIGHTING: LightingRules = LightingRules {
@@ -329,7 +322,6 @@ impl ObjectRules {
         dead: DEAD_AS_ALIVE,
         vehicles: VEHICLE_STANDS,
         lighting: HALO1_LIGHTING,
-        runs_not_placed: true,
         legacy_weapon_ik: true,
         weapon_hand_marker: HandMarkerRule::UnitHands,
         ik_markers_on_weapons: false,

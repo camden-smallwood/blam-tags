@@ -1,8 +1,9 @@
 //! ODST's VISR (`vision_mode_render`, tag_test `0x14059BF10`): the outlines a
 //! `vision_mode` tag draws over the finished picture, each kind of object in its
 //! own color, and the ping that runs out over the world. Explicit shader 91,
-//! `hud_camera_nightvision`; the settings and the numbers it reads are
-//! [`VisionMode`]'s and [`VisrConstants`]'.
+//! `hud_camera_nightvision`, or 94, its `_screenshot`, which has a wider filter
+//! and can place its mask over a tile ([`VISR_STILL`]); the settings and the
+//! numbers they read are [`VisionMode`]'s and [`VisrConstants`]'.
 //!
 //! - When: after the scene's own end of the picture, while the screen effects'
 //!   `vision mode` is above 0 (Sapien `0x14064F740`), or by the viewer's switch.
@@ -12,7 +13,9 @@
 //! - Classes: the stencil says what stands at a pixel, `(stencil + 32) >> 6`.
 //!   The view starts it at 254, which is the last class, and the objects of the
 //!   other classes are drawn into it again (`0x14089E4F0`, `0x14089F5F0`).
-//!   Structure and instanced geometry stay in the last class.
+//!   Structure and instanced geometry stay in the last class. One draw over the
+//!   picture reads depth and stencil and colors every class. An object shown
+//!   alone has the whole view cleared to its own class.
 //! - Blend: the class's alpha is only what it takes from the picture, so a class
 //!   of alpha 0 still adds its color.
 //!
@@ -21,12 +24,12 @@
 use std::sync::Arc;
 
 use blam_shade::interface::TextureKind;
+use blam_shade::shader_library::engine_shaders::{HALO3_HUD_CAMERA_NIGHTVISION, HALO3_HUD_CAMERA_NIGHTVISION_SCREENSHOT};
 use blam_shade::uniform_writer::UniformValue;
-use blam_sim::camera::camera_rules::CameraRules;
 use blam_sim::models::models::LoadedObject;
 use blam_sim::objects::object_placement::ObjectIndex;
 use blam_sim::render::render_hud_camera_view_odst::{NOTHING_CLASS, vision_class};
-use blam_sim::render::render_view::View;
+use blam_sim::render::render_view::{Mat4, View, mat_mul};
 use blam_sim::render_methods::render_method_forms::DefaultImage;
 use blam_sim::scenario::scenario_level_assembly::GameAssembly;
 use blam_sim::scenario::scenario_level_assembly_odst::{VisionMode, VisrCamera, VisrClass, VisrConstants, visr_constants};
@@ -34,9 +37,8 @@ use blam_tags::game::GameId;
 use blam_tags_definitions::runtime::TagReference;
 
 use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
-use crate::main::screenshot::picture_window;
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
-use crate::rasterizer::rasterizer_states::{BlendKey, PassState, StencilKey};
+use crate::rasterizer::rasterizer_states::{BlendKey, PassState};
 use crate::rasterizer::rasterizer_stencil_modes::{OdstStencilMode, stencil_mode};
 use crate::render::render_frame_ids::StageId;
 use crate::render::render_frame_slots::Halo3Slot;
@@ -44,15 +46,17 @@ use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList, Vi
 use crate::render::render_instance::DrawableTags;
 use crate::render::render_layer_filter::Layer;
 use crate::render::render_scene_sink::SceneSink;
-use crate::render::render_stages::{ClearValues, DrawStage, OverrideValue, PassFilter, Select, StageDesc, StageView, TargetRef, TargetSet};
+use crate::render::render_stages::{
+    ClearValues, DrawOverrides, DrawStage, OverrideValue, PassFilter, Select, StageDesc, StageView, TargetRef, TargetSet,
+};
 use crate::render::render_view_features::{FeatureGame, VisrView};
 use crate::render::render_visibility::VisibleSet;
-use crate::render::screen_postprocess::{SCREEN_QUAD, ScreenQuad, quad_pass, quad_values, screen_state};
+use crate::render::screen_postprocess::{ScreenQuad, corner_mesh, kit_pass, screen_state};
 use crate::render::views::game_views::{Halo3Game, Halo3View, Halo3ViewState};
 use crate::render_methods::gen3_entries::ALBEDO;
-use crate::render_methods::material_build::request_ahead;
-use crate::render_methods::render_method_submit::{DrawContext, MaterialTexture};
+use crate::render_methods::render_method_submit::{DrawContext, EntryName, MaterialTexture};
 use crate::render_methods::shader_pass::DrawSlots;
+use crate::sky_atm::atmosphere_fog_reach::shader_matrix;
 
 /// The stencil a view starts with: structure, scenery, whatever is no object of
 /// a class of its own.
@@ -67,19 +71,25 @@ pub struct Visr {
     camera: VisrCamera,
     classes: Classes,
     quad: ScreenQuad,
+    still: ScreenQuad,
 }
+
+pub(crate) const VISR: EntryName = EntryName("odst visr");
+/// The same for a still that is wide or drawn in tiles, whose maker asks for it
+/// in the place of [`VISR`].
+pub(crate) const VISR_STILL: EntryName = EntryName("odst visr still");
 
 /// What an object is to the player.
 enum Classes {
     /// By `Level::objects` index.
     Level(Vec<VisrClass>),
-    /// An object shown alone: every pixel is of its class, and no stencil tells
-    /// them apart.
+    /// An object shown alone: every pixel is of its class.
     Lone(usize),
 }
 
 impl Visr {
-    /// `None` outside ODST, and where no vision mode is named.
+    /// `None` outside ODST and where no vision mode is named, and with a note if
+    /// the kit lacks the shader.
     pub fn load(cx: &LoadCx<'_>, sink: &mut SceneSink) -> Result<Option<Self>, LoadError> {
         if cx.known_game()? != GameId::Halo3Odst {
             return Ok(None);
@@ -88,63 +98,51 @@ impl Visr {
         let build = cx.materials()?;
         let mask = mode.mask_bitmap.as_ref().map(|path| TagReference { group: Some(u32::from_be_bytes(*b"bitm")), path: path.clone() });
         let mask = build.textures.bitmap(cx.tags, mask.as_ref(), DefaultImage::White, TextureKind::D2, SamplerState::wrap());
-        let stencil = match classes {
-            Classes::Level(_) => own_class_only(),
-            Classes::Lone(_) => StencilKey::NONE,
-        };
-        let pass = quad_pass("odst visr", SHADER_ROWS, &[TextureKind::D2, TextureKind::D2], VISR_TEXT)
-            .draw_values(&["rows"], Arc::new(write_rows))
-            .entry(SCREEN_QUAD)
-            .state(visr_state(stencil))
-            .texture("depth", MaterialTexture::frame(TargetRef::Depth, SamplerState::point_clamp()))
-            .texture("mask", mask)
-            .build()
-            .map_err(LoadError::Failed)?;
-        request_ahead(cx.sink, &*pass);
-        Ok(Some(Self { mode, camera, classes, quad: ScreenQuad::new(sink, SCREEN_QUAD, pass) }))
+        let made = [(VISR, HALO3_HUD_CAMERA_NIGHTVISION), (VISR_STILL, HALO3_HUD_CAMERA_NIGHTVISION_SCREENSHOT)].map(|(entry, shader)| {
+            let depth = || MaterialTexture::frame(TargetRef::Depth, SamplerState::point_clamp());
+            kit_pass(build, entry, shader)?
+                .state(visr_state())
+                .texture("depth_sampler", depth())
+                .texture("stencil_texture", depth())
+                .texture("mask_sampler", mask.clone())
+                .draw_values(&NAMES, Arc::new(write_visr))
+                .build()
+        });
+        match made {
+            [Ok(quad), Ok(still)] => Ok(Some(Self {
+                mode,
+                camera,
+                classes,
+                quad: ScreenQuad::on(sink, VISR, quad, corner_mesh),
+                still: ScreenQuad::on(sink, VISR_STILL, still, corner_mesh),
+            })),
+            [Err(why), _] | [_, Err(why)] => {
+                cx.note(format!("the VISR is not drawn: {why}"));
+                Ok(None)
+            }
+        }
     }
 
-    /// The colors of `class` where the stencil has it.
-    fn outlines(&self, view: &View, constants: &VisrConstants, class: usize) -> StageDesc {
-        let depth = match self.classes {
-            Classes::Level(_) => Some(TargetRef::Depth),
-            Classes::Lone(_) => None,
-        };
-        let targets = TargetSet { color: vec![TargetRef::Ldr], depth, inputs: Vec::new() };
-        let rows = quad_values(visr_rows(view, constants, class));
-        StageDesc {
-            stencil_reference: stencil_of(class),
-            depth_read_only: depth.is_some(),
-            state: Some(visr_state(if depth.is_some() { own_class_only() } else { StencilKey::NONE })),
-            ..self.quad.draw(StageId::Visr, view, targets, &[TargetRef::Depth], rows)
-        }
+    /// The outlines and the ping over the finished picture.
+    fn outlines(&self, view: &View, constants: &VisrConstants) -> StageDesc {
+        let targets = TargetSet { color: vec![TargetRef::Ldr], ..TargetSet::default() };
+        let numbers = (None, NUMBERS, OverrideValue::Rows(visr_rows(constants).into()));
+        let numbers = DrawOverrides { values: vec![numbers], ..DrawOverrides::default() };
+        self.still.beside(self.quad.draw(StageId::Visr, view, targets, &[TargetRef::Depth], numbers))
     }
 
     fn draw(&self, cx: &FrameContext<'_>, constants: &VisrConstants, out: &mut StageList<Halo3Game>) {
         let view = &cx.input.view;
-        let classes = match &self.classes {
-            Classes::Level(classes) => classes,
-            Classes::Lone(class) => {
-                out.push(Halo3Slot::Visr, self.outlines(view, &constants.for_class(*class), *class));
-                return;
+        match &self.classes {
+            Classes::Level(classes) => {
+                out.push(Halo3Slot::Visr, every_pixel_of(NOTHING_CLASS));
+                for (class, visible) in seen_by_class(cx, classes).into_iter().enumerate().filter(|(_, visible)| !visible.instances.is_empty()) {
+                    out.push(Halo3Slot::Visr, mark(view, class, visible));
+                }
             }
-        };
-        out.push(
-            Halo3Slot::Visr,
-            StageDesc {
-                targets: only_depth(),
-                clear: Some(ClearValues { stencil: Some(WORLD_STENCIL), ..ClearValues::default() }),
-                ..StageDesc::clear(StageId::Clear)
-            },
-        );
-        let seen = seen_by_class(cx, classes);
-        let there: Vec<usize> = (0..OBJECT_CLASSES).filter(|class| !seen[*class].instances.is_empty()).collect();
-        for (class, visible) in seen.into_iter().enumerate().filter(|(_, visible)| !visible.instances.is_empty()) {
-            out.push(Halo3Slot::Visr, mark(view, class, visible));
+            Classes::Lone(class) => out.push(Halo3Slot::Visr, every_pixel_of(*class)),
         }
-        for class in there.into_iter().chain([NOTHING_CLASS]) {
-            out.push(Halo3Slot::Visr, self.outlines(view, constants, class));
-        }
+        out.push(Halo3Slot::Visr, self.outlines(view, constants));
     }
 }
 
@@ -179,14 +177,18 @@ fn stencil_of(class: usize) -> u32 {
     if class < OBJECT_CLASSES { class as u32 * 255 / 4 } else { WORLD_STENCIL }
 }
 
-fn own_class_only() -> StencilKey {
-    let face = wgpu::StencilFaceState { compare: wgpu::CompareFunction::Equal, ..wgpu::StencilFaceState::IGNORE };
-    StencilKey::new(&wgpu::StencilState { front: face, back: face, read_mask: 0xFF, write_mask: 0 })
+/// Clears the stencil to `class`.
+fn every_pixel_of(class: usize) -> StageDesc {
+    StageDesc {
+        targets: only_depth(),
+        clear: Some(ClearValues { stencil: Some(stencil_of(class)), ..ClearValues::default() }),
+        ..StageDesc::clear(StageId::Clear)
+    }
 }
 
-/// `_alpha_blend_multiply_add`, mode 7 (`0x14090C8E0`, set around the pass by
-/// `c_hud_camera_view::render`, `0x14093D7D0`). The picture keeps its alpha.
-fn visr_state(stencil: StencilKey) -> PassState {
+/// `_alpha_blend_multiply_add`, mode 7 (`0x14090C8E0`, set by the view's
+/// render, `0x14089F5F0`). The picture keeps its alpha.
+fn visr_state() -> PassState {
     let component = wgpu::BlendComponent {
         src_factor: wgpu::BlendFactor::One,
         dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
@@ -195,7 +197,6 @@ fn visr_state(stencil: StencilKey) -> PassState {
     PassState {
         blend: [BlendKey::new(Some(wgpu::BlendState { color: component, alpha: component })); 4],
         write_mask: [wgpu::ColorWrites::COLOR.bits() as u8; 4],
-        stencil,
         ..screen_state()
     }
 }
@@ -285,7 +286,7 @@ impl FrameFeature<Halo3Game> for Visr {
         }
         match Halo3Game::view_of(cx.game).and_then(|view| view.visr.as_ref()) {
             Some(visr) => self.draw(cx, &visr.constants, out),
-            None => out.push(Halo3Slot::Visr, self.outlines(&cx.input.view, &VisrConstants::read(&self.mode, self.camera, 0.0, 1.0), NOTHING_CLASS)),
+            None => out.push(Halo3Slot::Visr, self.outlines(&cx.input.view, &VisrConstants::read(&self.mode, self.camera, 0.0, 1.0))),
         }
     }
 }
@@ -293,6 +294,7 @@ impl FrameFeature<Halo3Game> for Visr {
 impl LayerOutput for Visr {
     fn rebase(&mut self, at: SceneBase) {
         self.quad.rebase(at);
+        self.still.rebase(at);
     }
 }
 
@@ -313,125 +315,91 @@ impl Ping {
     }
 }
 
-/// Four rows of the matrix from `(pixel, depth)` to the world less the eye, the
-/// four numbers that turn a depth into a distance, the game's planes and the
-/// falloff, the ping, and the two colors of the class.
-const ROWS: usize = 9;
+/// The stage's numbers. The shader has no member of this name: each draw works
+/// its constants out of them for the camera it draws with, which a still's tile
+/// has of its own.
+const NUMBERS: &str = "visr";
 
-/// The shader's rows: the stage's, then the part of the whole picture the draw
-/// is ([`picture_window`]).
-const SHADER_ROWS: usize = ROWS + 1;
+/// The falloff, the ping, and the two colors of each class (`colors[5][2]`).
+const ROWS: usize = 12;
 
-/// The stage's rows as the draw needs them: from (pixel, depth) by the camera
-/// it draws with, which a still's tile has of its own, and the window by which
-/// the mask lies over the whole picture rather than over each tile.
-fn write_rows(draw: &DrawContext<'_>, slots: &mut DrawSlots<'_>) {
-    let Some((_, _, OverrideValue::Rows(rows))) = draw.overrides.and_then(|overrides| overrides.values.first()) else { return };
-    let Ok(rows) = <[[f32; 4]; ROWS]>::try_from(&rows[..]) else { return };
-    slots.set(0, UniformValue::Rows(&drawn_rows(rows, draw.view, picture_window(draw.overrides))));
-}
+const NAMES: [&str; 4] = ["screen_to_world", "falloff", "ping", "colors"];
 
-fn drawn_rows(mut rows: [[f32; 4]; ROWS], view: &View, window: [f32; 4]) -> [[f32; 4]; SHADER_ROWS] {
-    rows[..4].copy_from_slice(&view.relative_world());
-    let mut drawn = [[0.0; 4]; SHADER_ROWS];
-    drawn[..ROWS].copy_from_slice(&rows);
-    drawn[ROWS] = window;
-    drawn
-}
-
-fn visr_rows(view: &View, constants: &VisrConstants, class: usize) -> Vec<[f32; 4]> {
-    let rules = CameraRules::ODST;
-    let [a, b, c, d] = view.relative_world();
-    let planes = [rules.near, rules.far.unwrap_or(f32::MAX), constants.falloff[0], 0.0];
-    let [color, ping_color] = constants.colors[class.min(NOTHING_CLASS)];
-    vec![a, b, c, d, view.depth_to_distance(), planes, constants.ping, color, ping_color]
-}
-
-/// `hud_camera_nightvision.hlsl` for one class. The depth is brought to the
-/// game's own planes first, so that a view with others gives the same outlines.
-const VISR_TEXT: &str = r"
-@group(1) @binding(0) var depth: texture_2d<f32>;
-@group(1) @binding(2) var mask: texture_2d<f32>;
-@group(1) @binding(3) var mask_sampler: sampler;
-
-fn stored_depth(at: vec2<i32>) -> f32 {
-    let size = vec2<i32>(textureDimensions(depth));
-    return textureLoad(depth, clamp(at, vec2<i32>(0), size - vec2<i32>(1)), 0).r;
-}
-
-// 0 where nothing drew.
-fn game_depth(at: vec2<i32>) -> f32 {
-    let stored = stored_depth(at);
-    if (stored <= 0.0) {
-        return 0.0;
+fn visr_rows(constants: &VisrConstants) -> [[f32; 4]; ROWS] {
+    let mut rows = [[0.0; 4]; ROWS];
+    let given = [constants.falloff, constants.ping].into_iter().chain(constants.colors.iter().flatten().copied());
+    for (row, value) in rows.iter_mut().zip(given) {
+        *row = value;
     }
-    let k = rows[4];
-    let along = (k.x + k.y * stored) / (k.z + k.w * stored);
-    let near = rows[5].x;
-    let far = rows[5].y;
-    return near * (far - along) / (along * (far - near));
+    rows
 }
 
-@fragment
-fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
-    let at = vec2<i32>(frag.xy);
-    // Where the pixel is in the whole picture: a still's tile is a part of it.
-    let window = rows[9];
-    let place = window.xy + frag.xy / vec2<f32>(textureDimensions(depth)) * window.zw;
-    let stored = stored_depth(at);
-    var cover = textureSampleLevel(mask, mask_sampler, vec2<f32>(place.x, 1.0 - place.y), 0.0).r;
-    let middle = game_depth(at);
-    if (middle <= 0.0 || cover <= 0.0) {
-        discard;
-    }
-    let laplacian = vec2<f32>(
-        game_depth(at + vec2<i32>(1, 0)) + game_depth(at - vec2<i32>(1, 0)) - 2.0 * middle,
-        game_depth(at + vec2<i32>(0, 1)) + game_depth(at - vec2<i32>(0, 1)) - 2.0 * middle);
-    var gradient = clamp(length(laplacian) / middle, 0.0, 1.0);
-    if (gradient <= 1.0 / 255.0) {
-        discard;
-    }
-    let color = rows[7];
-    let ping_color = rows[8];
-    if (laplacian.x + laplacian.y > 0.0) {
-        gradient = gradient * ping_color.a;
-    }
-    let point = mat4x4<f32>(rows[0], rows[1], rows[2], rows[3]) * vec4<f32>(frag.xy, stored, 1.0);
-    let away = length(point.xyz / point.w);
-    let ping = rows[6];
-    cover = cover * exp2(-pow(away * rows[5].z, 8.0)) * step(away, ping.y);
-    let boost = pow(clamp(1.0 + ping.z * (ping.x - away), 0.0, 1.0), 4.0) * step(away, ping.x);
-    return vec4<f32>(gradient * (color.rgb + ping_color.rgb * boost), color.a) * cover;
+/// From the shader's `(texture coordinate, depth)` to the world less the eye.
+/// Both the coordinate and the view's pixels count the stored rows.
+fn screen_to_world(view: &View) -> Mat4 {
+    let [width, height] = view.size.map(|side| side.max(1) as f32);
+    let to_pixel = [[width, 0.0, 0.0, 0.0], [0.0, height, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    mat_mul(&view.relative_world(), &to_pixel)
 }
-";
+
+fn write_visr(draw: &DrawContext<'_>, slots: &mut DrawSlots<'_>) {
+    let given = draw.overrides.and_then(|overrides| overrides.values.iter().find(|(_, name, _)| *name == NUMBERS));
+    let Some((_, _, OverrideValue::Rows(rows))) = given else { return };
+    let Some(([falloff, ping], colors)) = rows.split_first_chunk() else { return };
+    let Ok(colors) = <&[[f32; 4]; ROWS - 2]>::try_from(colors) else { return };
+    slots.set(0, UniformValue::Matrix(&shader_matrix(&screen_to_world(draw.view))));
+    slots.set(1, UniformValue::Vec4(*falloff));
+    slots.set(2, UniformValue::Vec4(*ping));
+    slots.set(3, UniformValue::Rows(colors));
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::screen_postprocess::assert_quad_wgsl;
+    use crate::render::screen_postprocess::assert_kit_pass;
 
     #[test]
-    fn the_text_is_valid() {
-        assert_quad_wgsl(SHADER_ROWS, VISR_TEXT);
-        assert_eq!(visr_rows(&View::default(), &VisrConstants::read(&VisionMode::default(), VisrCamera::Flying, 0.0, 1.0), 9).len(), ROWS);
+    fn the_kit_names_what_the_visr_sets() {
+        for shader in [HALO3_HUD_CAMERA_NIGHTVISION, HALO3_HUD_CAMERA_NIGHTVISION_SCREENSHOT] {
+            assert_kit_pass(GameId::Halo3Odst, shader, &NAMES, &["depth_sampler", "stencil_texture", "mask_sampler"]);
+        }
     }
 
-    /// The mask lies over the whole picture: a still's tile reads its own part
-    /// of it (the row after the stage's), and the rows from (pixel, depth) are
-    /// the tile's camera's. On screen the window is the whole picture.
+    /// The shader's place is that of the stored pixel, and a still's tile has its
+    /// own camera's.
     #[test]
-    fn a_tile_reads_its_part_of_the_mask() {
-        let constants = VisrConstants::read(&VisionMode::default(), VisrCamera::Flying, 0.0, 1.0);
+    fn the_shader_finds_the_world_behind_a_stored_pixel() {
+        use blam_sim::render::render_view::mat_vec;
         let whole = View { size: [200, 100], ..View::default() };
-        let rows = <[[f32; 4]; ROWS]>::try_from(&visr_rows(&whole, &constants, 0)[..]).unwrap();
-        assert_eq!(drawn_rows(rows, &whole, picture_window(None))[..ROWS], rows, "on screen the rows are the stage's");
-        assert_eq!(drawn_rows(rows, &whole, picture_window(None))[ROWS], [0.0, 0.0, 1.0, 1.0]);
-        let tile = View { size: [100, 50], ..whole };
-        let window = [0.5, 0.5, 0.5, 0.5];
-        let drawn = drawn_rows(rows, &tile, window);
-        assert_eq!(drawn[ROWS], window);
-        assert_eq!(drawn[..4], tile.relative_world(), "the tile's own camera");
-        assert_eq!(drawn[4..ROWS], rows[4..], "the rest as the stage has them");
+        for view in [whole, View { size: [100, 50], ..whole }] {
+            let [width, height] = view.size.map(|side| side as f32);
+            let place = mat_vec(&screen_to_world(&view), [0.25, 0.9, 0.5, 1.0]);
+            let stored = mat_vec(&view.relative_world(), [0.25 * width, 0.9 * height, 0.5, 1.0]);
+            assert!(place.iter().zip(stored).all(|(a, b)| (a - b).abs() <= 1e-4 * (1.0 + b.abs())), "{place:?} {stored:?}");
+        }
+    }
+
+    /// The shader multiplies by the transpose from the right, so what it gets is
+    /// the products of the uploaded columns with the place.
+    #[test]
+    fn the_shader_gets_the_matrix_by_its_rows() {
+        use blam_sim::render::render_view::{look_along, mat_vec, reversed_projection};
+        let (position, forward) = ([8.0, -3.0, 4.0], [0.6, 0.8, 0.0]);
+        let view = View {
+            position,
+            forward,
+            view: look_along(position, forward, [0.0, 0.0, 1.0]),
+            projection: reversed_projection(1.2, 2.0, 0.05, None),
+            size: [200, 100],
+            ..View::default()
+        };
+        let matrix = screen_to_world(&view);
+        let place = [0.25, 0.9, 0.05, 1.0];
+        let uploaded = shader_matrix(&matrix);
+        let read: Vec<f32> = uploaded.as_chunks::<4>().0.iter().map(|column| column.iter().zip(place).map(|(a, b)| a * b).sum()).collect();
+        assert!(read.iter().zip(mat_vec(&matrix, place)).all(|(a, b)| (a - b).abs() <= 1e-4 * (1.0 + b.abs())), "{read:?}");
+        // By its columns the place would be another.
+        assert_ne!(uploaded.as_slice(), matrix.as_flattened());
     }
 
     /// The stencil of a class reads as that class.
@@ -442,11 +410,25 @@ mod tests {
         }
     }
 
+    /// The colors stand by class, each with its ping color after it.
+    #[test]
+    fn the_colors_stand_by_class() {
+        let mut constants = VisrConstants::read(&VisionMode::default(), VisrCamera::OnFoot, 0.0, 1.0);
+        for (class, colors) in constants.colors.iter_mut().enumerate() {
+            *colors = [[class as f32, 0.0, 0.0, 0.0], [class as f32, 1.0, 0.0, 0.0]];
+        }
+        let rows = visr_rows(&constants);
+        assert_eq!([rows[0], rows[1]], [constants.falloff, constants.ping]);
+        for class in 0..=NOTHING_CLASS {
+            assert_eq!([rows[2 + 2 * class], rows[3 + 2 * class]], constants.colors[class]);
+        }
+    }
+
     /// Every class of the kit's `default_vision_mode` has alpha 0 and must still
     /// add its color.
     #[test]
     fn a_class_without_alpha_adds_its_color() {
-        let state = visr_state(StencilKey::NONE);
+        let state = visr_state();
         let color = state.blend[0].state().expect("a blend").color;
         assert_eq!((color.src_factor, color.dst_factor), (wgpu::BlendFactor::One, wgpu::BlendFactor::OneMinusSrcAlpha));
     }

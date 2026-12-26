@@ -50,10 +50,17 @@ mod tests {
 
     #[test]
     fn a_case_is_a_technique() {
-        let light = engine_recipe(shaders::HALO4_SCREEN_LIGHT, 11, &include_tag(Gen3Dialect::Halo4, shaders::HALO4_SCREEN_LIGHT.row().file));
-        assert_eq!(light.vertex.text, StageText::Own(TARGET_VERTEX));
-        assert_eq!(light.pixel.text, StageText::Effect("shaders\\material_shaders\\explicit_shaders\\lighting\\gobo_specular".to_owned()));
-        assert_eq!(light.pixel.entry, StageEntry::Pixel { technique: "11".to_owned(), pass: None, from: None });
+        let recipe = |shader: EngineShaderId, case| engine_recipe(shader, case, &include_tag(Gen3Dialect::Halo4, shader.row().file));
+        let composite = recipe(shaders::HALO4_COMPOSITE, 3);
+        assert_eq!(composite.vertex.text, StageText::Own(TARGET_VERTEX));
+        assert_eq!(composite.pixel.entry, StageEntry::Pixel { technique: "3".to_owned(), pass: None, from: None });
+        // A light brings its own vertex stage, of the same technique.
+        let light = recipe(shaders::HALO4_SCREEN_LIGHT, 11);
+        let text = StageText::Effect("shaders\\material_shaders\\explicit_shaders\\lighting\\gobo_specular".to_owned());
+        assert_eq!((&light.vertex.text, &light.pixel.text), (&text, &text));
+        let pass = vertex_pass(VertexType::TinyPosition);
+        assert_eq!(light.vertex.entry, StageEntry::Vertex { technique: "11".to_owned(), pass, from: None });
+        assert_eq!(light.pixel.entry, StageEntry::Pixel { technique: "11".to_owned(), pass: Some(pass), from: None });
         assert!(!light.pixel.defines.iter().any(|(name, _)| name == TECHNIQUE));
     }
 

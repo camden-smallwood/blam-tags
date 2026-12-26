@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use blam_shade::engine_constants::{ConstantFamily, ConstantTable, EngineConstant};
 use blam_shade::interface::{BlockLifetime, TextureKind};
+use blam_sim::camera::orbiting_camera::{OrbitProjection, OrbitingCamera};
 use blam_sim::render::lighting_interface::ProbeLighting;
 use blam_sim::render::render_lightmap_shadows_halo4::{SunCascades, sun_cascade};
 use blam_sim::render::render_lights::{SIMPLE_LIGHT_SLOTS, SimpleLightRows};
@@ -13,6 +14,7 @@ use blam_sim::sky_atm::atmosphere::DISABLED;
 use blam_sim::structures::structure_lighting_info_halo4::{Halo4AnalyticLight, Halo4LightingInfo};
 use blam_sim::visibility::visibility_collection::FadeRange;
 use blam_tags::game::GameId;
+use blam_tags::math::RealRectangle2d;
 use blam_tags::math::matrix_math::scale_translation;
 
 use super::engine_rows::{
@@ -158,8 +160,22 @@ fn every_view_row_starts_with_the_header() {
         let row = view_row(family, 0, &frame);
         assert_eq!(floats(family, EngineConstant::DrawViewProjection, &row), frame.view.view_projection(), "{family:?}");
         assert_eq!(floats(family, EngineConstant::DrawEye, &row), [[10.0, 20.0, 30.0, 1.0]], "{family:?}");
-        assert_eq!(floats(family, EngineConstant::DrawParams, &row), [[0.0, 200.0, 100.0, 12.0]], "{family:?}");
+        // The Direct3D 9 games' x is the depth's range, which has its own test.
+        let first = usize::from(family == ConstantFamily::Dx9);
+        assert_eq!(floats(family, EngineConstant::DrawParams, &row)[0][first..], [0.0, 200.0, 100.0, 12.0][first..], "{family:?}");
     }
+}
+
+/// `zwriteout.z`, by which Halo 2's lit passes divide the distance for the
+/// digits of the depth: the far plane less the near one.
+#[test]
+fn a_dx9_view_row_has_the_range_of_the_depth() {
+    let world = world(GameId::Halo2, WorldKind::Level, Vec::new(), PieceLights::default());
+    let mut frame = frame(&world, GameView::Halo3(Box::default()));
+    frame.view.projection = reversed_projection(1.0, 2.0, NEAR, Some(1024.0));
+    let row = view_row(ConstantFamily::Dx9, 0, &frame);
+    let [range, ..] = floats(ConstantFamily::Dx9, EngineConstant::DrawParams, &row)[0];
+    assert!((range - (1024.0 - NEAR)).abs() < 1.0, "{range}");
 }
 
 #[test]
@@ -185,67 +201,48 @@ fn the_camera_has_its_axes_and_its_depth() {
     assert_eq!(floats(ConstantFamily::Halo4, EngineConstant::TextureSize, &row), [[200.0, 100.0, 0.005, 0.01]]);
 }
 
+/// Each game's depth fade reads the distance of what is behind it from the
+/// stored depth by its own constants, on a level and on an object page, in
+/// perspective and orthographic. The control: a view without an eye fades
+/// nothing.
 #[test]
-fn halo4_soft_depth_reconstructs_distance_for_both_projection_kinds() {
-    let world = world(GameId::Halo4, WorldKind::Level, Vec::new(), PieceLights::default());
-    let mut frame = frame(&world, GameView::Halo4(Box::default()));
-    let perspective = reversed_projection(1.0, 2.0, 0.0078125, Some(10_240.0));
-    let orthographic = [
-        [1.0, 0.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0, 0.0],
-        [0.0, 0.0, 1.0 / 16.0, 0.0],
-        [0.0, 0.0, 1.0, 1.0],
-    ];
-    for projection in [perspective, orthographic] {
-        frame.view.projection = projection;
-        let row = view_row(ConstantFamily::Halo4, 0, &frame);
-        let [a, b, c, d] = floats(ConstantFamily::Halo4, EngineConstant::SoftDepthToDistance, &row)[0];
-        for distance in [0.5, 7.0, 15.0] {
-            let clip = frame.view.clip([10.0, 20.0 + distance, 30.0]);
-            let depth = clip[2] / clip[3];
-            let reconstructed = (a + b * depth) / (c + d * depth);
-            assert!((reconstructed - distance).abs() < 1e-4, "{projection:?}: {reconstructed} instead of {distance}");
-        }
-    }
-}
-
-/// Halo 3's soft fade gets the drawing view's numbers (`common.fx` as
-/// `source_patches` changes it): the scene's depth turns into the distance
-/// along the view, perspective or orthographic, and so does the part's own
-/// clip position, which in perspective is its clip w as in the game. With the
-/// game camera's planes the scene's distance is the game's `z_to_w`.
-#[test]
-fn halo3_soft_fade_reads_distance_in_any_view() {
+fn depth_fades_read_the_distance_in_any_view() {
     let world = world(GameId::Halo3, WorldKind::Level, Vec::new(), PieceLights::default());
     let mut frame = frame(&world, GameView::Halo3(Box::default()));
-    let (zf, zn) = (0.0078125_f32, 10_240.0_f32);
-    let game = reversed_projection(1.0, 2.0, zf, Some(zn));
-    let orthographic = [
-        [1.0, 0.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0, 0.0],
-        [0.0, 0.0, 1.0 / 16.0, 0.0],
-        [0.0, 0.0, 1.0, 1.0],
-    ];
-    for projection in [game, orthographic] {
-        frame.view.projection = projection;
-        let row = view_row(ConstantFamily::Halo3, 0, &frame);
-        let [a, b, c, d] = floats(ConstantFamily::Halo3, EngineConstant::SoftDepthToDistance, &row)[0];
-        // `baboon_view_distance` of the patched common.fx.
-        let own = |clip: [f32; 4]| if d != 0.0 { clip[3] } else { (a * clip[3] + b * clip[2]) / (c * clip[3] + d * clip[2]) };
-        for distance in [0.5, 7.0, 15.0] {
-            let clip = frame.view.clip([10.0, 20.0 + distance, 30.0]);
+    let orbit = OrbitingCamera {
+        viewport: RealRectangle2d { x0: 0.0, x1: 200.0, y0: 0.0, y1: 100.0 },
+        center: [10.0, 20.0, 30.0],
+        radius: 0.7,
+        depth_radius: 0.9,
+        yaw: 0.6,
+        pitch: -0.3,
+        scale: 1.5,
+        perspective: true,
+    };
+    let page = |camera: OrbitingCamera| View::of_orbit(&camera.projection(), [200, 100]);
+    let level = View { projection: reversed_projection(1.0, 2.0, 0.0078125, Some(10_240.0)), ..camera() };
+    for view in [level, page(orbit), page(OrbitingCamera { perspective: false, ..orbit })] {
+        frame.view = view;
+        // Before the middle of the page and behind it, or before the eye.
+        let middle = view.depth_of(orbit.center).max(1.0);
+        for distance in [middle - 0.5, middle, middle + 0.6] {
+            let clip = view.clip(std::array::from_fn(|i| view.position[i] + view.forward[i] * distance));
             let depth = clip[2] / clip[3];
-            let scene = (a + b * depth) / (c + d * depth);
-            assert!((scene - distance).abs() < 1e-3, "{projection:?}: {scene} instead of {distance}");
-            assert!((own(clip) - distance).abs() < 1e-3, "{projection:?}: {} instead of {distance}", own(clip));
-            if projection == game {
-                let k = [zf / (zf - zn), -zn * zf / (zf - zn)];
-                let compiled = k[1] / (depth - k[0]);
-                assert!((scene - compiled).abs() <= compiled * 1e-4, "{scene} against the game's {compiled}");
-                assert_eq!(own(clip), clip[3], "a perspective view keeps the clip w");
+            let near = |said: f32| (said - distance).abs() < 1e-3 + distance * 1e-4;
+            assert!(near(clip[3]), "clip w is {}, not {distance}", clip[3]);
+            for family in [ConstantFamily::Halo3, ConstantFamily::Reach] {
+                let [_, y, z, _] = floats(family, EngineConstant::GlobalDepthConstants, &view_row(family, 0, &frame))[0];
+                assert!(near(1.0 / (z - y * depth)), "{family:?}: {}, not {distance}", 1.0 / (z - y * depth));
             }
+            let [x, y, ..] = floats(ConstantFamily::Halo4, EngineConstant::DepthConstants, &view_row(ConstantFamily::Halo4, 0, &frame))[0];
+            // `depth_fade.fxh` as the kit has it.
+            let said = 1.0 / ((x + y) - y * depth);
+            assert!(near(said), "Halo 4: {said}, not {distance}");
         }
     }
+    frame.view = View::of_orbit(&OrbitProjection { perspective: 0.0, ..orbit.projection() }, [200, 100]);
+    let none = floats(ConstantFamily::Halo3, EngineConstant::GlobalDepthConstants, &view_row(ConstantFamily::Halo3, 0, &frame));
+    assert_eq!(none, [[0.0; 4]]);
 }
 
 /// 0 is the view's fog, 1 none, 2 on the settings; one that is not there is the
@@ -639,11 +636,15 @@ fn a_view_names_the_targets_of_its_frame() {
     let target = |which, frame: &ViewFrame| view_texture(which, frame).and_then(|texture| texture.frame_target());
     assert_eq!(target(ExternTexture::SceneCopy, &frame), None);
     assert_eq!(target(ExternTexture::Depth, &frame), Some(TargetRef::Depth));
+    assert_eq!(target(ExternTexture::SoftFadeDepth, &frame), Some(TargetRef::Depth));
     for id in [TargetId::Behind, TargetId::PreviousPicture] {
         frame.stages.targets.push(TargetDesc { id, format: LDR_FORMAT, size: TargetSize::View });
         assert_eq!(target(ExternTexture::SceneCopy, &frame), Some(TargetRef::Frame(id)));
         assert_eq!(target(ExternTexture::SceneColor, &frame), Some(TargetRef::Frame(TargetId::Behind)));
     }
+    frame.stages.targets.push(TargetDesc { id: TargetId::SoftFadeDepth, format: LDR_FORMAT, size: TargetSize::View });
+    assert_eq!(target(ExternTexture::SoftFadeDepth, &frame), Some(TargetRef::Frame(TargetId::SoftFadeDepth)));
+    assert_eq!(target(ExternTexture::Depth, &frame), Some(TargetRef::Depth), "the page's own depth for everybody else");
     assert!(view_texture(ExternTexture::TableCc0236, &frame).is_none(), "a bitmap of the kit");
     for role in [
         ExternTexture::LightmapRefinement,

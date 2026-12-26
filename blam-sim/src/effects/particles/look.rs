@@ -1,4 +1,4 @@
-//! A particle's look: billboard, albedo and lighting, its frames and mesh, and how it is read.
+//! A particle's look: billboard, lighting, its frames and mesh, and how it is read.
 
 use crate::effects::particles::emitter::ParticleTrigger;
 use crate::effects::particles::particle_definitions_halo4::{Halo4ParticleLook, sprite_placement};
@@ -7,7 +7,6 @@ use crate::effects::particles::rules::{MOST_FRAMES, still_particles_move};
 use crate::effects::particles::seeds::{SeedRule, allocate_seeds};
 use crate::effects::particles::shader::SpriteShader;
 use crate::render_methods::render_method_forms::{BitmapUse, MethodPlace};
-use crate::render_methods::surface_shader::SurfaceShader;
 use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag};
 use crate::tag_files::TagLoadError;
 use blam_tags::bitmap::{BitmapHeader, BitmapSprite};
@@ -43,65 +42,6 @@ impl Billboard {
             "world (particle models)" => Self::World,
             "velocity horizontal (particle models)" => Self::VelocityHorizontal,
             _ => Self::ScreenFacing,
-        }
-    }
-}
-
-/// How `sample_diffuse` reads the maps, by the `albedo` option's name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ParticleAlbedo {
-    Diffuse = 0,
-    DiffuseBillboardAlpha = 1,
-    DiffuseSpriteAlpha = 2,
-    Palette = 3,
-    PaletteBillboardAlpha = 4,
-    PaletteSpriteAlpha = 5,
-    /// ODST's: tinted, less so the brighter the texel.
-    DiffuseModulated = 6,
-    /// ODST's: a ramp lit by the particle's palette value.
-    PaletteGlow = 7,
-    /// ODST's: two noises' difference, looked up in the palette.
-    PalettePlasma = 8,
-    /// Halo 2's `effect_shader_*_tint`: the texel's fourth power toward itself
-    /// by the tint, so that bright stays white.
-    BrightTint = 9,
-    /// Halo 2's `effect_shader_alpha_multiply_add`, whose colour and alpha part.
-    MultiplyAdd = 10,
-    /// Halo 2's `effect_shader_alphablend_distortion`: the frame as it stands,
-    /// read where its `v8u8` bump map pushes, times the particle's colour.
-    FrameDistortion = 11,
-    /// Reach's `palettized_2d_plasma`: the plasma's noises with no alpha
-    /// term, looked up at the depth fade rather than the palette value.
-    Palette2dPlasma = 12,
-    /// Halo 2's `particle_plasma`: two noise maps' difference, sharpened and
-    /// colored by its three colors, masked by the plain plasma and times the
-    /// particle's color.
-    H2Plasma = 13,
-}
-
-/// What ODST's three new albedo options read.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct AlbedoConstants {
-    pub tint: [f32; 3],
-    pub modulation: f32,
-    pub alpha_modulation: f32,
-    pub base_xform: [f32; 4],
-    pub second_xform: [f32; 4],
-}
-
-impl ParticleAlbedo {
-    pub fn named(name: &str) -> Self {
-        match name {
-            "diffuse_plus_billboard_alpha" => Self::DiffuseBillboardAlpha,
-            "diffuse_plus_sprite_alpha" => Self::DiffuseSpriteAlpha,
-            "palettized" => Self::Palette,
-            "palettized_plus_billboard_alpha" => Self::PaletteBillboardAlpha,
-            "palettized_plus_sprite_alpha" | "palettized_plus_alpha" => Self::PaletteSpriteAlpha,
-            "diffuse_modulated" => Self::DiffuseModulated,
-            "palettized_glow" => Self::PaletteGlow,
-            "palettized_plasma" => Self::PalettePlasma,
-            "palettized_2d_plasma" => Self::Palette2dPlasma,
-            _ => Self::Diffuse,
         }
     }
 }
@@ -172,9 +112,7 @@ pub struct ParticleLook {
     pub shader: Arc<SpriteShader>,
     pub(crate) halo2: Option<Halo2Look>,
     pub halo4: Option<Halo4ParticleLook>,
-    /// Halo 3's colours are light, and Halo 2's are what shows.
-    pub exposed: bool,
-    /// Reach's and Halo 4's own game time, lighting, exposure and shapes:
+    /// Reach's and Halo 4's own game time and lighting:
     /// [`crate::effects::particles::ParticleRules::later_look`].
     pub later_look: bool,
     /// Reach's `uses cheap shader`: `particle_render_fast.hlsl`.
@@ -191,50 +129,12 @@ pub(crate) struct Halo2Look {
     pub rotation: ParticleProperty,
 }
 
-impl ParticleLook {
-    pub fn material(&self) -> &SurfaceShader {
-        &self.shader.material
-    }
-}
-
-/// The `lighting` option.
+/// Where a sprite's `lighting` option lights it from the effect's light sample.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParticleLighting {
     None,
-    Ambient,
-    Directional,
-    /// Reach's `per_vertex_ambient`: the probe's ambient, on the vertex.
-    PerVertexAmbient,
-    /// Reach's `per_pixel_smooth`: between the probe's dark and bright, by
-    /// how the bent normal faces its bright direction.
-    PerPixelSmooth,
-}
-
-/// `ravi_order_0` and `ravi_order_3`, of `calculate_and_set_ravi_constants`'
-/// ten: the ambient, or what comes from `normal`.
-pub fn ravi(
-    lighting: ParticleLighting,
-    normal: [f32; 3],
-    constants: &[[f32; 4]; 10],
-) -> [f32; 3] {
-    const C1: f32 = 0.429_043;
-    const C2: f32 = 0.511_664;
-    const C4: f32 = 0.886_227;
-    let product = |a: [f32; 3], b: [f32; 4]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-    let [x, y, z] = normal;
-    std::array::from_fn(|channel| {
-        let ambient = C4 * constants[0][channel];
-        let value = if lighting == ParticleLighting::Ambient {
-            ambient
-        } else {
-            let linear = product(normal, constants[1 + channel]);
-            let first = product([x * y, y * z, z * x], constants[4 + channel]);
-            let [a, b, c, d] = constants[7 + channel];
-            let second = x * x * a + y * y * b + z * z * c + d / 3.0;
-            ambient - 2.0 * C2 * linear - 2.0 * C1 * first - C1 * second
-        };
-        value / std::f32::consts::PI
-    })
+    PerVertex,
+    PerPixel,
 }
 
 /// `postprocess_frame_animation`'s `m_sprite`, from a sprite's left, right, top
@@ -472,7 +372,7 @@ fn particle_postprocess(cx: &BuildContext<'_>, root: TagStruct<'_>) -> Option<Pa
     let [aspect, color, intensity, alpha, frame, rate, palette] = properties;
     let start = frame.function.evaluate(0.0, 0.0);
     let offset = [offset.x, offset.y];
-    let plate_tag = sprite_shader.maps[0].as_ref().and_then(|map| match &map.bitmap {
+    let plate_tag = sprite_shader.map.as_ref().and_then(|map| match &map.bitmap {
         BitmapUse::Tag(tag) => Some(tag),
         BitmapUse::Missing(_) | BitmapUse::Empty(_) | BitmapUse::Extern(_) => None,
     });
@@ -496,14 +396,9 @@ fn particle_postprocess(cx: &BuildContext<'_>, root: TagStruct<'_>) -> Option<Pa
         };
         (frames, corner, None)
     };
-    // `default_vs`: Reach's constant self-illumination is at `V_ILLUM_EXPOSURE`.
-    sprite_shader.add_at_illum = rules.adds_at_illum;
-    if cheap {
-        // `particle_render_fast.hlsl` warps nothing and lights no pixel.
-        sprite_shader.sphere_warp = None;
-        if sprite_shader.lighting == ParticleLighting::PerPixelSmooth {
-            sprite_shader.lighting = ParticleLighting::None;
-        }
+    // `particle_render_fast.hlsl` lights no pixel.
+    if cheap && sprite_shader.lighting == ParticleLighting::PerPixel {
+        sprite_shader.lighting = ParticleLighting::None;
     }
     Some(ParticleLook {
         billboard,
@@ -567,7 +462,6 @@ fn particle_postprocess(cx: &BuildContext<'_>, root: TagStruct<'_>) -> Option<Pa
         shader: Arc::new(sprite_shader),
         halo2: None,
         halo4,
-        exposed: true,
         later_look: rules.later_look,
         cheap,
         used_states,
@@ -640,7 +534,6 @@ impl ParticleLook {
             shader: Arc::new(SpriteShader::blank()),
             halo2: None,
             halo4: None,
-            exposed: false,
             later_look: false,
             cheap: false,
             used_states: 0,

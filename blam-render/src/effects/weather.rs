@@ -8,16 +8,16 @@ use crate::render::render_frame_ids::TargetId;
 use crate::render::render_quad_batches::QuadList;
 use crate::render::render_weather_halo2::Halo2WeatherState;
 
-use super::rain_reach::{RainParameters, ReachRainState};
+use super::rain_reach::{RainFrame, RainParameters, ReachRainState};
 use super::weather_particle_systems::Halo3WeatherState;
 use super::weather_particle_systems_halo1::CeWeatherState;
 
 pub use super::weather_particle_systems::Halo3Weather;
 
 pub enum WeatherDraw {
-    Quads { feed: Arc<QuadList>, weight: f32 },
+    Quads { feed: Arc<QuadList> },
     System { set: u32, weight: f32 },
-    Rain { constants: [[f32; 4]; 8], count: u32 },
+    Rain { frame: Arc<RainFrame> },
 }
 
 pub enum ShelterMap {

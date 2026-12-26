@@ -9,7 +9,7 @@ use blam_sim::render::camera_fx_settings::{CameraFxEase, CameraFxTable};
 use blam_sim::render::camera_fx_settings_halo4::{H4_FILMIC_CURVE, H4GradingTransition, h4_filmic_params};
 use blam_sim::render_methods::render_method_forms::DefaultImage;
 use blam_sim::tag_files::Tags;
-use blam_tags::bitmap::{Bitmap, decode::decode_to_rgba8};
+use blam_tags::bitmap::Bitmap;
 use blam_tags::game::GameId;
 use blam_tags_definitions::runtime::TagReference;
 
@@ -126,20 +126,13 @@ fn read_table(tags: &Tags, textures: &TextureTable, reference: &TagReference) ->
     if size.contains(&0) {
         return None;
     }
-    let format = image.format().ok()?;
-    let mut alpha = Vec::new();
-    for slice in 0..size[2] {
-        let stored = image.volume_level_bytes(0, slice).ok()?;
-        let rgba = decode_to_rgba8(format, size[0], size[1], stored, bitmap.p8_palette()).ok()?;
-        alpha.extend(rgba.as_chunks::<4>().0.iter().map(|rgba| rgba[3]));
-    }
     let texture = textures.bitmap(tags, Some(reference), DefaultImage::Black, TextureKind::D3, SamplerState::LINEAR_CLAMP);
     let (scale, mut offset) = h4_grading_scale_offset(size.map(|side| side as usize));
     // H2A's final_composite samples scale alone (Sapien 0x140C47F90).
     if tags.game() == Some(GameId::Halo2Amp) {
         offset = [0.0; 3];
     }
-    Some(GradingTable { size, texture, scale, offset, alpha: alpha.into() })
+    Some(GradingTable { size, texture, scale, offset })
 }
 
 /// Whether the device can make `table`'s volume: no side past `max_side`
@@ -187,7 +180,7 @@ mod tests {
     fn a_volume_too_large_for_the_device_is_left_out() {
         let volume = |side: u32| {
             let texture = TextureTable::constant(TextureKind::D3, [0; 4], SamplerState::LINEAR_CLAMP);
-            Arc::new(GradingTable { size: [side; 3], texture, scale: [0.0; 3], offset: [0.5; 3], alpha: Arc::from([0]) })
+            Arc::new(GradingTable { size: [side; 3], texture, scale: [0.0; 3], offset: [0.5; 3] })
         };
         let (large, small) = (volume(32), volume(16));
         let fade = [(Arc::clone(&large), 0.75), (Arc::clone(&small), 0.25)];
@@ -207,7 +200,7 @@ mod tests {
     fn an_unavailable_volume_keeps_its_place_in_the_camera_fade() {
         let texture = TextureTable::constant(TextureKind::D3, [0; 4], SamplerState::LINEAR_CLAMP);
         let table = Arc::new(GradingTable {
-            size: [1; 3], texture, scale: [0.0; 3], offset: [0.5; 3], alpha: Arc::from([0]),
+            size: [1; 3], texture, scale: [0.0; 3], offset: [0.5; 3],
         });
         let grading = LevelGrading { tables: vec![None, Some(Arc::clone(&table))], ..LevelGrading::default() };
         let mut transition = H4GradingTransition::default();

@@ -19,19 +19,27 @@
 //! frames (`FlarePace`). What a view showed last stands in a texture of the
 //! view's own.
 //!
+//! Halo 2 also asks on the CPU whether a sun's flare shows at all, by the
+//! share of a frame before. `FlareWatch` brings that share back without
+//! waiting for it.
+//!
 //! [`count_patch`] is the count on the CPU, and [`flare_taps_wgsl`] the
 //! estimate for a device that cannot count.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use blam_sim::effects::effect_world::PartKey;
 use blam_sim::render::render_view::View;
+use blam_tags::math::floating_point_tools::half_to_f32;
 
 use crate::rasterizer::rasterizer::Gpu;
 use crate::rasterizer::rasterizer_errors::{CreateError, create};
+use crate::rasterizer::rasterizer_readback::ReadbackRing;
 use crate::rasterizer::rasterizer_textures::GpuTexture;
+use crate::render::render_frame_graph::GraphCaps;
 use crate::render::render_frame_ids::TargetId;
 use crate::render::render_lens_flares_halo4::{TRANSITION_ROWS, TRANSITION_WIDTH, TRANSITIONS};
 use crate::render::render_stages::{FrameHook, HookContext, TargetDesc, TargetRef};
@@ -221,6 +229,43 @@ pub(crate) struct FlareQuery {
     pub least: f32,
     /// `None`: the share is shown as it is counted.
     pub pace: Option<FlarePace>,
+}
+
+/// What a view's frames counted of a flare last, once it has come back.
+#[derive(Debug, Default)]
+pub(crate) struct FlareAnswer(AtomicU8);
+
+impl FlareAnswer {
+    const HIDDEN: u8 = 1;
+    const SEEN: u8 = 2;
+
+    /// `share`: the one its patch shows.
+    pub(crate) fn give(&self, share: f32) {
+        self.0.store(if share > 0.0 { Self::SEEN } else { Self::HIDDEN }, Ordering::Release);
+    }
+
+    /// `None`: nothing has come back yet.
+    pub(crate) fn seen(&self) -> Option<bool> {
+        match self.0.load(Ordering::Acquire) {
+            Self::HIDDEN => Some(false),
+            Self::SEEN => Some(true),
+            _ => None,
+        }
+    }
+
+    /// The same answer, apart from this one.
+    pub(crate) fn held(&self) -> Self {
+        Self(AtomicU8::new(self.0.load(Ordering::Acquire)))
+    }
+}
+
+/// A patch whose shown share the CPU asks back.
+#[derive(Debug, Clone)]
+pub(crate) struct FlareWatch {
+    pub patch: u32,
+    pub answer: Arc<FlareAnswer>,
+    /// The frame was made with an answer.
+    pub known: bool,
 }
 
 /// Bytes of a query as the stages read it: 16 floats of corners, 4 of the
@@ -422,7 +467,11 @@ fn paced_share(index: u32) -> f32 {{
             shown = 0.0;
             break;
         }}
-        shown += trunc((goal - shown) * select(pace.y, pace.x, goal > shown));
+        shown += floor((goal - shown) * select(pace.y, pace.x, goal > shown));
+    }}
+    // Halo 2 shows no less than 1 of a flare any sample of which passed.
+    if (share > 0.0 && pace.z < 0.5) {{
+        shown = max(shown, 1.0);
     }}
     return shown / 255.0;
 }}
@@ -658,9 +707,25 @@ struct FlareHistory {
     /// With its bytes.
     passed: Option<(wgpu::Buffer, u64)>,
     tapped: Option<KeptShares>,
+    /// Shares on their way to the CPU, with the first watched patch.
+    asked: Option<ReadbackRing<Arc<FlareAnswer>>>,
 }
 
+/// Shares that may be on their way to the CPU at once.
+const ASKED_AT_ONCE: usize = 8;
+
 impl FlareHistory {
+    /// Hand out the shares that have come back.
+    fn take_answers(&mut self, gpu: &Gpu) {
+        if let Some(asked) = &mut self.asked {
+            asked.collect(gpu, |answer, share| {
+                if let Some(half) = share.first_chunk::<2>() {
+                    answer.give(half_to_f32(u16::from_le_bytes(*half)));
+                }
+            });
+        }
+    }
+
     /// The game's frames between the last frame and `clock`. None where there
     /// is nothing to follow: the view's first frame, another world, or a clock
     /// that stands still, whose picture is the one all shares have arrived in.
@@ -702,6 +767,7 @@ pub struct FlareCounter {
     ways: Arc<Mutex<Ways>>,
     queries: Arc<[FlareQuery]>,
     reflected: Arc<[FlareCurveRead]>,
+    watches: Arc<[FlareWatch]>,
     classic_taps: bool,
     paced: bool,
 }
@@ -725,6 +791,11 @@ impl FlareCounter {
 
     pub(crate) fn with_reflections(mut self, reflected: Vec<FlareCurveRead>) -> Self {
         self.reflected = reflected.into();
+        self
+    }
+
+    pub(crate) fn watching(mut self, watches: Vec<FlareWatch>) -> Self {
+        self.watches = watches.into();
         self
     }
 
@@ -877,6 +948,11 @@ impl FlareCounter {
         pass.set_bind_group(0, &group, &[]);
         pass.draw(0..3, 0..1);
         drop(pass);
+        for watch in self.watches.iter() {
+            let at = [watch.patch % SHARES_PER_ROW, watch.patch / SHARES_PER_ROW];
+            let asked = history.asked.get_or_insert_with(|| ReadbackRing::new("flare share read-back", ASKED_AT_ONCE));
+            asked.copy_texel_at(gpu, encoder, out, at, Arc::clone(&watch.answer));
+        }
 
         history.texels.clear();
         if paced {
@@ -898,11 +974,15 @@ fn into(view: &wgpu::TextureView) -> Option<wgpu::RenderPassColorAttachment<'_>>
 }
 
 impl FrameHook for FlareCounter {
-    fn warm(&self, gpu: &Gpu, depth: wgpu::TextureFormat) {
+    fn warm(&self, gpu: &Gpu, caps: &GraphCaps) {
         // The opening view may see no flare. The first turn still needs
         // both the counting pipeline and the pass that writes visibility.
         // `way` caches validation failures and retries allocation failures.
-        let _ = self.way(gpu, depth, self.paced);
+        let _ = self.way(gpu, caps.depth, self.paced);
+    }
+
+    fn runs_unread(&self) -> bool {
+        !self.watches.is_empty()
     }
 
     fn record(&self, cx: &mut HookContext<'_>) -> Result<(), String> {
@@ -915,8 +995,13 @@ impl FrameHook for FlareCounter {
         if history.device != Some(gpu.id) {
             history = FlareHistory { device: Some(gpu.id), ..FlareHistory::default() };
         }
+        history.take_answers(gpu);
         let steps = history.steps(world, clock);
         let recorded = self.encode(gpu, cx.encoder, &depth, &out, &mut history, steps);
+        if recorded.is_err() {
+            // Nothing will come back: do not keep the view waiting.
+            self.watches.iter().for_each(|watch| watch.answer.give(1.0));
+        }
         history.moment = Some((world, clock));
         *cx.cached(|_| FlareHistory::default()) = history;
         recorded
@@ -927,7 +1012,6 @@ impl FrameHook for FlareCounter {
 mod tests {
     use super::*;
     use crate::rasterizer::rasterizer_errors::with_error_scope;
-    use blam_tags::math::floating_point_tools::half_to_f32;
     use blam_tags::math::periodic_functions::transition_function_evaluate;
 
     const SIZE: u32 = 256;
@@ -1121,13 +1205,13 @@ mod tests {
     #[test]
     fn an_empty_opening_view_prepares_the_first_flare_query() {
         let Some(gpu) = crate::harness::device::gpu_for("an_empty_opening_view_prepares_the_first_flare_query") else { return };
-        let depth = crate::rasterizer::rasterizer_render_targets::depth_format(gpu);
+        let caps = GraphCaps::of(gpu, wgpu::TextureFormat::Rgba16Float, [16; 2]);
         for (game, paced) in [(blam_tags::game::GameId::HaloReach, false), (blam_tags::game::GameId::Halo2, true)] {
             let counter = FlareCounter::for_game(game);
-            counter.of(Vec::new()).warm(gpu, depth);
+            counter.of(Vec::new()).warm(gpu, &caps);
             let ways = counter.ways.lock().unwrap();
             assert_eq!(ways.made.len(), 1);
-            assert_eq!(ways.made[0].0, (depth, paced));
+            assert_eq!(ways.made[0].0, (caps.depth, paced));
             assert!(ways.made[0].1.is_ok());
         }
     }
@@ -1202,10 +1286,43 @@ mod tests {
         };
         assert_eq!(frame(vec![query(0, seen, halo2), query(1, seen, halo1)], None), [255, 255]);
         // The two change places, which their keys follow.
-        assert_eq!(frame(vec![query(1, hidden, halo1), query(0, hidden, halo2)], Some(1)), [0, 128]);
-        assert_eq!(frame(vec![query(0, hidden, halo2), query(2, seen, halo1), query(3, seen, halo2)], Some(1)), [64, 63, 31]);
-        assert_eq!(frame(vec![query(0, hidden, halo2), query(2, seen, halo1), query(3, seen, halo2)], Some(0)), [64, 63, 31]);
+        assert_eq!(frame(vec![query(1, hidden, halo1), query(0, hidden, halo2)], Some(1)), [0, 127]);
+        assert_eq!(frame(vec![query(0, hidden, halo2), query(2, seen, halo1), query(3, seen, halo2)], Some(1)), [63, 63, 31]);
+        assert_eq!(frame(vec![query(0, hidden, halo2), query(2, seen, halo1), query(3, seen, halo2)], Some(0)), [63, 63, 31]);
         assert_eq!(frame(vec![query(3, seen, halo2), query(2, seen, None)], Some(64)), [248, 255]);
+    }
+
+    /// Halo 2's share falls to nothing in eight frames (0xAA2760 halves the
+    /// byte and drops the half), and the CPU hears of it frames later. While a
+    /// sample passes, a byte of 1 is left.
+    #[test]
+    fn a_watched_share_comes_back_to_the_cpu() {
+        let Some(gpu) = crate::harness::device::gpu_for("a_watched_share_comes_back_to_the_cpu") else { return };
+        let depth = depth_with_wall(gpu, wgpu::TextureFormat::Depth32Float);
+        let halo2 = Some(FlarePace { rise: 0.125, fall: 0.5, out_at_once: false });
+        let (seen, hidden) = (rect(192.0, 128.0, 8.0, 0.25), rect(64.0, 128.0, 8.0, 0.25));
+        // One column of 512 is open.
+        let sliver = FlareQuery { expected: 512.0 * 16.0, ..query(1, rect(121.0, 128.0, 8.0, 0.25), halo2) };
+        let mut history = FlareHistory::default();
+        let mut frame = |patch, steps| {
+            let answers: [Arc<FlareAnswer>; 2] = Default::default();
+            let watches = (0..).zip(&answers).map(|(patch, answer)| FlareWatch { patch, answer: Arc::clone(answer), known: false }).collect();
+            let shares = drawn(gpu, &FlareCounter::default().watching(watches), &depth, &mut history, vec![query(0, patch, halo2), sliver], steps);
+            assert_eq!(answers.each_ref().map(|answer| answer.seen()), [None; 2], "nobody waited");
+            for _ in 0..240 {
+                gpu.wait_idle();
+                history.take_answers(gpu);
+                if answers.iter().all(|answer| answer.seen().is_some()) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let bytes: Vec<i32> = shares.iter().map(|share| (share * 255.0).round() as i32).collect();
+            (bytes, answers.map(|answer| answer.seen()))
+        };
+        assert_eq!(frame(seen, None).1, [Some(true); 2]);
+        assert_eq!(frame(hidden, Some(7)), (vec![1, 1], [Some(true); 2]));
+        assert_eq!(frame(hidden, Some(1)), (vec![0, 1], [Some(false), Some(true)]));
     }
 
     /// The counter lives in a world, which outlives a lost device: on the next

@@ -13,10 +13,10 @@ use super::halo3::NO_CAMOUFLAGE;
 use super::{
     ALBEDO, ALBEDO_AS_DECAL, ALBEDO_DECAL, CAMO, CAMO_DEPTH, ChangeColorRule, DECAL_ALBEDO_ENTRY, DECAL_LIT_ENTRY, EntryCase, EntrySpec, ExposureForm,
     FRINGE, FogRule, GameMeshes, HOLOGRAM_BLEND, HOLOGRAM_OPAQUE, HOLOGRAM_POST_BLOOM, LIT, LodBiasRule, MeshLayout, RGB, RGBA,
-    SHADOWED_TRANSPARENT, SPOTLIGHT, SamplerSlots, ShaderEntry, StateRule, VOLUME_FOG_DEPTH, VOLUME_FOG_STENCIL, WATER, WATER_DEPTH, always,
+    SHADOWED_TRANSPARENT, SPOTLIGHT, ShaderEntry, StateRule, VOLUME_FOG_DEPTH, VOLUME_FOG_STENCIL, WATER, WATER_DEPTH,
+    WATER_DEPTH_RIPPLES, WATER_RIPPLES, always,
     blend_factors, blend_state, camouflage, finished_material, for_a_light, joined, lit, over, scenario_decal, surface, technique,
 };
-use crate::effects::particle_emitter::PARTICLE_ENTRY;
 use crate::rasterizer::rasterizer_states::{BlendKey, CompareKey, CullKey, PassState, StencilKey};
 use crate::rasterizer::rasterizer_stencil_modes::{ALBEDO_STENCIL_REFERENCE, DECORATOR_STENCIL_REFERENCE, StencilMode, albedo_stencil};
 use crate::render::render_shadow_pass::SHADOW_GENERATE;
@@ -135,10 +135,11 @@ pub(super) fn needs_tangent_frame(form: &SurfaceShader) -> bool {
 ///   other; only an instance's is asked for them (`render_instance_part`, M
 ///   0x14088D060), so a cluster's never draws.
 /// - The shader's decal and hologram flags count on objects only.
-/// - The shadow passes draw every part through the shared caster.
+/// - Every caster draws its own `shadow_generate`, as an object's does
+///   ([`H4_OBJECT`]).
 pub static H4_STRUCTURE: &[EntrySpec] = &STRUCTURE;
 
-const STRUCTURE: [EntrySpec; 18] = joined(&[&structure::<false>(), &structure::<true>(), &VOLUME_FOG]);
+const STRUCTURE: [EntrySpec; 20] = joined(&[&structure::<false>(), &structure::<true>(), &VOLUME_FOG]);
 
 /// Passes 14 and 15 of a fog volume, entries 28 and 29 (M 0x14088E400).
 const VOLUME_FOG: [EntrySpec; 2] = [
@@ -175,7 +176,7 @@ static PER_VERTEX_OCCLUSION: &[EntrySpec] = &structure_lit_by("static_per_vertex
 
 /// [`H4_STRUCTURE`] with `lit`, or `static_probe`, before every other lit
 /// entry.
-const fn structure_lit_by(lit: &'static str) -> [EntrySpec; 22] {
+const fn structure_lit_by(lit: &'static str) -> [EntrySpec; 24] {
     joined(&[
         &[
             part::<false>(LIT, lit, two_pass::<false>, StateRule::Lit),
@@ -188,7 +189,7 @@ const fn structure_lit_by(lit: &'static str) -> [EntrySpec; 22] {
 }
 
 /// The rows of a cluster's part, or of an instance's.
-const fn structure<const INSTANCE: bool>() -> [EntrySpec; 8] {
+const fn structure<const INSTANCE: bool>() -> [EntrySpec; 9] {
     [
         part::<INSTANCE>(ALBEDO, "albedo", draws_albedo::<INSTANCE>, StateRule::Opaque),
         part::<INSTANCE>(LIT, "static_per_pixel", two_pass_per_pixel::<INSTANCE>, StateRule::Lit),
@@ -197,6 +198,7 @@ const fn structure<const INSTANCE: bool>() -> [EntrySpec; 8] {
         part::<INSTANCE>(TRANSPARENT_ENTRY, "single_pass_per_pixel", sorted_per_pixel::<INSTANCE>, StateRule::Blend),
         part::<INSTANCE>(TRANSPARENT_ENTRY, "single_pass_per_vertex", sorted_per_vertex::<INSTANCE>, StateRule::Blend),
         part::<INSTANCE>(TRANSPARENT_ENTRY, "single_pass_single_probe", sorted::<INSTANCE>, StateRule::Blend),
+        part::<INSTANCE>(SHADOW_GENERATE, "shadow_generate", casts, StateRule::Shadow),
         for_a_light(part::<INSTANCE>(SPOTLIGHT, "midnight_spotlight", two_pass::<INSTANCE>, StateRule::LightAdd)),
     ]
 }
@@ -221,6 +223,11 @@ fn sorted_per_vertex<const INSTANCE: bool>(case: &EntryCase<'_>) -> bool {
 
 fn draws_albedo<const INSTANCE: bool>(case: &EntryCase<'_>) -> bool {
     !is_volume_fog(case) && !sorted::<INSTANCE>(case)
+}
+
+/// Whether a structure's part is drawn into a light's shadow map.
+fn casts(case: &EntryCase<'_>) -> bool {
+    !is_volume_fog(case) && is_opaque(case) && !draws_albedo_only(case)
 }
 
 /// Whether a part is lit in a pass after its albedo.
@@ -276,25 +283,66 @@ const OBJECT: [EntrySpec; 14] = [
 ];
 
 static OBJECT_WITH_UV: &[EntrySpec] = &object_uv(OBJECT);
-static OBJECT_PIXEL_AO: &[EntrySpec] = &object_uv(joined::<15>(&[
-    &[object(LIT, technique("static_per_pixel_ao"), object_two_pass, StateRule::Lit)],
-    &OBJECT,
-]));
-static OBJECT_VERTEX_AO: &[EntrySpec] = &joined::<15>(&[
-    &[object(LIT, technique("static_per_vertex_ao"), object_two_pass, StateRule::Lit)],
-    &OBJECT,
-]);
+const PIXEL_AO: [EntrySpec; 15] = joined(&[&[object(LIT, technique("static_per_pixel_ao"), object_two_pass, StateRule::Lit)], &OBJECT]);
+const VERTEX_AO: [EntrySpec; 15] = joined(&[&[object(LIT, technique("static_per_vertex_ao"), object_two_pass, StateRule::Lit)], &OBJECT]);
+static OBJECT_PIXEL_AO: &[EntrySpec] = &object_uv(PIXEL_AO);
+static OBJECT_VERTEX_AO: &[EntrySpec] = &VERTEX_AO;
+
+static FACE: &[EntrySpec] = &with_moving_face::<14, 28>(OBJECT);
+static FACE_WITH_UV: &[EntrySpec] = &with_moving_face::<14, 28>(object_uv(OBJECT));
+static FACE_PIXEL_AO: &[EntrySpec] = &with_moving_face::<15, 30>(object_uv(PIXEL_AO));
+static FACE_VERTEX_AO: &[EntrySpec] = &with_moving_face::<15, 30>(VERTEX_AO);
 
 /// MCC H4 0x140C2A7F0 / H2A 0x140C29980: only static lighting keeps the AO
 /// entry. The sorted and shadowed transparent passes map it to their
 /// single-probe variants. All passes use the same layout for the mesh.
-pub(crate) fn object_entries(ao: Option<Halo4Entry>, uv: bool) -> &'static [EntrySpec] {
-    match ao {
-        Some(Halo4Entry::StaticPerPixelAo) => OBJECT_PIXEL_AO,
-        Some(Halo4Entry::StaticPerVertexAo) => OBJECT_VERTEX_AO,
-        _ if uv => OBJECT_WITH_UV,
-        _ => H4_OBJECT,
+///
+/// `moves`: the mesh is a face that an animation can move. It has every row
+/// twice ([`with_moving_face`]).
+pub(crate) fn object_entries(ao: Option<Halo4Entry>, uv: bool, moves: bool) -> &'static [EntrySpec] {
+    match (ao, moves) {
+        (Some(Halo4Entry::StaticPerPixelAo), false) => OBJECT_PIXEL_AO,
+        (Some(Halo4Entry::StaticPerPixelAo), true) => FACE_PIXEL_AO,
+        (Some(Halo4Entry::StaticPerVertexAo), false) => OBJECT_VERTEX_AO,
+        (Some(Halo4Entry::StaticPerVertexAo), true) => FACE_VERTEX_AO,
+        (_, false) if uv => OBJECT_WITH_UV,
+        (_, true) if uv => FACE_WITH_UV,
+        (_, false) => H4_OBJECT,
+        (_, true) => FACE,
     }
+}
+
+/// The vertex pass that every technique has for a skinned mesh whose shapes the
+/// game has worked out for the frame (vertex type 36, Halo 4 Sapien
+/// 0x140C7A060).
+const BLENDSHAPED: &str = "skinned_blendshaped";
+
+/// `rows`, and behind them each row of a skinned mesh again for the frames in
+/// which its face moves. The game takes the other vertex type for whatever
+/// entry it draws, so no row may be left out: the light finds the depth of the
+/// albedo. `M` is `N` and the number of those rows.
+const fn with_moving_face<const N: usize, const M: usize>(rows: [EntrySpec; N]) -> [EntrySpec; M] {
+    let mut out = [rows[0]; M];
+    let (mut from, mut at) = (0, N);
+    while from < N {
+        let row = rows[from];
+        out[from] = row;
+        if matches!(row.vertex, VertexKind::Skinned) {
+            let ShaderEntry::Technique { name, vertex_from: None } = row.shader else { panic!("a row of an object has its own technique") };
+            let with_uv = row.layout.0 == MeshLayout::Halo4SkinnedLightmap.id().0;
+            let layout = if with_uv { MeshLayout::Halo4BlendshapedLightmap } else { MeshLayout::Halo4Blendshaped };
+            out[at] = EntrySpec {
+                shader: ShaderEntry::Technique { name, vertex_from: Some(BLENDSHAPED) },
+                vertex: VertexKind::SkinnedBlendshaped,
+                layout: layout.id(),
+                ..row
+            };
+            at += 1;
+        }
+        from += 1;
+    }
+    assert!(at == M);
+    out
 }
 
 const fn object_uv<const N: usize>(mut rows: [EntrySpec; N]) -> [EntrySpec; N] {
@@ -390,9 +438,17 @@ pub static H4_SHADOW_POLICY: &[EntrySpec] = &SHADOW_POLICY;
 const SHADOW_POLICY: [EntrySpec; 10] =
     joined(&[&shadow_policy(VertexKind::Rigid), &shadow_policy(VertexKind::Skinned), &[CAMOUFLAGED, CAMOUFLAGED_DEPTH]]);
 static OBJECT_SHADOW_POLICY_WITH_UV: &[EntrySpec] = &object_uv(SHADOW_POLICY);
+static FACE_SHADOW_POLICY: &[EntrySpec] = &with_moving_face::<10, 16>(SHADOW_POLICY);
+static FACE_SHADOW_POLICY_WITH_UV: &[EntrySpec] = &with_moving_face::<10, 16>(object_uv(SHADOW_POLICY));
 
-pub(crate) fn object_shadow_policy(uv: bool) -> &'static [EntrySpec] {
-    if uv { OBJECT_SHADOW_POLICY_WITH_UV } else { H4_SHADOW_POLICY }
+/// `moves` as in [`object_entries`].
+pub(crate) fn object_shadow_policy(uv: bool, moves: bool) -> &'static [EntrySpec] {
+    match (uv, moves) {
+        (false, false) => H4_SHADOW_POLICY,
+        (true, false) => OBJECT_SHADOW_POLICY_WITH_UV,
+        (false, true) => FACE_SHADOW_POLICY,
+        (true, true) => FACE_SHADOW_POLICY_WITH_UV,
+    }
 }
 
 const fn shadow_policy(vertex: VertexKind) -> [EntrySpec; 4] {
@@ -436,20 +492,31 @@ pub static H4_DECAL: &[EntrySpec] = &[
 ];
 
 /// Halo 4's water: entry point 2 of its shaders, whose techniques have no
-/// names: the tessellation's vertex and compute stages at 0 and 1, then the
+/// names: the tessellation's vertex and compute stages at 0 and 1, which the
+/// engine's own shader 239 runs in their place, then the
 /// water refractive, blended, and both again with ripples. Sapien 0x140C41FF0
 /// asks for `2 + 2 * interactive`, interactive only for 10 seconds after a
-/// ripple (0x140C421B0); no ripples are simulated here. The corners come from
-/// the water's own buffer.
+/// ripple (0x140C421B0). The corners come from the buffer that the tessellation
+/// fills.
 pub static H4_WATER: &[EntrySpec] = &water("2");
 
+/// [`H4_WATER`] in a level whose effects make ripples.
+pub static H4_WATER_WITH_RIPPLES: &[EntrySpec] = &{
+    let ([color, depth], ripples) = (water("2"), technique("4"));
+    [color, depth, from_a_buffer(WATER_RIPPLES, ripples, StateRule::Water), from_a_buffer(WATER_DEPTH_RIPPLES, ripples, StateRule::WaterDepth)]
+};
+
 /// Halo 2 Anniversary's: always entry point 2 (Sapien 0x140C414E0), which its
-/// water's shaders name.
+/// shaders name. No material shader of its kit has the flag `is_water`: its
+/// levels draw their water as ordinary surfaces.
 pub static H2A_WATER: &[EntrySpec] = &water("static_per_pixel");
 
 const fn water(name: &'static str) -> [EntrySpec; 2] {
     [from_a_buffer(WATER, technique(name), StateRule::Water), from_a_buffer(WATER_DEPTH, technique(name), StateRule::WaterDepth)]
 }
+
+/// The entry point particle materials answer.
+pub const PARTICLE_ENTRY: EntryName = EntryName("fx_particles");
 
 /// A particle's billboard. Its corners come from the system's buffer, in the
 /// vertex pass that the technique has for them.
@@ -492,13 +559,13 @@ pub(super) fn part_reference(game: GameId, spec: &EntrySpec, form: &SurfaceShade
     let queued = [TRANSPARENT_ENTRY, FRINGE, ALBEDO_AS_DECAL, SHADOWED_TRANSPARENT].contains(&spec.entry);
     let single_pass = || finished_material(form).is_some_and(|material| material.submit.is_single_pass());
     match spec.vertex {
-        VertexKind::Skinned if queued => Some(QUEUED_OBJECT_REFERENCE),
-        VertexKind::Skinned if spec.entry == LIT || spec.entry == SPOTLIGHT => Some(ALBEDO_STENCIL_REFERENCE),
+        VertexKind::Skinned | VertexKind::SkinnedBlendshaped if queued => Some(QUEUED_OBJECT_REFERENCE),
+        VertexKind::Skinned | VertexKind::SkinnedBlendshaped if spec.entry == LIT || spec.entry == SPOTLIGHT => Some(ALBEDO_STENCIL_REFERENCE),
         VertexKind::Rigid if spec.entry == ALBEDO && single_pass() => Some(DECORATOR_STENCIL_REFERENCE),
         VertexKind::Rigid if queued && game == GameId::Halo2Amp => {
             Some(if single_pass() || spec.entry != ALBEDO_AS_DECAL { DECORATOR_STENCIL_REFERENCE } else { ALBEDO_STENCIL_REFERENCE })
         }
-        VertexKind::World | VertexKind::Rigid | VertexKind::Skinned => None,
+        VertexKind::World | VertexKind::Rigid | VertexKind::Skinned | VertexKind::SkinnedBlendshaped => None,
     }
 }
 
@@ -624,12 +691,11 @@ impl Gen3Rules {
         // One member holds all four.
         change_colors: ChangeColorRule { names: ["ps_material_object_parameters"; 4] },
         lod_bias: LodBiasRule::PerSampler,
-        samplers: SamplerSlots::SharedAbove16,
         camo_factor: NO_CAMOUFLAGE,
         // Its trees sway by functions of their materials, and its cubes carry
         // their own levels.
         tree_timer: |_| [0.0; 4],
-        environment_blend: |_| [0.0; 4],
+        environment_blend: |_, _| [0.0; 4],
         skinned_layout: MESHES.of(VertexKind::Skinned),
         rigid_layout: MESHES.of(VertexKind::Rigid),
         world_layout: MESHES.of(VertexKind::World),

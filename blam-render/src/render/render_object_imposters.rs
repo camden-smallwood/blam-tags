@@ -73,6 +73,7 @@ use blam_shade::shader_library::engine_shaders::{EngineShaderId, HALO4_RENDER_IM
 use blam_shade::uniform_writer::UniformValue;
 use blam_sim::models::imposter_models_reach::{ImposterGeometry, ObjectImposterVertex};
 use blam_sim::objects::object_definitions::{FarModel, FarModelKind, ModelRegion, ObjectModel};
+use blam_sim::objects::object_distances::ObjectLod;
 use blam_sim::objects::object_placement::ObjectIndex;
 use blam_sim::objects::object_states::ObjectStates;
 use blam_sim::render::render_view::View;
@@ -128,7 +129,7 @@ const MOST_NODES: usize = 70;
 /// shininess byte is `clamp(shininess / 100, 0.01, 1)`, which the pixel stage
 /// multiplies by 100 again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ImposterPacking {
+pub(crate) enum ImposterPacking {
     /// Reach too. Diffuse and ambient `(r, g, b, 0)`, specular `(r, g, b,
     /// shininess)`, the change color tints in the tag's `(a, r, g, b)` order
     /// (`halo4_tag_test` M `0x1404E1450`; a flag picks byte 0 or byte 3 for the
@@ -167,7 +168,7 @@ const HALO2AMP_ATTRIBUTES: [(&str, VertexFormat, u32); 7] = [
 ];
 
 impl ImposterPacking {
-    fn of(game: GameId) -> Self {
+    pub(crate) fn of(game: GameId) -> Self {
         if game == GameId::Halo2Amp { Self::Halo2Amp } else { Self::Halo4 }
     }
 
@@ -186,7 +187,7 @@ impl ImposterPacking {
         }
     }
 
-    fn layout(self) -> VertexLayout {
+    pub(crate) fn layout(self) -> VertexLayout {
         VertexLayout {
             stride: self.stride(),
             attributes: self.attributes().iter().map(|&(semantic, format, offset)| attribute(semantic, format, offset)).collect(),
@@ -437,7 +438,41 @@ pub(crate) struct EditedImposter {
     model: StandIn,
 }
 
+/// What a shield over an object's imposter has to know of it.
+#[derive(Clone, Copy)]
+pub(crate) struct ImposterOver<'a> {
+    pub slot: u32,
+    pub mesh: MeshId,
+    pub rigid: bool,
+    regions: &'a [ModelRegion],
+    parts: &'a [Option<u16>],
+}
+
+impl<'a> ImposterOver<'a> {
+    fn new(row: &Row, model: &'a StandIn) -> Self {
+        Self { slot: row.slot, mesh: model.mesh, rigid: model.geometry.rigid, regions: &model.near.regions, parts: &model.parts }
+    }
+
+    /// Every part an object can show: region, permutation, part of the mesh.
+    pub fn parts(self) -> impl Iterator<Item = (u8, u16, u16)> + 'a {
+        (0..=u8::MAX).zip(self.regions).flat_map(move |(number, region)| {
+            (0..=u16::MAX).zip(&region.permutations).filter_map(move |(permutation, _)| Some((number, permutation, part_of(region, permutation, self.parts)?)))
+        })
+    }
+}
+
+/// The games draw a shield over an imposter only where the object's model is
+/// gone and the imposter is all there (Halo 4 Sapien `0x140C6EC30`, Halo 2
+/// Anniversary Sapien `0x140C6D2F0`).
+pub(crate) fn stands_alone(lod: &ObjectLod) -> bool {
+    fade_byte(lod.near) == 0 && fade_byte(lod.far) == u8::MAX
+}
+
 impl EditedImposter {
+    pub(crate) fn over(&self) -> ImposterOver<'_> {
+        ImposterOver::new(&self.row, &self.model)
+    }
+
     pub(crate) fn rebase(&mut self, from: SceneBase, to: SceneBase) {
         if let Some(at) = self.row.slot.checked_sub(from.instance) {
             self.row.slot = to.instance + at;
@@ -526,6 +561,12 @@ impl ObjectImposters {
             cx.note(format!("{count} objects without their imposter: {why}"));
         }
         Ok((cx.level.is_some() || !layer.rows.is_empty()).then_some(layer))
+    }
+
+    /// The imposter of `object`.
+    pub(crate) fn over(&self, object: ObjectIndex) -> Option<ImposterOver<'_>> {
+        let row = self.rows.iter().find(|row| row.object == object)?;
+        Some(ImposterOver::new(row, &self.models[row.model]))
     }
 
     /// Called in `GameFrame::visible` after `ObjectView::choose`; adds the
@@ -681,16 +722,21 @@ fn node_maps(far: &ObjectModel, near: &ObjectModel) -> Arc<[u16]> {
     if nodes.is_empty() { Arc::from([0]) } else { nodes.into() }
 }
 
+/// The part of the imposter that a region's permutation draws: that of the mesh
+/// with the number of the render model's.
+fn part_of(region: &ModelRegion, permutation: u16, parts: &[Option<u16>]) -> Option<u16> {
+    let mesh = *region.permutations.get(usize::from(permutation))?.sections.first()?;
+    *parts.get(usize::try_from(mesh).ok()?)?
+}
+
 /// The parts that `permutations`, by region of the render model, draw: those of
 /// the imposter's meshes with the numbers of the render model's. `None` for a
 /// region that draws nothing. Ascending, each once.
 fn chosen_parts(regions: &[ModelRegion], parts: &[Option<u16>], permutations: &[Option<u16>]) -> Vec<u16> {
-    let part_of = |(at, region): (usize, &ModelRegion)| {
-        let permutation = permutations.get(at).copied().unwrap_or(Some(0))?;
-        let mesh = *region.permutations.get(usize::from(permutation))?.sections.first()?;
-        *parts.get(usize::try_from(mesh).ok()?)?
+    let chosen_part = |(at, region): (usize, &ModelRegion)| {
+        part_of(region, permutations.get(at).copied().unwrap_or(Some(0))?, parts)
     };
-    let mut chosen: Vec<u16> = regions.iter().enumerate().filter_map(part_of).collect();
+    let mut chosen: Vec<u16> = regions.iter().enumerate().filter_map(chosen_part).collect();
     chosen.sort_unstable();
     chosen.dedup();
     chosen
@@ -823,7 +869,6 @@ impl FrameFeature<Halo4Game> for ObjectImposters {
 #[cfg(test)]
 mod tests {
     use blam_sim::objects::object_definitions::ModelPermutation;
-    use blam_sim::objects::object_distances::ObjectLod;
 
     use super::*;
     use crate::rasterizer::rasterizer_stencil_modes::fade_reference;
@@ -978,7 +1023,7 @@ mod tests {
     fn layer(form: ImposterForm, objects: &[u32]) -> ObjectImposters {
         let rows = (0..).zip(objects).map(|(slot, &object)| Row { object: ObjectIndex(object), slot, model: 0, shown: Shown::default() });
         let game = GameId::HaloReach;
-        let rules = ImposterRules { game, per_piece: false, exposure_stops: true, wetness: true, lod_modifier: 1.0 };
+        let rules = ImposterRules { game, per_piece: false, exposure_stops: true, wetness: true, lod_modifier: 1.0, hidden_groups: 0 };
         ObjectImposters { form, rules, rows: rows.collect(), models: Vec::new(), wetness: ImposterWetness::default() }
     }
 
@@ -997,6 +1042,16 @@ mod tests {
         let draw = |alpha, mode| ImposterDraw { alpha, mode };
         assert_eq!(shown, [(101, draw(0.5, ImposterMode::Blend)), (102, draw(1.0, ImposterMode::Whole))]);
         assert_eq!(visible.set.instances, [(101, 0.5), (102, 1.0)]);
+    }
+
+    /// Between the model and the whole imposter no shield is drawn.
+    #[test]
+    fn a_shield_covers_an_imposter_that_stands_alone() {
+        let lod = |near: u8, far: u8| ObjectLod { near: f32::from(near) / 255.0, far: f32::from(far) / 255.0, shadow: 1.0, level: 0, detail: [1.0; 2] };
+        assert!(stands_alone(&lod(0, 255)));
+        assert!(!stands_alone(&lod(1, 255)));
+        assert!(!stands_alone(&lod(0, 254)));
+        assert!(!stands_alone(&lod(255, 0)));
     }
 
     /// A Halo 4 object imposter follows its object through the walk: an object

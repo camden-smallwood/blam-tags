@@ -50,12 +50,29 @@ pub const H2_TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unor
 /// and assigns the pixel interval between adjacent template levels.
 pub(crate) fn halo2_passes(level: &Halo2ShaderLevel, place: Dx9Place) -> Vec<Dx9DrawPass> {
     Dx9Layer::ALL.into_iter().flat_map(|layer| {
-        level.layers[layer as usize].iter().map(move |pass| prepare::draw_pass(pass, layer, place))
+        let drawn = level.layers[layer as usize].iter().filter(move |pass| place == Dx9Place::Hud || pass.draws_geometry());
+        drawn.map(move |pass| prepare::draw_pass(pass, layer, place))
     }).collect()
 }
 
 pub(super) fn water_grid_pass(form: &Dx9Pass) -> Dx9DrawPass {
     prepare::draw_pass(form, Dx9Layer::Lightmap, Dx9Place::Structure)
+}
+
+/// A pass of a screen effect. After the pass's own states the game sets no
+/// culling, every channel, no depth and no blending (MCC Sapien `0xAADC40`).
+pub(super) fn screen_effect_pass(form: &Dx9Pass) -> Dx9DrawPass {
+    use crate::render::views::render_player_view_halo2::entries::SCREEN_EFFECT;
+    use crate::render_methods::render_method_submit_dx9::{Dx9Cull, Dx9Depth};
+
+    let mut draw = prepare::draw_pass(form, Dx9Layer::Transparent, Dx9Place::Effect);
+    draw.entry = SCREEN_EFFECT;
+    draw.cull = Dx9Cull::None;
+    draw.channels = [true; 4];
+    draw.depth = Dx9Depth::default();
+    draw.depth_bias = Default::default();
+    draw.blend = None;
+    draw
 }
 
 /// The sky submits layer 15 with culling and depth writes off. Its vertices
@@ -65,7 +82,7 @@ pub(crate) fn sky_passes(level: &Halo2ShaderLevel) -> Vec<Dx9DrawPass> {
     use crate::render_methods::render_method_submit_dx9::{Dx9Compare, Dx9Cull};
 
     let layer = Dx9Layer::Transparent;
-    level.layers[layer as usize].iter().map(|pass| {
+    level.layers[layer as usize].iter().filter(|pass| pass.draws_geometry()).map(|pass| {
         let mut draw = prepare::draw_pass(pass, layer, Dx9Place::Sky);
         draw.entry = SKY;
         draw.cull = Dx9Cull::None;

@@ -10,8 +10,10 @@ use blam_sim::render::render_view::View;
 use blam_sim::render::render_water_halo2::{Halo2WaterDefinition, WaterCamera, water_grid, water_transform};
 use blam_sim::render_methods::render_method_definitions_halo2::Dx9ParameterValue;
 use blam_sim::render_methods::render_method_forms::ExternTexture;
+use blam_sim::render_methods::shader_files::TagShaderFiles;
 use blam_sim::render_methods::surface_shader::{SurfaceShader, surface_shader};
 use blam_sim::scenario::scenario_constants::BspIndex;
+use blam_sim::scenario::scenario_fog_halo2::SkyPlace;
 use blam_sim::scenario::scenario_level_assembly::LevelAssembly;
 use blam_tags::TagReferenceAt;
 use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
@@ -31,9 +33,8 @@ use crate::render::render_patchy_fog_halo2::fog_at;
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_stages::{ClearValues, CopyBefore, CopyWhen, DrawOrder, DrawOverrides, DrawStage, OverrideValue, PassFilter, Read, Select, StageDesc, StageView, TargetDesc, TargetRef, TextureSlot};
 use crate::render::render_visibility::{VisibleLevel, VisibleSet};
-use crate::render::screen_postprocess_halo2::{BlobQuad, H2AlphaFill, TARGET_FORMAT, in_view, into_color, into_picture, view_planes};
+use crate::render::screen_postprocess_halo2::{BlobQuad, H2BlobMaterial, TARGET_FORMAT, alpha_clear, in_view, into_color, into_picture, view_planes};
 use crate::render::views::game_views::{Halo2Game, Halo2View, Halo2ViewState};
-use crate::render::views::render_player_view_halo2::SkyPlace;
 use crate::render_methods::dx9_material::{Dx9Material, layer_entry};
 use crate::render_methods::material_build::{guarded_result, request_ahead};
 use crate::render_methods::render_method_submit::{DrawContext, EntryFacts, EntryName, MaterialEntry, MaterialPasses, MaterialTexture, Pass, PassRef, VertexKind, next_revision};
@@ -44,7 +45,10 @@ const WATER_EDGE_BLEND: EntryName = EntryName("h2 water edge blend");
 const ALPHA_CLEAR: EntryName = EntryName("h2 water alpha clear");
 const SKY: EntryName = EntryName("h2 sky");
 const REFLECTION: TargetRef = TargetRef::Frame(TargetId::WaterReflection);
-const REFLECTION_SIZE: [u32; 2] = [512, 256];
+/// The mirrored sky and the picture that the water refracts, whatever the
+/// window's size: `0xAA47C0` makes both, and `0x800E40` picks the width, 1024
+/// at the highest quality, which Sapien starts with.
+pub(crate) const WATER_PICTURE_SIZE: [u32; 2] = [1024, 512];
 
 /// The first vertex constant `render_water_set_constants` writes.
 pub const WATER_FIRST_ROW: usize = 21;
@@ -152,7 +156,8 @@ struct WaterGrid {
 pub struct Halo2Water {
     assembly: Arc<LevelAssembly>,
     grids: Vec<WaterGrid>,
-    clear_alpha: BlobQuad,
+    /// `None`: the kit has not the shaders of the clear.
+    clear_alpha: Option<BlobQuad>,
 }
 
 impl Halo2Water {
@@ -171,15 +176,20 @@ impl Halo2Water {
         if grids.is_empty() && assembly.bsps.iter().all(|bsp| bsp.water.is_none()) {
             return Ok(None);
         }
-        let alpha = H2AlphaFill::new(ALPHA_CLEAR, 0.0).map_err(LoadError::Failed)?;
-        let clear_alpha = BlobQuad::new(sink, Layer::Water, vec![Arc::new(alpha)]);
+        let clear_alpha = H2BlobMaterial::library(cx).and_then(|library| {
+            match alpha_clear(&library, &*TagShaderFiles::new(cx.tags), ALPHA_CLEAR, 0.0) {
+                Ok(clear) => Some(BlobQuad::new(sink, Layer::Water, vec![clear])),
+                Err(why) => {
+                    cx.note(format!("Halo 2's alpha clear before water is left out: {why}"));
+                    None
+                }
+            }
+        });
         Ok(Some(Self { assembly: Arc::clone(&loaded.assembly), grids, clear_alpha }))
     }
 
     fn active(&self, visible: &VisibleLevel, view: &View, game: &Halo2View) -> Option<&WaterGrid> {
-        if visible.outside {
-            return None;
-        }
+        // From outside the map too: only the skies ask for that (0x811800).
         let cluster = visible.start?;
         let grid = self.grids.iter().find(|grid| grid.bsp == cluster.bsp)?;
         let fog = &game.fog.render;
@@ -208,12 +218,12 @@ impl Halo2Water {
         }
         let view = mirrored_view(&cx.input.view, grid.definition.height);
         let placed = sky.map_or(SkyPlace::ORIGIN, |sky| SkyPlace::of(sky, view.position));
-        let view = View { size: REFLECTION_SIZE, ..placed.seen_by(&view) };
+        let view = View { size: WATER_PICTURE_SIZE, ..placed.seen_by(&view) };
         let overrides = cx.game.halo2().map(|game| Arc::new(DrawOverrides {
             values: vec![(None, "u_h2_fog", OverrideValue::Rows(placed.fog_rows(&game.fog.atmosphere).into()))],
             ..DrawOverrides::default()
         }));
-        let draw = DrawStage { select: select(DrawableTags::SKY), entry: SKY, overrides, ..DrawStage::default() };
+        let draw = DrawStage { select: select(DrawableTags::SKY), entry: SKY, order: DrawOrder::AsListed, overrides, ..DrawStage::default() };
         out.push(Halo2Slot::WaterReflection, StageDesc {
             targets,
             view: Some(Arc::new(StageView { view, visible: Some(visible), viewport: None })),
@@ -224,15 +234,25 @@ impl Halo2Water {
     fn stages_for(&self, cx: &FrameContext<'_>, grid: &WaterGrid, out: &mut StageList<Halo2Game>, warm: bool) {
         let view = &cx.input.view;
         let edge = in_view(cx.world, &cx.visible.set, WATER_EDGE_BLEND, DrawableTags::STRUCTURE);
+        let clear = |slot: Halo2Slot, out: &mut StageList<Halo2Game>| {
+            if let Some(clear) = &self.clear_alpha {
+                out.push(slot, clear.stage(StageId::WaterEdgeBlend, ALPHA_CLEAR, view, into_color(TargetRef::Ldr), &[]));
+            }
+        };
         if edge || warm {
+            // Beginning render layer 6 clears the picture's alpha (Sapien
+            // `0x822AC0`, row 6 of `0xD94C70`: flags 0x10, color 0), so the
+            // water covers all that lies beyond the shore's mesh.
+            clear(Halo2Slot::WaterReflection, out);
             let draw = DrawStage { select: select(DrawableTags::STRUCTURE), entry: WATER_EDGE_BLEND, order: DrawOrder::BackToFront, ..DrawStage::default() };
             out.push(Halo2Slot::WaterReflection, StageDesc { targets: into_picture(), ..StageDesc::draw(StageId::WaterEdgeBlend, draw) });
         }
         if grid.reflection {
             self.reflection(cx, out, grid, warm);
         }
-        if !edge || warm {
-            out.push(Halo2Slot::Water, self.clear_alpha.stage(StageId::WaterEdgeBlend, ALPHA_CLEAR, view, into_color(TargetRef::Ldr), &[]));
+        if !edge {
+            // An empty layer never begins; the water clears instead (`0x811800`).
+            clear(Halo2Slot::Water, out);
         }
         let visible = VisibleSet::new(vec![(grid.instance, 1.0)], Vec::new());
         let mut textures = Vec::new();
@@ -320,7 +340,9 @@ fn select(tags: DrawableTags) -> Select {
 
 impl LayerOutput for Halo2Water {
     fn rebase(&mut self, at: SceneBase) {
-        self.clear_alpha.rebase(at);
+        if let Some(clear) = &mut self.clear_alpha {
+            clear.rebase(at);
+        }
         for grid in &mut self.grids {
             grid.instance += at.instance;
         }
@@ -343,7 +365,7 @@ impl FrameFeature<Halo2Game> for Halo2Water {
 
     fn targets(&self, _: &FrameContext<'_>, out: &mut Vec<TargetDesc>) {
         if self.grids.iter().any(|grid| grid.reflection) {
-            out.push(TargetDesc::sized(TargetId::WaterReflection, TARGET_FORMAT, REFLECTION_SIZE));
+            out.push(TargetDesc::sized(TargetId::WaterReflection, TARGET_FORMAT, WATER_PICTURE_SIZE));
         }
     }
 
@@ -495,7 +517,6 @@ impl MaterialPasses for WaterMaterial {
             let mut bank = decorator_bank(view, &transform, true, &texture_rows, None, fade_row(None));
             bank[WATER_FIRST_ROW..WATER_FIRST_ROW + 5].copy_from_slice(&water_vertex_rows(&self.definition, view_planes(view)[1]));
             bank[203..208].fill([0.0; 4]);
-            bank[26][0] = ripple_bias(view.size[1]);
             write_rows(bytes, self.vertex_offset, &bank);
             for (offset, row) in self.pixel_offsets.into_iter().zip(water_pixel_constants(&self.definition, view.forward)) {
                 if let Some(offset) = offset {
@@ -544,47 +565,7 @@ fn water_fragment(stage: &Arc<ShaderStage>) -> Arc<ShaderStage> {
         "baboon_register(material_c[at], draw_c[at])",
         "(at >= 0 && at < 4 ? draw_c[at] : baboon_register(material_c[at], draw_c[at]))",
     );
-    let source = bias_wave_sample(&source).unwrap_or(source);
     ShaderStage::new(stage.label(), StageSource::Glsl { source: source.into(), fragment: true }, stage.entry())
-}
-
-fn ripple_bias(height: u32) -> f32 {
-    (height.max(1) as f32 / 480.0).log2()
-}
-
-fn bias_wave_sample(source: &str) -> Option<String> {
-    const SAMPLE: &str = "texture(s0,";
-    let draw_block = source.find(" uniform baboon_Draw {")?;
-    let end_block = source[draw_block..].find("};\n")?;
-    let insert = draw_block + end_block + "};\n".len();
-    if !source[draw_block..insert].contains("draw_vertex_c[") || !source[insert..].contains(SAMPLE) {
-        return None;
-    }
-    // The first sampler alone takes the game's bias (0x811F7A). Keep the
-    // separate texture/sampler constructor at the texture call site.
-    let mut rewritten = String::from(&source[..insert]);
-    let mut remaining = &source[insert..];
-    while let Some(start) = remaining.find(SAMPLE) {
-        let mut depth = 1;
-        let mut explicit_bias = false;
-        let end = remaining[start + SAMPLE.len()..].bytes().position(|byte| {
-            match byte {
-                b'(' => depth += 1,
-                b')' => depth -= 1,
-                b',' if depth == 1 => explicit_bias = true,
-                _ => {}
-            }
-            depth == 0
-        });
-        let end = start + SAMPLE.len() + end?;
-        rewritten.push_str(&remaining[..end]);
-        if !explicit_bias {
-            rewritten.push_str(", draw_vertex_c[26].x");
-        }
-        remaining = &remaining[end..];
-    }
-    rewritten.push_str(remaining);
-    Some(rewritten)
 }
 
 #[cfg(test)]
@@ -707,22 +688,6 @@ mod tests {
 
     }
 
-
-    #[test]
-    fn mip_bias_normalizes_to_480_lines() {
-        assert_eq!(ripple_bias(480), 0.0);
-        assert_eq!(ripple_bias(960), 1.0);
-        assert_eq!(ripple_bias(240), -1.0);
-    }
-
-    #[test]
-    fn only_the_wave_sampler_takes_the_bias() {
-        let source = "#version 450 core\nlayout(std140, set = 3, binding = 3) uniform baboon_Draw {\n    vec4 draw_vertex_c[208];\n};\n\
-            vec4 pixel(vec2 uv) { return texture(s0, vec2(uv.x, uv.y)) + texture(s1, uv); }\n";
-        let text = bias_wave_sample(source).expect("water stage");
-        assert!(text.contains("texture(s0, vec2(uv.x, uv.y), draw_vertex_c[26].x)"));
-        assert!(text.contains("texture(s1, uv)"));
-    }
 
     #[test]
     fn the_grid_gets_the_one_refraction_copy_if_it_uses_it() {
@@ -891,6 +856,12 @@ mod tests {
             let grid = WaterMaterial::new(Arc::clone(&inner), &pass, water.clone(), source).unwrap_or_else(|why| panic!("{why}"));
             for stage in std::iter::once(&grid.pass.vertex).chain(grid.pass.fragment.as_ref()) {
                 let StageSource::Glsl { source, fragment } = stage.source() else { continue };
+                if *fragment {
+                    // The waves alone take the bias `log2(height / 480)`
+                    // (Sapien 0x811F68).
+                    assert!(source.contains("h2_xbox_sample_2d(s0, tc0)"), "{source}");
+                    assert!(source.contains("DX11_tex2D(s2, tc2)"), "{source}");
+                }
                 naga_check(source, if *fragment { Stage::Pixel } else { Stage::Vertex }).unwrap_or_else(|why| panic!("{}: {why}", stage.label()));
             }
         });

@@ -423,8 +423,9 @@ impl LightCandidate {
 
     /// How bright it still is, 0..=1, for a camera `distance` away. The
     /// budget's scale and the field of view count for the lights of `light`
-    /// tags (Halo 4 `0x140C5BB20`); a cheap light has distances of its own.
-    fn alpha(&self, distance: f32, fov_scale: f32, budget: Option<f32>) -> f32 {
+    /// tags (Halo 4 `0x140C5BB20`), whose fade distances, the budget's own too,
+    /// are times `fade_scale`; a cheap light has distances of its own.
+    fn alpha(&self, distance: f32, fov_scale: f32, budget: Option<f32>, fade_scale: f32) -> f32 {
         if self.is_cheap() {
             let near = if self.near_fade > SMALLEST_NEAR_FADE { (distance / self.near_fade - 1.0).clamp(0.0, 1.0) } else { 1.0 };
             let alpha = near * self.fade.alpha(distance);
@@ -433,7 +434,7 @@ impl LightCandidate {
         let scale = budget.unwrap_or(1.0);
         let authored = self.fade != DistanceRange::default();
         let fade = if !authored && scale > 1.0 { BUDGET_FADE } else { self.fade };
-        fade.alpha(distance * fov_scale * scale)
+        fade.scaled(fade_scale).alpha(distance * fov_scale * scale)
     }
 }
 
@@ -446,8 +447,8 @@ struct Seen<'a> {
 }
 
 impl Seen<'_> {
-    fn alpha(&self, view: &View, budget: Option<f32>) -> f32 {
-        self.strength * self.candidate.alpha(self.distance, view.fov_scale, budget)
+    fn alpha(&self, view: &View, budget: Option<f32>, fade_scale: f32) -> f32 {
+        self.strength * self.candidate.alpha(self.distance, view.fov_scale, budget, fade_scale)
     }
 }
 
@@ -460,8 +461,8 @@ pub fn choose_lights(candidates: &[LightCandidate], cx: &ViewContext<'_>, rules:
     choose_lights_with(candidates, cx, rules, scale, |_, _| 1.0)
 }
 
-/// An extra distance fade, independent of the budget, for games whose
-/// placed lights have both an instance fade and a definition fade.
+/// [`choose_lights`] with a fade of the caller's by light and distance, which the
+/// budget does not touch: a cheap light's own.
 pub(crate) fn choose_lights_with(
     candidates: &[LightCandidate],
     cx: &ViewContext<'_>,
@@ -499,12 +500,12 @@ pub(crate) fn choose_lights_with(
         LightOrder::Fading | LightOrder::Priority => seen.sort_by(|a, b| b.candidate.priority.total_cmp(&a.candidate.priority)),
     }
     let budget = rules.budget.as_ref().filter(|budget| budget.limit > 0);
-    let settled = budget.is_some_and(|budget| settle(scale, budget, |scale| seen.iter().filter(|light| light.alpha(view, Some(scale)) > 0.0).count()));
+    let settled = budget.is_some_and(|budget| settle(scale, budget, |scale| seen.iter().filter(|light| light.alpha(view, Some(scale), rules.fade_scale) > 0.0).count()));
     let by = budget.map(|_| scale.scale);
     let chosen: Vec<(u32, f32, LightBounds)> = seen
         .iter()
         .filter_map(|light| {
-            let fade = light.alpha(view, by);
+            let fade = light.alpha(view, by, rules.fade_scale);
             (fade > 0.0).then_some((light.candidate.light, fade, light.bounds))
         })
         .collect();
@@ -665,14 +666,20 @@ mod tests {
     fn the_budget_gives_lights_without_a_fade_one() {
         let light = |fade, near_fade| LightCandidate { light: 0, volume: LightVolume::Sphere { center: [0.0; 3], reach: 1.0 }, fade, priority: 0.0, owner: None, near_fade };
         let plain = light(DistanceRange::default(), 0.0);
-        assert_eq!(plain.alpha(1000.0, 1.0, Some(1.0)), 1.0);
-        assert_eq!(plain.alpha(1000.0, 1.0, Some(1.01)), 0.0);
-        assert_eq!(plain.alpha(70.0, 1.0, Some(2.0)), 0.5);
+        assert_eq!(plain.alpha(1000.0, 1.0, Some(1.0), 1.0), 1.0);
+        assert_eq!(plain.alpha(1000.0, 1.0, Some(1.01), 1.0), 0.0);
+        assert_eq!(plain.alpha(70.0, 1.0, Some(2.0), 1.0), 0.5);
         let authored = light(DistanceRange { start: 10.0, end: 20.0 }, 0.0);
-        assert_eq!(authored.alpha(15.0, 1.0, None), 0.5);
-        assert_eq!(authored.alpha(10.0, 1.0, Some(1.5)), 0.5);
+        assert_eq!(authored.alpha(15.0, 1.0, None, 1.0), 0.5);
+        assert_eq!(authored.alpha(10.0, 1.0, Some(1.5), 1.0), 0.5);
+        // The throttle's scale moves both ends, the budget's own fade too, and
+        // gives no fade to a light without one.
+        assert_eq!([0.5, 2.0].map(|scale| authored.alpha(15.0, 1.0, None, scale)), [0.0, 1.0]);
+        assert_eq!(authored.alpha(30.0, 1.0, None, 2.0), 0.5);
+        assert_eq!(plain.alpha(35.0, 1.0, Some(2.0), 0.5), 0.5);
+        assert_eq!(plain.alpha(1000.0, 1.0, Some(1.0), 0.5), 1.0);
         let cheap = light(DistanceRange { start: 8.0, end: 10.0 }, 2.0);
-        assert_eq!([1.0, 3.0, 4.0, 9.0, 10.0].map(|d| cheap.alpha(d, 0.785, Some(3.0))), [0.0, 0.5, 1.0, 0.5, 0.0]);
+        assert_eq!([1.0, 3.0, 4.0, 9.0, 10.0].map(|d| cheap.alpha(d, 0.785, Some(3.0), 0.1)), [0.0, 0.5, 1.0, 0.5, 0.0]);
     }
 
     /// A light adds `ONE, ONE`; one whose color is below zero takes away by

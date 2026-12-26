@@ -12,6 +12,7 @@
 
 use std::any::Any;
 use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,6 +21,7 @@ use std::time::Instant;
 use blam_shade::interface::TextureKind;
 use blam_shade::shader_library::{ShaderLibrary, ShaderSession};
 use blam_sim::effects::effect_world::EffectWorld;
+use blam_sim::effects::effects::started::StartedEffects;
 use blam_sim::effects::particles::collision_heap::ParticleHeap;
 use blam_sim::game::game_rules::GameRules;
 use blam_sim::game::world_clock::{Step, WorldClock};
@@ -27,10 +29,12 @@ use blam_sim::objects::object_placement::ObjectIndex;
 use blam_sim::objects::object_states::{ObjectMoment, ObjectState, ObjectStateEdit, ObjectStates};
 use blam_sim::render::render_view::View;
 use blam_sim::render_methods::shader_files::TagShaderFiles;
+use blam_sim::structures::effect_decals_reach::EffectDecals;
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
 use blam_sim::tag_files::Tags;
+use blam_sim::visibility::visibility_collection::{CameraClusterState, VisibilityRegion};
 use blam_tags::game::GameId;
-use blam_tags::math::real_math::{Aabb, BoundingSphere};
+use blam_tags::math::real_math::{Aabb, BoundingSphere, distance_squared};
 
 use crate::cache::texture_table::TextureTable;
 use crate::main::load_pool::{RequestSink, panic_detail};
@@ -239,12 +243,171 @@ pub struct RenderWorld {
     stepped: f64,
     /// The picture changes as time goes on though no object moves.
     animates: bool,
-    /// Eyes that supplied the last CE level activation mask. Several ticks
-    /// of one app frame need only one portal walk per eye.
-    ce_effect_eyes: Option<Vec<View>>,
+    /// What Halo CE's and Halo 2's effects go by. Several ticks of one app
+    /// frame need only one portal walk per eye.
+    walk_eyes: WalkEyes,
+    /// The same from Halo 3 on, where an eye's cluster alone decides.
+    activation: ActivationEyes,
+    /// A view shows every cluster ([`ViewInput::all_clusters`]): no object
+    /// sleeps for being out of the camera's PVS.
+    pub every_cluster: bool,
     /// The text of a panic while the world stepped or was edited. It is not
     /// touched again: nobody knows what state it is in.
     broken: Option<String>,
+}
+
+/// The views that a level of Halo CE or Halo 2 was last walked from for its
+/// effects.
+#[derive(Default)]
+struct WalkEyes {
+    views: Vec<View>,
+    /// The cluster each was last in.
+    kept: Vec<CameraClusterState>,
+    every_cluster: bool,
+}
+
+impl WalkEyes {
+    /// Hands the effects what `views` reach now, if that is something else than
+    /// the last time. No view at all changes nothing; before the first one, and
+    /// with `every_cluster`, the whole level is active and drawn. `frame` knows
+    /// whose skies they see.
+    fn follow(&mut self, assets: &LevelAssets, frame: &dyn GameFrame, views: &[View], every_cluster: bool, effects: &mut EffectWorld) {
+        let game = match assets.game {
+            Some(game @ (GameId::HaloCe | GameId::Halo2)) if assets.kind == WorldKind::Level => game,
+            _ => return,
+        };
+        let same = self.views == views && self.every_cluster == every_cluster;
+        if !self.views.is_empty() && (views.is_empty() || same) {
+            return;
+        }
+        // The panes come in another order when the focus changes: an eye goes
+        // on from the nearest one there was.
+        let kept_of = |view: &View| {
+            let apart = |eye: &View| distance_squared(eye.position, view.position);
+            let near = self.views.iter().zip(&self.kept).min_by(|(a, _), (b, _)| apart(a).total_cmp(&apart(b)));
+            near.map(|(_, kept)| *kept).unwrap_or_default()
+        };
+        let mut kept: Vec<CameraClusterState> = views.iter().map(kept_of).collect();
+        // As the picture's walk, an eye outside the map goes on from its last
+        // cluster (Halo CE Sapien 0x66E3F0).
+        let walked = assets.visibility.as_deref().map(|visibility| {
+            let start = |(view, kept): (&View, &mut CameraClusterState)| visibility.activation_start(view.position, kept);
+            (visibility, views.iter().zip(&mut kept).map(start).collect::<Vec<_>>())
+        });
+        let walked = walked.filter(|_| !every_cluster && !views.is_empty()).map(|(visibility, starts)| {
+            let region = |(view, start): (&View, Option<ClusterReference>)| start.map(|start| visibility.region_from(view, start));
+            let regions = views.iter().zip(starts.iter().copied()).map(|from| region(from).unwrap_or_default());
+            (visibility, regions.collect::<Vec<VisibilityRegion>>(), starts)
+        });
+        if game == GameId::Halo2 {
+            // Sapien 0x5E64E0 unites the stored PVS rows of the observers,
+            // whose clusters stay the last ones they were in (0x5A7FE0).
+            let rows = walked.as_ref().and_then(|(visibility, _, starts)| {
+                starts.iter().flatten().map(|start| visibility.activation_row(*start)).collect::<Option<Vec<_>>>()
+            });
+            effects.started.set_awake_clusters(rows.map(|rows| rows.concat()).as_deref());
+            effects.particles.set_walks(walked.map(|(_, regions, _)| regions));
+            let cluster_of = |position| assets.visibility.as_deref().and_then(|visibility| visibility.cluster_of(position));
+            let eyes: Vec<_> = views.iter().map(|view| (view.position, cluster_of(view.position))).collect();
+            effects.started.set_owned_skies(frame.owned_skies(&eyes));
+        } else if let Some((visibility, regions, _)) = walked {
+            // Sapien 0x4B3EA0 gates new particles by the active cluster, and
+            // 0x673AF0 the drawing by the drawn one. No cluster is active
+            // around an eye outside the map (0x4CBB10).
+            let mut active = Vec::new();
+            views.iter().for_each(|view| visibility.extend_active_clusters(view, &mut active));
+            active.sort_unstable_by_key(|cluster| (cluster.bsp, cluster.cluster));
+            active.dedup();
+            let drawn: Vec<ClusterReference> = regions.iter().flat_map(|region| &region.clusters).map(|reached| reached.cluster).collect();
+            effects.started.set_awake_clusters(Some(&active));
+            effects.classic.set_active_clusters(Some(&active));
+            effects.classic.set_drawn_clusters(Some(&drawn));
+        } else {
+            effects.started.set_awake_clusters(None);
+            effects.classic.set_active_clusters(None);
+            effects.classic.set_drawn_clusters(None);
+        }
+        (self.kept, self.every_cluster) = (kept, every_cluster);
+        self.views.clear();
+        self.views.extend_from_slice(views);
+    }
+}
+
+/// The eyes that the last mask of active clusters was made for.
+#[derive(Default)]
+struct ActivationEyes {
+    eyes: Vec<ActivationEye>,
+    /// Those of the step before; the two change places.
+    before: Vec<ActivationEye>,
+    every_cluster: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ActivationEye {
+    position: [f32; 3],
+    kept: CameraClusterState,
+    start: Option<ClusterReference>,
+}
+
+fn starts(eyes: &[ActivationEye]) -> impl Iterator<Item = Option<ClusterReference>> + '_ {
+    eyes.iter().map(|eye| eye.start)
+}
+
+impl ActivationEyes {
+    /// Finds the cluster of each of `views`, looked up when the eye has moved.
+    /// No view at all changes nothing.
+    fn look(&mut self, visibility: &LevelVisibility, views: &[View]) {
+        if views.is_empty() {
+            return;
+        }
+        std::mem::swap(&mut self.eyes, &mut self.before);
+        self.eyes.clear();
+        for view in views {
+            // The panes come in another order when the focus changes: an eye
+            // goes on from the nearest one there was.
+            let apart = |eye: &ActivationEye| distance_squared(eye.position, view.position);
+            let near = self.before.iter().min_by(|a, b| apart(a).total_cmp(&apart(b))).copied();
+            self.eyes.push(near.filter(|eye| eye.position == view.position).unwrap_or_else(|| {
+                let mut kept = near.map(|eye| eye.kept).unwrap_or_default();
+                let start = visibility.activation_start(view.position, &mut kept);
+                ActivationEye { position: view.position, kept, start }
+            }));
+        }
+    }
+
+    /// The roots of the objects that hang cheap emitters on themselves and that
+    /// any of `views` collects, after [`Self::look`]. A view whose eye has never
+    /// been in a cluster collects nothing.
+    fn seen_carriers(&self, visibility: &LevelVisibility, views: &[View], objects: &ObjectStates, effects: &EffectWorld) -> Vec<ObjectIndex> {
+        let roots = effects.cheap.carriers(objects);
+        let mut seen = Vec::new();
+        if !roots.is_empty() {
+            for (view, start) in views.iter().zip(starts(&self.eyes)) {
+                if let Some(start) = start {
+                    visibility.extend_seen_objects(view, start, objects, &roots, &mut seen);
+                }
+            }
+        }
+        seen
+    }
+
+    /// Makes the clusters active that any of `views` has in its PVS
+    /// ([`Self::look`]). The mask is made when an eye has come into another
+    /// cluster. No view at all changes nothing. With `every_cluster`, or an eye
+    /// that has never been in one, all are active.
+    fn follow(&mut self, visibility: &LevelVisibility, views: &[View], every_cluster: bool, started: &mut StartedEffects) {
+        if views.is_empty() {
+            return;
+        }
+        self.look(visibility, views);
+        let same = std::mem::replace(&mut self.every_cluster, every_cluster) == every_cluster;
+        if same && starts(&self.eyes).eq(starts(&self.before)) {
+            return;
+        }
+        let row = |start: Option<ClusterReference>| visibility.activation_row(start.filter(|_| !every_cluster)?);
+        let rows: Option<Vec<_>> = starts(&self.eyes).map(row).collect();
+        started.set_active_clusters(rows.map(|rows| rows.concat()).as_deref());
+    }
 }
 
 impl RenderWorld {
@@ -266,7 +429,9 @@ impl RenderWorld {
             clock: 0.0,
             last_step: 0.0,
             stepped: 0.0,
-            ce_effect_eyes: None,
+            walk_eyes: WalkEyes::default(),
+            activation: ActivationEyes::default(),
+            every_cluster: false,
             broken: None,
         }
     }
@@ -281,39 +446,66 @@ impl RenderWorld {
     /// pieces, each with its own `dt`); `views` are the views that will be drawn
     /// this app frame (the first is the focused pane) for what the game starts
     /// or culls by camera. After several calls in one app frame the `events()`
-    /// of `EffectWorld` are those of the last. `moment.dt == 0` steps nothing.
+    /// of `EffectWorld` are those of the last. `moment.dt == 0` steps nothing,
+    /// but notes what the views see of the particles for the next step, and what
+    /// Halo CE draws of its effects still follows the views.
     /// Never touches the GPU.
     pub fn step(&mut self, moment: &WorldMoment, views: &[View]) {
-        if self.broken.is_some() || moment.dt == 0.0 {
+        self.step_seen(moment, views, views);
+    }
+
+    /// [`Self::step`] of a world that no view gates: what the effects ask of the
+    /// eyes counts as seen, and `within` only says which clusters are active,
+    /// by the stored PVS alone. What a watched world is held against.
+    #[cfg(test)]
+    pub(crate) fn step_unwatched(&mut self, moment: &WorldMoment, within: &[View]) {
+        self.step_seen(moment, &[], within);
+    }
+
+    /// `eyes`: what the objects and effects are seen by; `views`: what the
+    /// clusters are active for. The two differ in [`Self::step_unwatched`] alone.
+    fn step_seen(&mut self, moment: &WorldMoment, eyes: &[View], views: &[View]) {
+        if self.broken.is_some() {
             return;
         }
-        let Self { assets, instances, objects, sim, game, ce_effect_eyes, .. } = self;
+        let Self { assets, instances, objects, sim, game, walk_eyes, activation, every_cluster, .. } = self;
         let made = sim.dynamic.revision;
         let stepped = catch_unwind(AssertUnwindSafe(|| {
-            let now = ObjectMoment { time: moment.time, dt: moment.dt, step: moment.step, eyes: views };
+            walk_eyes.follow(assets, &**game, views, *every_cluster, &mut sim.effects);
+            #[cfg(test)]
+            if eyes.is_empty() && !views.is_empty() {
+                sim.effects.particles.set_walks(None);
+                sim.effects.classic.set_drawn_clusters(None);
+            }
+            if moment.dt == 0.0 {
+                sim.effects.particles.look_again(eyes);
+                return;
+            }
+            let now = ObjectMoment { time: moment.time, dt: moment.dt, step: moment.step, eyes };
             #[cfg(feature = "test-support")]
             let mut mark = frame_profile::timer();
-            Arc::make_mut(objects).step(&now);
+            let objects = Arc::make_mut(objects);
+            objects.step(&now);
+            if assets.kind == WorldKind::Level
+                && let Some(visibility) = assets.visibility.as_deref()
+            {
+                objects.reconnect(&|point| visibility.cluster_of(point));
+            }
             #[cfg(feature = "test-support")]
             mark(0);
-            if assets.game == Some(GameId::HaloCe) && assets.kind == WorldKind::Level
-                && ce_effect_eyes.as_deref() != Some(views)
+            if assets.kind == WorldKind::Level
+                && let Some(visibility) = assets.visibility.as_deref().filter(|visibility| visibility.activates_objects())
             {
-                // Sapien 0x4B3EA0 gates new particles by the active cluster.
-                // A level with no active eyes sends an empty mask; an object
-                // preview never installs one.
-                let mut active = Vec::new();
-                if let Some(visibility) = &assets.visibility {
-                    for view in views {
-                        visibility.extend_active_clusters(view, &mut active);
-                    }
+                activation.follow(visibility, views, *every_cluster, &mut sim.effects.started);
+            }
+            if assets.kind == WorldKind::Level
+                && let Some(visibility) = assets.visibility.as_deref().filter(|visibility| visibility.submits_by_object())
+            {
+                if !visibility.activates_objects() {
+                    activation.look(visibility, views);
                 }
-                active.sort_unstable_by_key(|cluster| (cluster.bsp, cluster.cluster));
-                active.dedup();
-                sim.effects.classic.set_active_clusters(&active);
-                let eyes = ce_effect_eyes.get_or_insert_with(Vec::new);
-                eyes.clear();
-                eyes.extend_from_slice(views);
+                let seen = (!*every_cluster).then(|| activation.seen_carriers(visibility, views, objects, &sim.effects));
+                sim.effects.cheap.set_seen(seen);
             }
             sim.effects.step(objects, &mut sim.heap, &now);
             #[cfg(feature = "test-support")]
@@ -323,6 +515,7 @@ impl RenderWorld {
             mark(2);
         }));
         match stepped {
+            Ok(()) if moment.dt == 0.0 => {}
             Ok(()) => {
                 self.clock = moment.time;
                 self.last_step = moment.dt;
@@ -586,6 +779,10 @@ impl RenderWorld {
     /// parts: drop it once painted, or the next edit or step copies the table
     /// it still holds.
     pub fn packet(&self, frame: Arc<ViewFrame>, warm: Option<Arc<WarmFrame>>, state: &ViewState) -> FramePacket {
+        let mut dynamic = self.sim.dynamic.clone();
+        if let Some((mesh, vertices)) = frame.game.halo3().and_then(|view| view.patchy.quad.as_ref()) {
+            dynamic.set_for_view(*mesh, Arc::clone(vertices));
+        }
         FramePacket {
             view: state.id,
             owner: state.owner,
@@ -594,7 +791,7 @@ impl RenderWorld {
             assets: Arc::clone(&self.assets),
             instances: Arc::clone(&self.instances),
             objects: Arc::clone(&self.objects),
-            dynamic: Arc::new(self.sim.dynamic.clone()),
+            dynamic: Arc::new(dynamic),
             overlay: Arc::clone(&state.overlay),
             labels: state.labels.clone(),
             feedback: Arc::clone(&state.feedback),
@@ -837,7 +1034,7 @@ fn adds(edit: &WorldEdit) -> bool {
 /// Whether `edit` only puts things elsewhere.
 fn only_moves(edit: &WorldEdit) -> bool {
     let moves = |state: &ObjectStateEdit| {
-        let ObjectStateEdit { transform: _, light: _, cluster: _, permutations, change_colors, placed, device, shown, object } = state;
+        let ObjectStateEdit { transform: _, light: _, cluster: _, cubemaps: _, permutations, change_colors, placed, device, shown, object } = state;
         permutations.is_none() && change_colors.is_none() && placed.is_none() && device.is_none() && shown.is_none() && object.is_none()
     };
     !adds(edit)
@@ -860,11 +1057,10 @@ fn everything(world: WorldRef<'_>, start: Option<ClusterReference>) -> VisibleLe
         InstanceLighting::Probe(_) => (3, 0, 0),
         InstanceLighting::Prt => (4, 0, 0),
     };
-    let objects = world.objects.objects();
     let mut seen = HashSet::new();
     let mut set = VisibleSet::default();
     for (slot, row) in world.instances.iter() {
-        let of_object = row.object.and_then(|object| objects.get(object)?.cubemap).map(|cubemap| (cubemap.bsp, cubemap.bitmap_index));
+        let of_object = world.object_of(slot).and_then(|object| object.cubemaps.current).map(|cubemap| (cubemap.bsp, cubemap.bitmap_index));
         // An instance's own cubemap is a number in its BSP's bitmap.
         let own = row.cubemap.map(|cubemap| (row.cluster.map(|(bsp, _)| bsp), cubemap));
         if !seen.insert((row.mesh, row.tags, light(row), own, of_object)) {
@@ -942,6 +1138,8 @@ pub struct SimWorld {
     /// Collision particles share it: all effect sets of a level advance
     /// together (Reach, Halo 4, Halo 2 Anniversary).
     pub heap: ParticleHeap,
+    /// What Reach's effects left on the level.
+    pub decals: EffectDecals,
 }
 
 /// Vertices made by the CPU this step. The executor writes them into the view's
@@ -979,7 +1177,20 @@ impl DynamicMeshes {
             }
         }
         self.revision += 1;
-        let made = DynamicMesh { mesh, vertices, indices, revision: self.revision };
+        self.put(DynamicMesh { mesh, vertices, indices, revision: self.revision });
+    }
+
+    /// The vertices of a mesh that every view has its own of, in the copy that
+    /// goes to one view. The revision is of the bytes: the world's count stands
+    /// still while a camera moves.
+    fn set_for_view(&mut self, mesh: MeshId, vertices: Arc<[u8]>) {
+        let mut hasher = DefaultHasher::new();
+        vertices.hash(&mut hasher);
+        self.put(DynamicMesh { mesh, vertices, indices: None, revision: hasher.finish() });
+    }
+
+    fn put(&mut self, made: DynamicMesh) {
+        let at = self.meshes.binary_search_by_key(&made.mesh, |held| held.mesh);
         let meshes = Arc::make_mut(&mut self.meshes);
         match at {
             Ok(at) => meshes[at] = made,
@@ -1339,6 +1550,14 @@ mod tests {
         meshes.set(MeshId(4), vertices, Some(Arc::from([0u32])));
         assert_eq!([4, 2, 3].map(|mesh| revision(&meshes, mesh)), [Some(3), Some(2), None]);
         assert_eq!(revision(&held, 4), Some(1), "a packet keeps what it had");
+        let view = |bytes: [u8; 2]| {
+            let mut own = meshes.clone();
+            own.set_for_view(MeshId(4), Arc::from(bytes));
+            own.get(MeshId(4)).map(|mesh| (mesh.revision, mesh.vertices.to_vec()))
+        };
+        assert_eq!(view([1, 2]), view([1, 2]));
+        assert_ne!(view([1, 2]), view([3, 4]));
+        assert_eq!(revision(&meshes, 4), Some(3), "only in the view's copy");
     }
 
     static PANICKING_RECORDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

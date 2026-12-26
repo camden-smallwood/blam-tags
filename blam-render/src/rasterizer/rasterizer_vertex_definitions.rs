@@ -188,7 +188,7 @@ mod tests {
         LevelVertexLayout::Halo4Skinned,
     ];
 
-    const STREAMS: [VertexStream; 12] = [
+    const STREAMS: [VertexStream; 13] = [
         VertexStream::LightmapUv,
         VertexStream::ReachLightmapUv,
         VertexStream::Halo3Light,
@@ -201,6 +201,7 @@ mod tests {
         VertexStream::PrtQuadratic,
         VertexStream::VertexColor,
         VertexStream::ReachVertexColor,
+        VertexStream::Blendshape,
     ];
 
     /// Every semantic of the tables has a location, no layout uses one twice,

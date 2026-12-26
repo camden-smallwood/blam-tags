@@ -36,7 +36,7 @@ use crate::render_methods::render_method_submit::{MaterialEntry, MaterialTexture
 use super::forward::{ForwardSpot, H4ForwardLights};
 use super::light_programs::{GOBO, LIGHT_ROWS, LightProgram, SHADOW_INFO, SHADOW_MAP, SHADOW_TAPS, TRANSFORM, light_material};
 use super::shadows::{H4LampShadows, LampShadow, poisson_info, poisson_taps};
-use super::{DRAW_LIST_LIMIT, LightList, LightNow, adds, lights_are_off, view_exposure};
+use super::{DRAW_LIST_LIMIT, LightLimit, LightList, LightNow, adds, lights_are_off, view_exposure};
 
 /// A screen light's rows before the camera and its brightness are known.
 pub struct H4ScreenLight {
@@ -76,8 +76,8 @@ pub struct H4ScreenLights {
     sphere: u32,
     cone: u32,
     lamps: Option<H4LampShadows>,
-    screen_limit: usize,
-    forward_limit: Option<usize>,
+    screen_limit: LightLimit,
+    forward_limit: Option<LightLimit>,
     forward_spots: Vec<ForwardSpot>,
 }
 
@@ -90,7 +90,13 @@ impl H4ScreenLights {
         let rules = RenderRules::of(cx.game).shadows.lamp;
         let allow_shadows = cx.level.is_none_or(|level| !level.throttles.set.flags.disable_dynamic_light_shadows);
         let lamps = rules.filter(|_| allow_shadows).map(H4LampShadows::new);
-        let material = light_material(cx.materials()?, lamps.is_some()).map_err(LoadError::Failed)?;
+        let material = match light_material(cx.materials()?, lamps.is_some()) {
+            Ok(material) => material,
+            Err(why) => {
+                cx.note(format!("the lights over the picture are left out: {why}"));
+                return Ok(None);
+            }
+        };
         let material = sink.material(MaterialEntry { passes: material, origin: None, wants_scope_camera: false });
         let sphere_mesh = sink.mesh(light_sphere_mesh(material));
         let cone_mesh = sink.mesh(light_cone_mesh(material));
@@ -118,18 +124,18 @@ impl H4ScreenLights {
         let cone = pool(cone_mesh);
         let mut feature = Self {
             lights: Vec::new(), list, kinds: Vec::new(), sphere, cone, lamps,
-            screen_limit: cx.level.map_or(20, |level| level.throttles.screen_lights),
+            screen_limit: LightLimit::screen(cx.level.map(|level| &*level.throttles)),
             forward_limit: None,
             forward_spots: Vec::new(),
         };
-        feature.update(0.0, None, cx.effects);
+        feature.update(0.0, &[], cx.effects);
         Ok(Some(feature))
     }
 
     /// The forward rerender belongs to the same ordered list as screen lights.
     pub fn set_forward(&mut self, forward: &H4ForwardLights, effects: &EffectWorld) {
         self.forward_limit = Some(forward.limit);
-        self.update(0.0, None, effects);
+        self.update(0.0, &[], effects);
     }
 
     /// After layer merge, the shared caster table has its final slot IDs.
@@ -149,7 +155,7 @@ impl H4ScreenLights {
         Ok(())
     }
 
-    fn update(&mut self, seconds: f64, eye: Option<[f32; 3]>, effects: &EffectWorld) {
+    fn update(&mut self, seconds: f64, views: &[View], effects: &EffectWorld) {
         self.lights.clear();
         self.kinds.clear();
         let lights = &mut self.lights;
@@ -158,7 +164,7 @@ impl H4ScreenLights {
         self.forward_spots.clear();
         let forward = &mut self.forward_spots;
         let draws_forward_lights = self.forward_limit.is_some();
-        self.list.step(seconds, eye, effects, &mut |now| {
+        self.list.step(seconds, views, effects, &mut |now| {
             if draws_forward(now.light) {
                 if !draws_forward_lights {
                     return None;
@@ -233,7 +239,7 @@ impl LayerOutput for H4ScreenLights {
 
 impl FrameFeature<Halo4Game> for H4ScreenLights {
     fn step(&mut self, cx: &StepContext<'_>, sim: &mut SimWorld) {
-        self.update(cx.moment.time, cx.views.first().map(|view| view.position), &sim.effects);
+        self.update(cx.moment.time, cx.views, &sim.effects);
     }
 
     fn view(&self, cx: &ViewContext<'_>, state: &mut Halo4ViewState, out: &mut Halo4View) {
@@ -298,7 +304,7 @@ impl FrameFeature<Halo4Game> for H4ScreenLights {
                 forwarded[light as usize] = Some((fade, subtract));
             }
         }
-        let listed = self.list.collect(Some(cx.visible));
+        let listed = self.list.collect(Some(cx.visible), &cx.input.view);
         for (subtract, slot) in [(false, Halo4Slot::ShadowedLights), (true, Halo4Slot::LightsSubtract)] {
             let mut batch: Vec<ScreenLight> = Vec::new();
             let mut program = None;

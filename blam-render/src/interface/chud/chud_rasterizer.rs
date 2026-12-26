@@ -184,7 +184,7 @@ struct PassGpu {
     attributes: Vec<wgpu::VertexAttribute>,
     members: Vec<Option<MemberWrite>>,
     registers: Vec<Option<MemberWrite>>,
-    vertex_registers: Vec<(MemberWrite, [f32; 4])>,
+    vertex_registers: Vec<(u32, MemberWrite, [f32; 4])>,
     point_slot: Option<u32>,
 }
 
@@ -229,8 +229,9 @@ impl PassGpu {
                 member.write(bytes, starts, value);
             }
         }
-        for &(member, value) in &self.vertex_registers {
-            member.write(bytes, starts, value);
+        for &(row, member, value) in &self.vertex_registers {
+            let own = quad.vertex_constants.iter().find(|(register, _)| *register == row);
+            member.write(bytes, starts, own.map_or(value, |(_, value)| *value));
         }
         for (register, value) in &quad.constants {
             if let Some(Some(member)) = self.registers.get(*register as usize) {
@@ -241,7 +242,7 @@ impl PassGpu {
 }
 
 /// What a texture bind group is made for: the pass, the widget's bitmap, a
-/// Halo 2 shader's own maps, and how they are sampled.
+/// shader's own maps, and how they are sampled.
 type TextureGroupKey = ([ShaderId; 2], Option<TextureKey>, Option<usize>, Sampling);
 
 /// A texture bind group, and what its key names by address, kept so that
@@ -392,7 +393,7 @@ impl HudRenderer {
     }
 
     /// The bind group of `pass`'s textures for `quad` (its bitmap, and a
-    /// Halo 2 shader's own in `maps`), made the first time it is asked for.
+    /// shader's own in `maps`), made the first time it is asked for.
     fn textures(
         &mut self,
         gpu: &Gpu,
@@ -435,8 +436,20 @@ impl HudRenderer {
         let state = sampler_state(sampling);
         let sampler = caches.samplers.get(gpu, state);
         let point = pass.point_slot.map(|_| caches.samplers.get(gpu, SamplerState { filter: Filter::Point, ..state }));
+        // A map with an addressing of its own has a sampler of its own.
+        let own: Vec<_> = pass.source.interface.textures.iter().filter_map(|binding| {
+            let slot = texture_slot(binding);
+            let across = maps?.iter().find(|map| map.slot == slot)?.address?;
+            let address = [across, across, wgpu::AddressMode::ClampToEdge];
+            Some((binding.sampler_slot, caches.samplers.get(gpu, SamplerState { address, ..state })))
+        }).collect();
+        let sampler_of = |slot: u32| match own.iter().find(|(known, _)| *known == slot) {
+            Some((_, own)) => &**own,
+            None if Some(slot) == pass.point_slot => point.as_deref().unwrap_or(&sampler),
+            None => &*sampler,
+        };
         let group = Arc::new(TextureGroup {
-            group: Arc::new(texture_group(gpu, pass, &pictures, &sampler, point.as_deref())),
+            group: Arc::new(texture_group(gpu, pass, &pictures, sampler_of)),
             _maps: maps.cloned(),
             pictures,
         });
@@ -601,7 +614,8 @@ impl HudRenderer {
             let widget = |why: &str| format!("HUD collection {}, widget {}: {why}", quad.collection, quad.widget);
             let (key, source) = match (scene.look, &quad.shader) {
                 (Look::Game, Some((file, pass))) => (file.as_str(), pass),
-                _ => ("<bitmaps>", &*BITMAPS_PASS),
+                (Look::Game, None) => continue,
+                (Look::Bitmaps, _) => ("<bitmaps>", &*BITMAPS_PASS),
             };
             let is_bitmaps = Arc::ptr_eq(source, &BITMAPS_PASS);
             let entry = self.pass(gpu, source);
@@ -687,7 +701,8 @@ impl HudRenderer {
                     let x = (area.x0 + area_width * at.x / virtual_size.i) / screen.i;
                     let y = (area.y0 + area_height * at.y / virtual_size.j) / screen.j;
                     let [u, v] = held(point);
-                    [2.0 * x - 1.0, 1.0 - 2.0 * y, 0.0, 1.0, u * scale_x + left, v * scale_y + top, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+                    let [red, green, blue, opacity] = quad.vertex_color;
+                    [2.0 * x - 1.0, 1.0 - 2.0 * y, 0.0, 1.0, u * scale_x + left, v * scale_y + top, 0.0, 1.0, red, green, blue, opacity]
                 }));
             } else {
                 vertices.extend(mesh.iter().flat_map(|point| {
@@ -838,15 +853,14 @@ fn texture_slot(texture: &TextureBinding) -> u32 {
     texture.name.strip_prefix('s').and_then(|slot| slot.parse().ok()).unwrap_or(texture.sampler_slot)
 }
 
-/// The widget's bitmap on every texture the pass has, but where a Halo 2
-/// shader's own bitmap (`maps`) sits on the texture's sampler slot, and the
-/// sampler in every sampler slot.
-fn texture_group(
+/// The widget's bitmap on every texture the pass has, but where a shader's
+/// own bitmap (`maps`) sits on the texture's sampler slot, and `sampler_of`
+/// each sampler slot.
+fn texture_group<'a>(
     gpu: &Gpu,
     pass: &PassGpu,
     pictures: &[Arc<GpuTexture>],
-    sampler: &wgpu::Sampler,
-    point: Option<&wgpu::Sampler>,
+    sampler_of: impl Fn(u32) -> &'a wgpu::Sampler,
 ) -> wgpu::BindGroup {
     let interface = &pass.source.interface;
     let entries: Vec<wgpu::BindGroupEntry> = interface
@@ -859,7 +873,7 @@ fn texture_group(
         .chain(
             interface.samplers.iter().map(|slot| wgpu::BindGroupEntry {
                 binding: slot.binding,
-                resource: wgpu::BindingResource::Sampler(if Some(slot.slot) == pass.point_slot { point.unwrap_or(sampler) } else { sampler }),
+                resource: wgpu::BindingResource::Sampler(sampler_of(slot.slot)),
             }),
         )
         .collect();
@@ -939,7 +953,7 @@ fn make_pass(gpu: &Gpu, uniforms: &mut HashMap<[u32; 4], Weak<wgpu::BindGroupLay
     });
     let vertex_registers = source.vertex_registers.iter().filter_map(|&(i, value)| {
         let name = blam_shade::link_dx9::VERTEX_BANK;
-        Some((MemberWrite::find(&interface.blocks, &format!("{name}{i}"), Some((name, i)))?, value))
+        Some((i, MemberWrite::find(&interface.blocks, &format!("{name}{i}"), Some((name, i)))?, value))
     }).collect();
     Ok(PassGpu {
         source: Arc::clone(source),
@@ -1031,6 +1045,8 @@ mod tests {
                 scalars: [0.0; 6],
                 blend: Blend::Opaque,
                 constants: Vec::new(),
+                vertex_constants: Vec::new(),
+                vertex_color: [1.0; 4],
                 maps: None,
                 flat: true,
                 wraps: false,

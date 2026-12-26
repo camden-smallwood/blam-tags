@@ -2,11 +2,12 @@
 //! that set it, and a tracer's state for a frame.
 
 use super::tracer_definitions::TracerElement;
-use blam_tags::math::real_math::{length, minus, plus_scaled};
+use blam_tags::math::real_math::{BoundingSphere, length, minus, plus_scaled};
 use crate::effects::effect_world::CarriedNow;
 use crate::effects::tracer_properties_halo4::MOST_PROFILES;
 use crate::effects::tracer_properties_halo4::TracerState;
 use crate::game::game_clock::{TimeWrap, game_time_input};
+use crate::render::render_view::View;
 
 #[derive(Debug)]
 pub struct TracerFrame {
@@ -19,6 +20,11 @@ pub struct TracerElementFrame {
     pub state: TracerState,
     pub since: f32,
     pub live: bool,
+    /// The sphere a view tests: round the location, as far as the tracer is long
+    /// and what it has still to lay down. The game leaves out its offset and its
+    /// profiles' size (Halo 4 Sapien 0x1409BF100, Halo 2 Anniversary
+    /// 0x1409BD6A0).
+    pub bounds: BoundingSphere,
     pub rows: Vec<Vec<ProfileState>>,
 }
 
@@ -48,8 +54,17 @@ pub struct ProfileState {
 }
 
 impl TracerElement {
+    /// The `system lod` at `at`: the greatest of all `eyes`, each by its
+    /// distance times the observer's own scale, and 0 without any (Halo 4 Sapien
+    /// 0x1409BD4D0, Halo 2 Anniversary 0x1409BBA70).
+    pub(super) fn lod_from(&self, eyes: &[View], at: [f32; 3]) -> f32 {
+        self.lod.map_or(1.0, |lod| {
+            eyes.iter().map(|eye| lod.at(length(minus(at, eye.position)) * eye.observer_scale)).fold(0.0, f32::max)
+        })
+    }
+
     pub(super) fn state(
-        &self, now: &CarriedNow<'_>, tracer_seeds: [f32; 2], progress: f32, distance: f32, speed: f32, length: f32,
+        &self, now: &CarriedNow<'_>, tracer_seeds: [f32; 2], progress: f32, lod: f32, speed: f32, length: f32,
     ) -> TracerState {
         TracerState {
             game_time: game_time_input(TimeWrap::Fraction, now.time),
@@ -57,7 +72,7 @@ impl TracerElement {
             speed,
             length,
             system_age: progress,
-            lod: self.lod.map_or(1.0, |lod| lod.at(distance)),
+            lod,
             effect_a: now.scales[0].or_zero(),
             effect_b: now.scales[1].or_zero(),
             ..TracerState::default()

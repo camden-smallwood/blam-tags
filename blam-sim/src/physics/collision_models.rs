@@ -49,7 +49,7 @@ use crate::objects::object_states::ObjectStates;
 use crate::physics::box_bvh::BoxBvh;
 use crate::physics::collision_bsp::{CollisionBspModel, CollisionError, CollisionTestFlags, read_collision_bsp};
 use crate::physics::collision_models_halo1::{drawn_by_number, read_collision_model_halo1};
-use crate::physics::collisions::{ObjectColliders, ObjectHit};
+use crate::physics::collisions::{ObjectColliders, ObjectHit, PastFamily};
 use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
 use crate::tag_files::{TagLoadError, Tags};
 
@@ -225,6 +225,10 @@ struct PlacedBsp {
 struct PlacedObject {
     object: ObjectIndex,
     kind: ObjectType,
+    /// From its parent up; empty for a root.
+    ancestors: Box<[ObjectIndex]>,
+    /// [`KnownDefinition::fixed`].
+    fixed: bool,
     /// Of all of `bsps`.
     bounds: Aabb,
     bsps: Arc<[PlacedBsp]>,
@@ -236,6 +240,8 @@ struct KnownDefinition {
     definition: Arc<ObjectDefinition>,
     /// `None`: it names no collision model, or one that does not fit.
     collision: Option<Arc<CollisionModel>>,
+    /// [`has_fixed_body`].
+    fixed: bool,
 }
 
 /// The collision of a world's objects at their places and permutations
@@ -267,11 +273,20 @@ impl ObjectCollision {
                 *used = true;
             }
         }
+        // Only a jetwash asks which are fixed: a world without one reads no
+        // physics model for it.
+        let washes = objects.definitions.iter().any(|definition| !definition.jetwash.is_empty());
         let known: Arc<[Option<KnownDefinition>]> = objects
             .definitions
             .iter()
             .zip(used)
-            .map(|(definition, used)| used.then(|| KnownDefinition { definition: Arc::clone(definition), collision: collision_of(definition, tags) }))
+            .map(|(definition, used)| {
+                used.then(|| {
+                    let collision = collision_of(definition, tags);
+                    let fixed = washes && collision.is_some() && has_fixed_body(definition, tags);
+                    KnownDefinition { definition: Arc::clone(definition), collision, fixed }
+                })
+            })
             .collect();
         let placed = objects.iter().filter_map(|(object, _)| place(objects, states, &known, object)).collect();
         Self::of(known, placed)
@@ -328,6 +343,22 @@ fn collision_of(definition: &ObjectDefinition, tags: &Tags) -> Option<Arc<Collis
     Some(collision)
 }
 
+/// Whether physics holds an object of `definition` still. Halo 4 and Halo 2
+/// Anniversary put such a body in the layer of the structure (Halo 4 Sapien
+/// 0x1405BA220, motion type 5), which a ray of the particles' layer meets; any
+/// other body has a layer of its object's type (0x1405D4300), and it does not.
+/// `collision group override`s are not read, nor which permutation a body is
+/// of; an object out of the active clusters, which the games hold still too,
+/// counts as active.
+fn has_fixed_body(definition: &ObjectDefinition, tags: &Tags) -> bool {
+    match definition.game {
+        GameId::Halo4 | GameId::Halo2Amp => {}
+        GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::CampaignEvolved | GameId::Halo5 => return false,
+    }
+    let Some(physics) = definition.physics.as_ref().and_then(|physics| tags.noted(tags.tag(physics))) else { return false };
+    physics.root().elements("rigid bodies").iter().any(|body| body.option("motion type") == "fixed")
+}
+
 /// `object` as it stands now, or `None` when a ray meets nothing of it.
 fn place(objects: &LevelObjects, states: &ObjectStates, known: &[Option<KnownDefinition>], object: ObjectIndex) -> Option<PlacedObject> {
     let entry = objects.get(object)?;
@@ -342,7 +373,8 @@ fn place(objects: &LevelObjects, states: &ObjectStates, known: &[Option<KnownDef
     // Its place in the list first: the lists differ only after an edit.
     let is_it = |known: &&KnownDefinition| Arc::ptr_eq(&known.definition, definition);
     let at_its_place = known.get(entry.definition? as usize).and_then(Option::as_ref).filter(is_it);
-    let collision = at_its_place.or_else(|| known.iter().flatten().find(is_it))?.collision.as_ref()?;
+    let known = at_its_place.or_else(|| known.iter().flatten().find(is_it))?;
+    let collision = known.collision.as_ref()?;
 
     let render = definition.model.as_deref();
     let drawn = match definition.game {
@@ -370,12 +402,28 @@ fn place(objects: &LevelObjects, states: &ObjectStates, known: &[Option<KnownDef
         })
         .collect();
     let bounds = bsps.iter().fold(Aabb::EMPTY, |all, bsp| all.union(bsp.bounds));
-    (!bsps.is_empty()).then_some(PlacedObject { object, kind: entry.kind, bounds, bsps })
+    (!bsps.is_empty()).then(|| PlacedObject { object, kind: entry.kind, ancestors: objects.ancestors(object).collect(), fixed: known.fixed, bounds, bsps })
 }
 
 impl ObjectColliders for ObjectCollision {
     fn test_vector_ignoring(&self, p: [f32; 3], v: [f32; 3], kinds: ObjectKinds, ignore: Option<ObjectIndex>) -> Option<ObjectHit> {
-        if self.placed.is_empty() || kinds.is_empty() {
+        if kinds.is_empty() {
+            return None;
+        }
+        self.nearest(p, v, |placed| kinds.contains(placed.kind) && Some(placed.object) != ignore)
+    }
+
+    fn test_vector_past(&self, p: [f32; 3], v: [f32; 3], PastFamily { kinds, head, fixed_only }: PastFamily) -> Option<ObjectHit> {
+        self.nearest(p, v, |placed| {
+            kinds.contains(placed.kind) && (placed.fixed || !fixed_only) && placed.object != head && !placed.ancestors.contains(&head)
+        })
+    }
+}
+
+impl ObjectCollision {
+    /// The nearest hit on the objects that count.
+    fn nearest(&self, p: [f32; 3], v: [f32; 3], counts: impl Fn(&PlacedObject) -> bool) -> Option<ObjectHit> {
+        if self.placed.is_empty() {
             return None;
         }
         thread_local! {
@@ -387,7 +435,7 @@ impl ObjectColliders for ObjectCollision {
             // The BSP walk uses an exclusive limit. Visit the later object
             // first so clipping subsequent casts to its hit preserves ties.
             for placed in near.iter().rev().filter_map(|&at| self.placed.get(at as usize)) {
-                if kinds.contains(placed.kind) && Some(placed.object) != ignore {
+                if counts(placed) {
                     best = placed.test_vector(p, v, best);
                 }
             }
@@ -536,7 +584,7 @@ mod tests {
             let bsp = Arc::new(floor());
             let bounds = Aabb::from_points(bsp.vertices.iter().map(|v| transform_point(&to_world, [v.x, v.y, v.z])));
             let bsps = [PlacedBsp { bsp, to_world, from_world: affine_inverse(&to_world), bounds }].into();
-            PlacedObject { object: ObjectIndex(object), kind, bounds, bsps }
+            PlacedObject { object: ObjectIndex(object), kind, ancestors: Box::default(), fixed: false, bounds, bsps }
         };
         let table = ObjectCollision::of(
             [].into(),
@@ -551,6 +599,34 @@ mod tests {
         assert_eq!(down(ObjectKinds::SCENERY, Some(4)), Some((1, 0.75)));
         assert_eq!(down(ObjectKinds::VEHICLES, None), None);
         assert_eq!(table.test_vector([0.5, 0.5, -2.0], [0.0, 0.0, 4.0], both), None, "from below: their backs");
+    }
+
+    /// A cast past a family meets neither its head nor what hangs on it at any
+    /// depth, and where only fixed objects count, no other.
+    #[test]
+    fn a_cast_past_a_family_meets_none_of_it() {
+        let placed = |object: u32, height: f32, ancestors: &[u32], fixed: bool| {
+            let to_world = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, height];
+            let bsp = Arc::new(floor());
+            let bounds = Aabb::from_points(bsp.vertices.iter().map(|v| transform_point(&to_world, [v.x, v.y, v.z])));
+            let bsps = [PlacedBsp { bsp, to_world, from_world: affine_inverse(&to_world), bounds }].into();
+            let ancestors = ancestors.iter().copied().map(ObjectIndex).collect();
+            PlacedObject { object: ObjectIndex(object), kind: ObjectType::Crate, ancestors, fixed, bounds, bsps }
+        };
+        let table = ObjectCollision::of(
+            [].into(),
+            vec![placed(1, 1.0, &[], false), placed(2, 0.5, &[1], true), placed(3, 0.0, &[2, 1], false), placed(4, -0.5, &[], false), placed(5, -1.0, &[], true)],
+        );
+        let down = |head: u32, fixed_only: bool| {
+            let past = PastFamily { kinds: ObjectKinds::CRATES, head: ObjectIndex(head), fixed_only };
+            table.test_vector_past([0.5, 0.5, 2.0], [0.0, 0.0, -4.0], past).map(|hit| hit.object.0)
+        };
+        assert_eq!(down(1, false), Some(4), "past its child and its child's child");
+        assert_eq!(down(2, false), Some(1), "its parent is no part of its family");
+        assert_eq!(down(1, true), Some(5));
+        assert_eq!(down(4, true), Some(2));
+        let alone = table.test_vector_ignoring([0.5, 0.5, 2.0], [0.0, 0.0, -4.0], ObjectKinds::CRATES, Some(ObjectIndex(1)));
+        assert_eq!(alone.map(|hit| hit.object.0), Some(2), "control: other casts ignore one object");
     }
 
     /// With `BLAM_TEST_H2EK`: 03a's crates placed at load stand in the table,

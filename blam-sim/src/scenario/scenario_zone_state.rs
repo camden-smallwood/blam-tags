@@ -447,7 +447,7 @@ impl LoadedLevel {
                 .into_iter()
                 .map(|creature| MadeObject { definition: creature.definition, variant: creature.variant, transform: creature.transform })
                 .collect();
-            objects.add_made(&creatures, tags);
+            objects.add_made(&creatures, Some((&level, &cubemaps)), tags);
         }
         clock.step("flocks");
         go_on(tags)?;
@@ -526,6 +526,11 @@ fn read_level(tags: &Tags, inputs: &LevelInputs<'_>, clock: &mut Clock, assemble
 
     // 3. The portal graph.
     let portals = read_portals(tags, &scenario, selection, &bsps, &collision);
+    // Every BSP, also those taken over: their seams were open or closed by the
+    // level before's BSPs.
+    for bsp in &bsps {
+        collision.connect_seams(bsp.index, &bsp.structure.collision_materials, &portals.seams);
+    }
     clock.step("portals");
     go_on(tags)?;
 

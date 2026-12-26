@@ -7,13 +7,12 @@
 //!
 //! | Slot | Stage here | The game's render layer |
 //! |---|---|---|
-//! | `Clear` | the fog's clear color, alpha 0 | |
+//! | `Clear` | the fog's clear color, alpha 0; the depth as digits, white | |
 //! | `TexAccum` | texaccum, light albedo | 1 |
-//! | `Lightmap`, `ObjectLightmap` | lightmap, object lightmap, PRT | 3 |
+//! | `Lightmap`, `ObjectLightmap` | lightmap, object lightmap, PRT, each with the depth as digits | 3, 5 |
 //! | `Environment` | environment, decal layer | 8, 20 |
 //! | `SelfIllumination`, `Overlay` | self-illumination, overlay | 7, 2 |
 //! | `Sky` | the one sky of the view | |
-//! | `ObjectLightmap` (end) | view depth as three digits, for fog and weather plates | |
 //! | `AtmosphericFog` | planar fog on surfaces | 16 |
 //! | `Transparents` | camouflage, sorted surfaces and hologram groups, shields | 13, 15; group layers 1, 3, 8, 7, 2, 16, 15, 21 |
 //!
@@ -29,6 +28,9 @@
 //! **Copies of the picture.** Distorting particles, camouflage and refraction
 //! read the picture behind them. A stage only names the copies its passes may
 //! want; one is made when such a pass draws, and none otherwise.
+//!
+//! **What stands with the sky.** The objects of the cluster that owns the visible
+//! sky draw in the layers of the world, each at the place the sky gives it.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -42,10 +44,10 @@ use blam_sim::objects::object_placement::{LevelObjects, ObjectIndex};
 use blam_sim::objects::object_states::ObjectStates;
 use blam_sim::render::render_globals_dx9::DEFAULT_DIRECT_VECTOR;
 use blam_sim::render::render_lights_dx9::{DEFAULT_LIGHTS, light_direction};
-use blam_sim::render::render_view::{Mat4, View, ViewFrame, mat_mul, view_frame_of};
+use blam_sim::render::render_view::{View, ViewFrame, view_frame_of};
 use blam_sim::scenario::level_edit::ScenarioChange;
 use blam_sim::scenario::scenario_constants::{BspIndex, PlacementSlot};
-use blam_sim::scenario::scenario_fog_halo2::{FogMode, Halo2FogLevel, Halo2RenderFog, Halo2Sky, PlanarFlags};
+use blam_sim::scenario::scenario_fog_halo2::{FogMode, Halo2FogLevel, Halo2RenderFog, OwnedSkies, PlanarFlags, SkyPlace};
 use blam_sim::scenario::scenario_level_assembly::LevelAssembly;
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
 use blam_sim::structures::structures_halo2::H2Probes;
@@ -54,8 +56,10 @@ use blam_sim::visibility::visibility_collection::CameraClusterState;
 use blam_tags::TagStruct;
 use blam_tags::game::GameId;
 use blam_tags::math::RealPoint3d;
+use blam_tags::math::color_math::rgb_color_to_pixel32_halo2;
 use blam_tags::math::real_math::{Aabb, BoundingSphere, clamped_unit, cross, dot, minus, unit_or_unchanged};
 
+use crate::decorators::decorators_halo2::Halo2DecoratorCells;
 use crate::rasterizer::rasterizer_render_targets::{DEPTH_CLEAR, LDR_FORMAT};
 use crate::rasterizer::rasterizer_states::BlendKey;
 use crate::render::render_debug_structure::DebugColor;
@@ -75,11 +79,11 @@ use crate::render::render_stages::{
     OverrideValue, PassFilter, Read, Select, StageDesc, StageKind, StageParts, StageView, TargetDesc, TargetRef, TargetSet,
 };
 use crate::render::render_studio::{Backdrop, StudioInput, studio_light_direction};
-use crate::render::render_view_features::{H2Outside, PlanarFogSplit};
-use crate::render::render_visibility::{VisibleLevel, VisibleSet, WalkLimit, walk_level};
+use crate::render::render_view_features::PlanarFogSplit;
+use crate::render::render_visibility::{cull_from, VisibleLevel, VisibleSet, WalkLimit, walk_level};
 use crate::render::render_world::{SimWorld, WorldRef};
-use crate::render::screen_postprocess_halo2::{BlobQuad, depth_digits_stage, depth_digits_target};
-use crate::render::render_water_halo2::refraction_copies;
+use crate::render::screen_postprocess_halo2::{depth_digits_clear, depth_digits_target, with_depth_digits};
+use crate::render::render_water_halo2::{WATER_PICTURE_SIZE, refraction_copies};
 use crate::render::views::game_views::{H2PrtRow, Halo2Game, Halo2View};
 use crate::render::views::render_plain_frame::plain_level_frame;
 use crate::render::views::render_view_frame::{ExposureValue, GameView, GameViewState, ViewInput};
@@ -131,6 +135,8 @@ pub mod entries {
     pub const WATER: EntryName = EntryName("h2 water");
     /// Render layer 17: what the bloom takes as glowing.
     pub const SELFIBLOOMINATION: EntryName = EntryName("h2 selfibloomination");
+    /// A pass of a `screen_effect`, over the whole picture.
+    pub const SCREEN_EFFECT: EntryName = EntryName("h2 screen effect");
 
     /// Render layer 16 with the planar fog and the atmospheric fog.
     pub const FOG_LAYER_PLANAR: EntryName = EntryName("h2 fog layer");
@@ -255,6 +261,9 @@ pub mod entries {
             Dx9Layer::LightSpecular => default_light(1),
             Dx9Layer::Hologram => Some(HOLOGRAM),
             Dx9Layer::ActiveCamo => Some(ACTIVE_CAMO),
+            Dx9Layer::FogPlanar => Some(FOG_LAYER_PLANAR),
+            Dx9Layer::FogAtmosphericOnly => Some(FOG_LAYER_ATMOSPHERIC_ONLY),
+            Dx9Layer::FogPlanarOnly => Some(FOG_LAYER_PLANAR_ONLY),
             Dx9Layer::Transparent => Some(TRANSPARENT),
             Dx9Layer::Bloom => Some(SELFIBLOOMINATION),
             Dx9Layer::ShadowCaster => Some(SHADOW_CASTER),
@@ -287,7 +296,8 @@ pub(super) struct Halo2Frame {
     prt: PrtObjects,
     /// The overlay shaders of the objects, which draw with the layers.
     shields: Option<ShieldLayer<Halo2ShieldRules>>,
-    depth_digits: BlobQuad,
+    /// The leaves a level's decorators are gathered by.
+    decorator_cells: Option<Halo2DecoratorCells>,
     editor: Option<Arc<dyn WorldEditor>>,
     /// By object definition, what its model's flags say of joining camouflage
     /// nodes.
@@ -304,15 +314,15 @@ pub(super) struct FrameParts {
     pub objects: Option<ObjectLayer<H2ModelRules>>,
     pub skies: Option<ObjectLayer<H2ModelRules>>,
     pub shields: Option<ShieldLayer<Halo2ShieldRules>>,
+    pub decorator_cells: Option<Halo2DecoratorCells>,
     pub features: Halo2Features,
     pub editor: Option<Box<dyn WorldEditor>>,
-    pub depth_digits: BlobQuad,
 }
 
 impl Halo2Frame {
     /// `scene`: with everything a load put into it.
     pub(super) fn new(parts: FrameParts, scene: &Scene, states: &ObjectStates, tags: &Tags) -> Self {
-        let FrameParts { assembly, probes, objects, skies, shields, features, editor, depth_digits } = parts;
+        let FrameParts { assembly, probes, objects, skies, shields, decorator_cells, features, editor } = parts;
         let surfaces = Surfaces::of((0u32..).zip(&scene.instances), &scene.meshes, &scene.materials);
         let mut prt = PrtObjects { in_level: assembly.is_some(), probes, ..PrtObjects::default() };
         for model in surfaces.transfer.keys().filter_map(|object| states.objects().model_of(*object)) {
@@ -331,7 +341,7 @@ impl Halo2Frame {
             surfaces,
             prt,
             shields,
-            depth_digits,
+            decorator_cells,
             editor,
             camouflage_merges,
             transfers,
@@ -371,7 +381,7 @@ impl Halo2Frame {
 
     fn compose(&self, cx: &FrameContext<'_>, warm: bool) -> FrameDesc {
         let mut targets = self.features.list.targets(cx);
-        let refraction = warm || !cx.visible.outside && cx.visible.start.is_some_and(|cluster| {
+        let refraction = warm || cx.visible.start.is_some_and(|cluster| {
             self.assembly.as_deref().and_then(|assembly| assembly.halo2())
                 .and_then(|halo2| halo2.bsp(cluster.bsp)).is_some_and(|bsp| bsp.water.is_some())
         });
@@ -382,7 +392,7 @@ impl Halo2Frame {
             depth_digits_target(),
         ];
         if refraction {
-            own.push(TargetDesc::full(TargetId::SecondCopy, LDR_FORMAT));
+            own.push(TargetDesc::sized(TargetId::SecondCopy, LDR_FORMAT, WATER_PICTURE_SIZE));
         }
         if cx.input.studio.is_some() {
             own.push(TargetDesc::sized(TargetId::SelfShadowMap, SELF_SHADOW_FORMAT, [SELF_SHADOW_SIDE; 2]));
@@ -398,11 +408,13 @@ impl Halo2Frame {
         let fog = self.planar_fog_passes(cx, warm);
         let mut stages = StageList::new();
         stages.push(Halo2Slot::Clear, self.clear(cx));
+        stages.push(Halo2Slot::Clear, depth_digits_clear());
+        let carried = self.carried_by_sky(cx);
         self.solid_stages(cx, &shown, warm, &mut stages);
-        stages.push(Halo2Slot::ObjectLightmap, depth_digits_stage(&self.depth_digits, &cx.input.view));
+        self.carried_stages(&carried, &mut stages);
         self.sky_stage(cx, &shown, &mut stages);
         self.planar_fog_stages(cx, &shown, &fog, &mut stages);
-        self.transparent_stages(cx, &shown, &fog, warm, &mut stages);
+        self.transparent_stages(cx, &shown, &carried, &fog, warm, &mut stages);
         self.features.list.stages(cx, warm, &mut stages);
         let mut stages = stages.finish();
         join_transparent_effects(&mut stages);
@@ -440,26 +452,22 @@ impl Halo2Frame {
             let order = self.surfaces.order(entry);
             layer_stage(id, DrawStage { order, parts: shown.solid.clone(), ..draw(entry, tags, PassFilter::Opaque) })
         };
-        let into_texaccum = |stage: StageDesc| StageDesc {
-            targets: TargetSet { color: vec![TargetRef::Frame(TargetId::TexAccum)], ..on_picture() },
-            reads: Vec::new(),
-            ..stage
-        };
-
         let texaccum = into_texaccum(solid(StageId::TexAccum, entries::TEXACCUM, WORLD));
         out.push(Halo2Slot::TexAccum, StageDesc { clear: Some(TEXACCUM_CLEAR), ..texaccum });
         out.push(Halo2Slot::TexAccum, into_texaccum(solid(StageId::LightAlbedo, entries::LIGHT_ALBEDO, WORLD)));
 
         let studio = cx.input.studio.as_deref();
         let default_lights = studio.is_some_and(|studio| studio.switches.default_lights);
-        out.push(Halo2Slot::Lightmap, solid(StageId::Lightmap, entries::LIGHTMAP, STRUCTURE));
+        // Render layers 3 and 5, the first to draw onto the picture.
+        let lit = |id: StageId, entry: EntryName, tags: DrawableTags| with_depth_digits(solid(id, entry, tags));
+        out.push(Halo2Slot::Lightmap, lit(StageId::Lightmap, entries::LIGHTMAP, STRUCTURE));
         if default_lights || (warm && studio.is_some()) {
-            out.push(Halo2Slot::ObjectLightmap, solid(StageId::ObjectLightmap, entries::LIGHTMAP, DrawableTags::OBJECT));
+            out.push(Halo2Slot::ObjectLightmap, lit(StageId::ObjectLightmap, entries::LIGHTMAP, DrawableTags::OBJECT));
         }
         if !default_lights || warm {
-            out.push(Halo2Slot::ObjectLightmap, solid(StageId::ObjectLightmap, entries::OBJECT_LIGHTMAP, DrawableTags::OBJECT));
+            out.push(Halo2Slot::ObjectLightmap, lit(StageId::ObjectLightmap, entries::OBJECT_LIGHTMAP, DrawableTags::OBJECT));
             if warm || studio.is_none_or(|studio| studio.switches.prt) {
-                out.push(Halo2Slot::ObjectLightmap, solid(StageId::ObjectLightmap, entries::PRT, DrawableTags::OBJECT));
+                out.push(Halo2Slot::ObjectLightmap, lit(StageId::ObjectLightmap, entries::PRT, DrawableTags::OBJECT));
             }
         }
         if let Some(studio) = studio {
@@ -470,6 +478,57 @@ impl Halo2Frame {
         out.push(Halo2Slot::Environment, solid(StageId::DecalLayer, entries::DECAL_LAYER, WORLD));
         out.push(Halo2Slot::SelfIllumination, solid(StageId::SelfIllumination, entries::SELF_ILLUMINATION, WORLD));
         out.push(Halo2Slot::Overlay, solid(StageId::Overlay, entries::OVERLAY, WORLD));
+    }
+
+    /// The objects in the place the visible sky gives them, each with its own
+    /// children apart: an object goes by its own position, a child's being that in
+    /// its parent's node (0x672760 submits the children with their parent's mark,
+    /// 0x81C020 has the matrices of each moved by 0x81A350).
+    fn carried_by_sky(&self, cx: &FrameContext<'_>) -> Vec<CarriedObject> {
+        let states = cx.world.objects;
+        let sky = self.fog_level().and_then(|level| level.visible_sky_owner(cx.visible.camera_cluster()));
+        let Some((_, sky)) = sky.filter(|_| !cx.visible.set.with_sky.is_empty()) else { return Vec::new() };
+        let place = SkyPlace::of(sky, cx.input.view.position);
+        let mut objects: BTreeMap<ObjectIndex, Vec<(u32, f32)>> = BTreeMap::new();
+        for &(slot, fade) in &cx.visible.set.with_sky {
+            let instance = cx.world.instance(slot);
+            let object = instance.object.filter(|object| object.at() < states.len() && instance.tags.intersects(DrawableTags::OBJECT));
+            if let Some(object) = object.filter(|object| states.row(*object).shown) {
+                objects.entry(object).or_default().push((slot, fade));
+            }
+        }
+        let carried = objects.into_iter().map(|(object, slots)| {
+            let place = place.carrying(states.own_position(object));
+            CarriedObject {
+                center: place.point(states.row(object).sphere.center),
+                view: Arc::new(StageView { view: place.seen_by(&cx.input.view), visible: Some(subset(cx.visible, &slots)), viewport: None }),
+                overrides: sky_fog(cx, &place),
+            }
+        });
+        carried.collect()
+    }
+
+    /// What the sky carries draws in the world's own solid layers, before the sky
+    /// does and with depth as everything there (the layers of 0x801E60). Layers 1
+    /// and 3 draw it without stencil (0xAA7C20), which no later layer of the
+    /// world tests, and layer 16 leaves it out (0xAA7D11).
+    fn carried_stages(&self, carried: &[CarriedObject], out: &mut StageList<Halo2Game>) {
+        for object in carried {
+            for (slot, id, entry) in CARRIED_LAYERS {
+                let layer = DrawStage {
+                    order: self.surfaces.order(entry),
+                    overrides: object.overrides.clone(),
+                    ..draw(entry, DrawableTags::OBJECT, PassFilter::Opaque)
+                };
+                let stage = layer_stage(id, layer);
+                let stage = match slot {
+                    Halo2Slot::TexAccum => into_texaccum(stage),
+                    Halo2Slot::ObjectLightmap => with_depth_digits(stage),
+                    _ => stage,
+                };
+                out.push(slot, StageDesc { view: Some(Arc::clone(&object.view)), ..stage });
+            }
+        }
     }
 
     /// What only an object alone has: the default lights in place of a
@@ -548,12 +607,10 @@ impl Halo2Frame {
         let game = cx.game.halo2();
         let sky = game.and_then(|game| self.fog_level()?.skies.get(usize::from(game.sky?))?.as_ref());
         let placed = sky.map_or(SkyPlace::ORIGIN, |sky| SkyPlace::of(sky, cx.input.view.position));
-        let rows = game.map(|game| placed.fog_rows(&game.fog.atmosphere));
-        let overrides = rows.map(|rows| {
-            let values = vec![(None, "u_h2_fog", OverrideValue::Rows(rows.into()))];
-            Arc::new(DrawOverrides { values, ..DrawOverrides::default() })
-        });
-        let stage = layer_stage(StageId::Sky, DrawStage { overrides, ..draw(entries::SKY, DrawableTags::SKY, PassFilter::All) });
+        let overrides = sky_fog(cx, &placed);
+        // The sky's parts are see-through and never sorted: region by region in
+        // the model's own order (Sapien `0xAA7210`).
+        let stage = layer_stage(StageId::Sky, DrawStage { overrides, order: DrawOrder::AsListed, ..draw(entries::SKY, DrawableTags::SKY, PassFilter::All) });
         let seen = StageView { view: placed.seen_by(&cx.input.view), visible: Some(subset(cx.visible, &shown.sky)), viewport: None };
         out.push(Halo2Slot::Sky, StageDesc { view: Some(Arc::new(seen)), ..stage });
     }
@@ -595,7 +652,8 @@ impl Halo2Frame {
     /// Hologram groups, camouflage, the one sorted list of transparents, and
     /// the shields over it.
     fn transparent_stages(
-        &self, cx: &FrameContext<'_>, shown: &Shown, fog: &PlanarFogPasses, warm: bool, out: &mut StageList<Halo2Game>,
+        &self, cx: &FrameContext<'_>, shown: &Shown, carried: &[CarriedObject], fog: &PlanarFogPasses, warm: bool,
+        out: &mut StageList<Halo2Game>,
     ) {
         // Particles are nodes of the same list (`0x815E80`), so they sort with
         // the glass around them. They have a layer of their own in the menu.
@@ -661,7 +719,19 @@ impl Halo2Frame {
                 stages: hologram_group_stages(&group, fog_views, reader),
             }
         });
-        let groups = camouflage_groups.collect::<Vec<_>>().into_iter().chain(holograms).collect::<Vec<_>>();
+        // What the sky carries has a camera of its own, so each such object is a
+        // node of the list by itself.
+        let carried = carried.iter().filter(|_| transparents).map(|object| {
+            let list = DrawStage {
+                order: DrawOrder::Halo2Transparents,
+                overrides: object.overrides.clone(),
+                copy_before: copies().into_iter().filter(|copy| copy.when != CopyWhen::Once).collect(),
+                ..draw(entries::TRANSPARENT, DrawableTags::OBJECT, PassFilter::Transparent)
+            };
+            let stage = StageDesc { view: Some(Arc::clone(&object.view)), ..layer_stage(StageId::Transparents, list) };
+            SortedGroup { center: object.center, offset: 0.0, stages: vec![stage] }
+        });
+        let groups = camouflage_groups.collect::<Vec<_>>().into_iter().chain(holograms).chain(carried).collect::<Vec<_>>();
         let sorted = DrawStage { order: DrawOrder::Halo2Transparents, copy_before: copies(), sorted_groups: groups.into(), ..list };
         out.push(Halo2Slot::Transparents, layer_stage(StageId::Transparents, sorted));
     }
@@ -876,6 +946,43 @@ impl Halo2Frame {
     }
 }
 
+/// An object of the cluster that owns the visible sky, as one view draws it.
+struct CarriedObject {
+    /// The middle of its sphere in the place the sky gives it.
+    center: [f32; 3],
+    /// Its instances alone, from the camera as it stands in their space.
+    view: Arc<StageView>,
+    /// The vertex fog of that place.
+    overrides: Option<Arc<DrawOverrides>>,
+}
+
+/// The layers of [`Halo2Frame::solid_stages`] that draw objects of a level.
+const CARRIED_LAYERS: [(Halo2Slot, StageId, EntryName); 8] = [
+    (Halo2Slot::TexAccum, StageId::TexAccum, entries::TEXACCUM),
+    (Halo2Slot::TexAccum, StageId::LightAlbedo, entries::LIGHT_ALBEDO),
+    (Halo2Slot::ObjectLightmap, StageId::ObjectLightmap, entries::OBJECT_LIGHTMAP),
+    (Halo2Slot::ObjectLightmap, StageId::ObjectLightmap, entries::PRT),
+    (Halo2Slot::Environment, StageId::Environment, entries::ENVIRONMENT),
+    (Halo2Slot::Environment, StageId::DecalLayer, entries::DECAL_LAYER),
+    (Halo2Slot::SelfIllumination, StageId::SelfIllumination, entries::SELF_ILLUMINATION),
+    (Halo2Slot::Overlay, StageId::Overlay, entries::OVERLAY),
+];
+
+/// The view's vertex fog for what `place` puts into the world.
+fn sky_fog(cx: &FrameContext<'_>, place: &SkyPlace) -> Option<Arc<DrawOverrides>> {
+    let rows = place.fog_rows(&cx.game.halo2()?.fog.atmosphere);
+    let values = vec![(None, "u_h2_fog", OverrideValue::Rows(rows.into()))];
+    Some(Arc::new(DrawOverrides { values, ..DrawOverrides::default() }))
+}
+
+fn into_texaccum(stage: StageDesc) -> StageDesc {
+    StageDesc {
+        targets: TargetSet { color: vec![TargetRef::Frame(TargetId::TexAccum)], ..on_picture() },
+        reads: Vec::new(),
+        ..stage
+    }
+}
+
 /// Empty part lists for `slots`: a stage with them leaves those out. `None`:
 /// there are none.
 fn nothing_of(slots: impl Iterator<Item = u32>) -> Option<Arc<StageParts>> {
@@ -927,6 +1034,10 @@ impl GameFrame for Halo2Frame {
         self.prt.light(cx.world.objects);
     }
 
+    fn owned_skies(&self, eyes: &[([f32; 3], Option<ClusterReference>)]) -> OwnedSkies {
+        self.fog_level().map(|level| OwnedSkies::seen_by(level, eyes.iter().copied())).unwrap_or_default()
+    }
+
     fn visible(&self, cx: &ViewContext<'_>, cluster: &mut CameraClusterState, state: &mut GameViewState) -> VisibleLevel {
         let view = &cx.input.view;
         let mut fog = None;
@@ -938,20 +1049,27 @@ impl GameFrame for Halo2Frame {
             // picture's (`0x801C70` to `0x801C91`, used by `0x80C8A0`).
             fog_walk_limit(here)
         });
-        // The decorator cells belong to their authored cluster. Keep this
-        // admission in the visible set shared by opaque and transparent draws.
-        let clusters = &visible.clusters;
-        visible.set.instances.retain(|&(slot, _)| {
-            let row = cx.world.instance(slot);
-            !row.tags.intersects(DrawableTags::DECORATOR) || row.cluster.is_none_or(|(bsp, cluster)| {
-                clusters.contains(&ClusterReference { bsp, cluster })
-            })
-        });
+        // A level's decorators come by their octree leaf, not by a cluster. The
+        // set is what both their opaque and their transparent draws read.
+        if let Some(cells) = &self.decorator_cells {
+            visible.set.instances.retain(|&(slot, _)| !cx.world.instance(slot).tags.intersects(DrawableTags::DECORATOR));
+            if !visible.clusters.is_empty() {
+                visible.set.instances.extend(cull_from(cx.world, cx.input, view, cells.gather(view).into_iter()).instances);
+            }
+            visible.set.members = OnceLock::new();
+        }
         if let Some(skies) = &self.skies {
             let fog = fog.unwrap_or_else(|| self.fog(view, visible.start));
             let sky = Self::sky(&fog, visible.outside);
             skies.show_sky(&mut visible, sky);
         }
+        let with_sky = match (cx.world.assets.visibility.as_deref(), self.fog_level()) {
+            (Some(level), Some(fog)) => fog.visible_sky_owner(visible.camera_cluster())
+                .map(|(owner, _)| level.collect_with_sky(cx.world, cx.input, owner, &mut visible)).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        // Their fades and levels of detail are those of where they really stand
+        // (0x6732C0, 0x81B3F0).
         if let Some(state) = state.halo2_mut()
             && let Some(objects) = &self.objects
         {
@@ -971,6 +1089,11 @@ impl GameFrame for Halo2Frame {
         if let Some(state) = state.halo2_mut() {
             state.prt = self.prt.rows(cx, &visible.set);
         }
+        if !with_sky.is_empty() {
+            let objects = cx.world.objects.objects();
+            let root = |slot: u32| Some(objects.get(cx.world.instance(slot).object?)?.root);
+            visible.set.part_with_sky(|slot| root(slot).is_some_and(|root| with_sky.contains(&root)));
+        }
         visible
     }
 
@@ -989,7 +1112,6 @@ impl GameFrame for Halo2Frame {
             if self.assembly.is_some() {
                 let fog = self.fog(&cx.input.view, visible.start);
                 out.sky = Self::sky(&fog, visible.outside);
-                out.outside = visible.outside.then_some(H2Outside { color: fog.clear_color });
             }
             self.features.list.view(cx, state, &mut out);
             out.planar = planar_side(out.fog.render.as_deref());
@@ -1033,15 +1155,10 @@ impl GameFrame for Halo2Frame {
         if let Some(shields) = &mut self.shields {
             shields.follow(edit);
         }
-        if edit.moved_only {
-            self.prt.held.extend(edit.objects.iter().copied());
-        } else {
+        if !edit.moved_only {
             let assets = cx.world.assets;
             self.surfaces = Surfaces::of(cx.world.instances.iter(), &assets.meshes, &assets.materials);
             self.available = self.features.available(cx.world.instances.iter().map(|(_, instance)| instance));
-            for object in &edit.objects {
-                self.prt.held.remove(object);
-            }
             self.prt.gather(&self.surfaces, cx.world.objects);
         }
         self.prt.light(cx.world.objects);
@@ -1232,6 +1349,15 @@ pub(crate) fn family_path(objects: &LevelObjects, object: ObjectIndex) -> Vec<Ob
     }
     path.reverse();
     path
+}
+
+/// Whether only the camera's collection holds `object`: it, or what it hangs
+/// on, is camouflaged. The collection of a light (type 1) or of an object's
+/// shadow (type 2) submits no such object, and nothing that hangs on it
+/// (`0x6732C0` tests flag 2 of `0x81D150`), so it takes no light, casts into no
+/// map and has no shadow of its own.
+pub(crate) fn camera_alone_sees(input: &ViewInput, states: &ObjectStates, object: ObjectIndex) -> bool {
+    family_path(states.objects(), object).into_iter().any(|object| object.at() < states.len() && input.camouflage(states.row(object)) > 0.0)
 }
 
 /// Sorts the objects of one family as they are submitted: an object before its
@@ -1540,10 +1666,9 @@ fn camouflage_nodes(groups: &[GroupPlace]) -> Vec<CamouflageNode> {
 
 /// The color the picture is cleared to, from the clear color of the fog or the
 /// sky. The one clear is the window's (`0x910670`); its color is packed to
-/// bytes on the way (M `0x4B7E50`: `(int)(c * 255.0)` a channel, truncated) with
-/// an alpha of 0.
+/// bytes on the way (M `0x4B7E50`) with an alpha of 0.
 fn clear_color(rgb: [f32; 3]) -> [f64; 4] {
-    let [r, g, b] = rgb.map(|channel| f64::from((f64::from(channel.clamp(0.0, 1.0)) * 255.0) as u8) / 255.0);
+    let [r, g, b] = rgb_color_to_pixel32_halo2(rgb.map(|channel| channel.clamp(0.0, 1.0))).map(|byte| f64::from(byte) / 255.0);
     [r, g, b, 0.0]
 }
 
@@ -1739,60 +1864,6 @@ struct Shown {
     grouped: Option<Arc<StageParts>>,
 }
 
-// ------------------------------------------------------------ the sky's place
-
-/// Where the sky's model stands for one eye: scaled, turned about the world's
-/// up, moved (`0x6CBEB0`, `0x81DA20`).
-pub(crate) struct SkyPlace {
-    scale: f32,
-    /// Cosine and sine.
-    turn: [f32; 2],
-    at: [f32; 3],
-}
-
-impl SkyPlace {
-    pub(crate) const ORIGIN: Self = Self { scale: 1.0, turn: [1.0, 0.0], at: [0.0; 3] };
-
-    pub(crate) fn of(sky: &Halo2Sky, eye: [f32; 3]) -> Self {
-        let (sin, cos) = sky.global_sky_rotation.sin_cos();
-        Self { scale: sky.render_model_scale, turn: [cos, sin], at: eye.map(|axis| axis * sky.movement_scale) }
-    }
-
-    /// The model's space to the world's.
-    fn matrix(&self) -> Mat4 {
-        let ([cos, sin], s, [x, y, z]) = (self.turn, self.scale, self.at);
-        [[cos * s, sin * s, 0.0, 0.0], [-sin * s, cos * s, 0.0, 0.0], [0.0, 0.0, s, 0.0], [x, y, z, 1.0]]
-    }
-
-    /// A direction of the world along the model's axes.
-    fn turned_back(&self, [x, y, z]: [f32; 3]) -> [f32; 3] {
-        let [cos, sin] = self.turn;
-        [cos * x + sin * y, cos * y - sin * x, z]
-    }
-
-    /// The camera as it stands in the model's space.
-    pub(crate) fn seen_by(&self, view: &View) -> View {
-        let from: [f32; 3] = std::array::from_fn(|axis| view.position[axis] - self.at[axis]);
-        View {
-            position: self.turned_back(from).map(|axis| axis / self.scale),
-            view: mat_mul(&view.view, &self.matrix()),
-            forward: self.turned_back(view.forward),
-            ..*view
-        }
-    }
-
-    /// The vertex fog's rows for vertices in the model's space. The first three
-    /// are products with a place in the world, the fourth holds densities. A sky
-    /// takes the rows of everything else (M `0x910670`): `render_sky` sets none.
-    pub(crate) fn fog_rows(&self, rows: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
-        let moved = |[x, y, z, w]: [f32; 4]| {
-            let [i, j, k] = self.turned_back([x, y, z]).map(|axis| axis * self.scale);
-            [i, j, k, w + dot([x, y, z], self.at)]
-        };
-        [moved(rows[0]), moved(rows[1]), moved(rows[2]), rows[3]]
-    }
-}
-
 // -------------------------------------------------- planar fog on the surfaces
 
 /// `fog`: `None` while the fog is hidden.
@@ -1947,7 +2018,6 @@ struct PrtObjects {
     probes: BTreeMap<BspIndex, Arc<H2Probes>>,
     models: PrtModels,
     objects: Vec<PrtObject>,
-    held: HashSet<ObjectIndex>,
     /// A level's, by slot. Its light stands in the world, so all views share
     /// them.
     rows: Arc<[H2PrtRow]>,
@@ -1984,10 +2054,7 @@ impl PrtObjects {
         let time = states.time();
         for lit in &mut self.objects {
             let row = states.row(lit.object);
-            // A drag changes the transform before the final edit updates the
-            // placement's lighting. A cycling probe still follows game time.
-            let here = (row.transform, row.cluster.map(|cluster| cluster.bsp));
-            let (transform, bsp) = if self.held.contains(&lit.object) { lit.lit_at.unwrap_or(here) } else { here };
+            let (transform, bsp) = (row.transform, row.cluster.map(|cluster| cluster.bsp));
             let probes = bsp.and_then(|bsp| self.probes.get(&bsp)).or_else(|| self.probes.values().next());
             let cycles = probes.is_some_and(|probes| probes.cycle > 0.0);
             let sampled_at = Some((transform, bsp));
@@ -2174,7 +2241,7 @@ fn shadow_matrix(bounds: &Aabb, toward: [f32; 3]) -> [f32; 16] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blam_sim::render::render_view::{invert, look_along, mat_vec};
+    use blam_sim::render::render_view::{Mat4, invert, look_along, mat_vec};
 
     fn close(a: [f32; 3], b: [f32; 3]) -> bool {
         a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3)
@@ -2190,14 +2257,14 @@ mod tests {
         assert_eq!(transparent_tags(true, true), world.union(DrawableTags::DECORATOR));
     }
 
-    /// The clear color goes through bytes, cut and not rounded, and its alpha is
+    /// The clear color goes through bytes, each the nearest, and its alpha is
     /// 0: water and bloom read that alpha.
     #[test]
-    fn the_clear_color_is_cut_to_bytes() {
+    fn the_clear_color_is_rounded_to_bytes() {
         let bytes = |r: f64, g: f64, b: f64| [r / 255.0, g / 255.0, b / 255.0, 0.0];
-        assert_eq!(clear_color([0.1, 0.2, 0.3]), bytes(25.0, 51.0, 76.0));
+        assert_eq!(clear_color([0.1, 0.2, 0.3]), bytes(26.0, 51.0, 77.0));
         assert_eq!(clear_color([0.6, 0.0, 1.0]), bytes(153.0, 0.0, 255.0));
-        assert_eq!(clear_color([0.999, 2.0, -1.0]), bytes(254.0, 255.0, 0.0));
+        assert_eq!(clear_color([0.999, 2.0, -1.0]), bytes(255.0, 255.0, 0.0));
     }
 
     /// How many hologram groups a frame of a lone object has, and how many of its
@@ -2552,6 +2619,28 @@ mod tests {
             }
             assert!(!listed.is_empty(), "the flag is not in view");
             assert!(listed.values().all(|found| *found == times), "camouflage {camouflage}: {listed:?}");
+        }
+    }
+
+    /// A camouflaged unit is in the camera's collection alone (0x6732C0), and
+    /// so is the flag it holds, which doesn't wear the camouflage. The control:
+    /// no camouflage.
+    #[test]
+    fn kit_a_camouflaged_unit_is_in_no_lights_collection() {
+        use crate::harness::world_shot::WorldShot;
+        use blam_sim::objects::object_functions::names::FunctionName;
+        const CHIEF: &str = r"objects\characters\masterchief\masterchief";
+        const FLAG: &str = r"objects\weapons\multiplayer\flag\flag";
+        let Some(mut shot) = WorldShot::armed_unit(GameId::Halo2, (b"bipd", CHIEF), (b"weap", FLAG)) else { return };
+        for (camouflage, alone) in [(0.0, false), (0.5, true), (1.0, true)] {
+            Arc::make_mut(&mut shot.preview.world.objects).set_input(ObjectIndex(0), FunctionName::of("active_camouflage"), Some(camouflage));
+            let input = shot.input(shot.opening_camera().view(&CameraRules::HALO2, [640, 480]));
+            let states = &shot.preview.world.objects;
+            let flag = states.objects().iter().find(|(_, row)| row.parent == Some(ObjectIndex(0))).map(|(index, _)| index).expect("a held flag");
+            assert_eq!(states.row(flag).camo, 0.0, "a flag wears no camouflage");
+            for object in [ObjectIndex(0), flag] {
+                assert_eq!(camera_alone_sees(&input, states, object), alone, "{object:?} at {camouflage}");
+            }
         }
     }
 
@@ -2919,7 +3008,9 @@ mod tests {
         let lit = [entries::OBJECT_LIGHTMAP, entries::ENVIRONMENT, entries::SELF_ILLUMINATION, entries::OVERLAY];
         for (at, stage) in stages.iter().enumerate().filter(|(_, stage)| entry_of(stage).is_some_and(|entry| lit.contains(&entry))) {
             assert!(at > texaccum + 1, "{:?} before the texaccum is filled", entry_of(stage));
-            assert_eq!(stage.targets.color, [TargetRef::Ldr]);
+            // Layer 3 writes the depth as digits beside the picture.
+            let digits = (entry_of(stage) == Some(entries::OBJECT_LIGHTMAP)).then_some(TargetRef::Frame(TargetId::DepthAsColor));
+            assert_eq!(stage.targets.color, [TargetRef::Ldr].into_iter().chain(digits).collect::<Vec<_>>());
         }
         let last = stages.iter().rposition(|stage| matches!(entry_of(stage), Some(entry) if lit.contains(&entry))).expect("lit layers");
         let transparents = stages.iter().position(|stage| entry_of(stage) == Some(entries::TRANSPARENT)).expect("the sorted transparents");

@@ -201,8 +201,13 @@ pub struct WgpuBindings {
     /// Textures in binding order: name, kind, the GLSL texture type.
     #[serde(with = "crate::hlsl::serde_binding_textures")]
     pub textures: Vec<(String, TextureKind, &'static str)>,
+    /// Those of `textures` the stage samples. One it only loads has no sampler
+    /// (Halo 3's `albedo_texture`, Reach's per-vertex wetness).
+    pub sampled: BTreeSet<String>,
     /// Storage buffers in binding order.
     pub buffers: Vec<String>,
+    /// Those of `buffers` the stage writes.
+    pub written: BTreeSet<String>,
 }
 
 impl WgpuBindings {
@@ -235,11 +240,13 @@ impl WgpuBindings {
                 None => union.textures.push(texture.clone()),
             }
         }
+        union.sampled.extend(other.sampled.iter().cloned());
         for buffer in &other.buffers {
             if !union.buffers.contains(buffer) {
                 union.buffers.push(buffer.clone());
             }
         }
+        union.written.extend(other.written.iter().cloned());
         Ok(union)
     }
 
@@ -256,7 +263,8 @@ impl WgpuBindings {
 
     /// The interface these bindings make (without attributes and varyings).
     /// `shared_samplers` is a sampler slot by texture; without it texture `i`
-    /// has slot `i`. More slots than a stage may bind
+    /// has slot `i`, and a texture that is only loaded has no sampler at its
+    /// slot. More slots than a stage may bind
     /// ([`MAX_SAMPLERS`](crate::interface::MAX_SAMPLERS)) are told as they
     /// are: whoever asked knows the sampler states and shares slots.
     pub fn interface(&self, shared_samplers: Option<&[u8]>) -> Result<WgpuInterface, String> {
@@ -283,7 +291,9 @@ impl WgpuBindings {
         let mut slots = BTreeSet::new();
         for (index, (name, kind, _)) in self.textures.iter().enumerate() {
             let slot = sampler_slot(index, name, shared_samplers)?;
-            slots.insert(slot);
+            if self.sampled.contains(name) {
+                slots.insert(slot);
+            }
             interface.textures.push(TextureBinding {
                 name: name.clone(),
                 kind: *kind,
@@ -294,12 +304,13 @@ impl WgpuBindings {
         interface.samplers = slots.into_iter().map(|slot| SamplerBinding { slot, binding: shader_interface::sampler_binding(slot) }).collect();
         interface.buffers =
             self.buffers.iter().enumerate().map(|(binding, name)| StorageBinding { name: name.clone(), binding: binding as u32 }).collect();
+        interface.written = interface.buffers.iter().filter(|buffer| self.written.contains(&buffer.name)).map(|buffer| buffer.binding).collect();
         Ok(interface)
     }
 
     /// The declarations, between [`BINDINGS_BEGIN`] and [`BINDINGS_END`], by
     /// the binding convention. `shared_samplers` as for [`Self::interface`];
-    /// each texture's sampler is the macro `hlsl_s_<texture>`, which the
+    /// each sampled texture's sampler is the macro `hlsl_s_<texture>`, which the
     /// stage's sampling calls name. Structs `source` already defines are not
     /// written again.
     pub fn declare(&self, shared_samplers: Option<&[u8]>, source: &str) -> Result<String, String> {
@@ -365,18 +376,21 @@ impl WgpuBindings {
         for (index, (name, _, glsl)) in self.textures.iter().enumerate() {
             let binding = shader_interface::texture_binding(index as u32);
             let slot = sampler_slot(index, name, shared_samplers)?;
-            slots.insert(slot);
             let _ = writeln!(text, "layout(set = {group}, binding = {binding}) uniform {glsl} {name};");
-            let _ = writeln!(text, "#define hlsl_s_{name} hlsl_sampler{slot}");
+            if self.sampled.contains(name) {
+                slots.insert(slot);
+                let _ = writeln!(text, "#define hlsl_s_{name} hlsl_sampler{slot}");
+            }
         }
         for slot in slots {
             let binding = shader_interface::sampler_binding(slot);
             let _ = writeln!(text, "layout(set = {group}, binding = {binding}) uniform sampler hlsl_sampler{slot};");
         }
         for (binding, name) in self.buffers.iter().enumerate() {
+            let access = if self.written.contains(name) { "" } else { "readonly " };
             let _ = writeln!(
                 text,
-                "layout(std430, set = {}, binding = {binding}) readonly buffer hlsl_buffer_{name} {{ uint {name}[]; }};",
+                "layout(std430, set = {}, binding = {binding}) {access}buffer hlsl_buffer_{name} {{ uint {name}[]; }};",
                 shader_interface::STORAGE_GROUP
             );
         }
@@ -429,7 +443,7 @@ fn binding_range(source: &str) -> Result<Range<usize>, String> {
 /// a vertex input some translated stage declares (Halo 3, ODST and Reach kit
 /// sources: the water shading vertex's `POSITION1`–`7` and `NORMAL1`–`4`,
 /// `static_prt_quadratic_vs`'s `BLENDWEIGHT1`–`3`), so none can go; the
-/// 31st semantic shares a slot instead ([`SHARED_ATTRIBUTES`]).
+/// others share a slot instead ([`SHARED_ATTRIBUTES`]).
 /// `BLENDINDICES1`, which once held a slot, no Halo 3, ODST or Reach kit
 /// source reads.
 const ATTRIBUTES: [&str; 30] = [
@@ -450,8 +464,10 @@ const ATTRIBUTES: [&str; 30] = [
 /// no layout feeds it (PRT streams are not uploaded: a PRT instance draws
 /// `static_sh`). Halo 3's other `COLOR2` input (the contrail's
 /// `next_col_sample`) sits in the `pc` DX9 branch beside a `COLOR3` that
-/// has no location either.
-const SHARED_ATTRIBUTES: [(&str, &str); 1] = [("COLOR2", "BLENDWEIGHT3")];
+/// has no location either. `BINORMAL1` is the second frame of Halo 2's sprites
+/// and beams, read only by its `particle` vertex shader; `BLENDWEIGHT2` is
+/// another of the PRT quadratic inputs, which Halo 2 does not have.
+const SHARED_ATTRIBUTES: [(&str, &str); 2] = [("COLOR2", "BLENDWEIGHT3"), ("BINORMAL1", "BLENDWEIGHT2")];
 
 /// Varyings by semantic: the vertex stage's output and the pixel stage's
 /// input meet at one location though each is translated alone. The first 16
@@ -476,6 +492,10 @@ pub fn attribute_location(semantic: &str) -> Option<u32> {
 pub fn varying_location(semantic: &str) -> Option<u32> {
     VARYINGS.iter().position(|known| *known == semantic).map(|at| at as u32)
 }
+
+/// The separate GLSL texture type of a stencil, a [`TextureKind::D2`] of whole
+/// numbers.
+pub const STENCIL_TEXTURE: &str = "utexture2D";
 
 /// The separate GLSL texture type a stage declares for a binding of
 /// `kind`: the emitter's `texture_type` for the source kind each binding
@@ -536,8 +556,9 @@ mod tests {
     }
 
     fn textures(count: usize) -> WgpuBindings {
-        let textures = (0..count).map(|at| (format!("t{at}"), TextureKind::D2, glsl_texture_type(TextureKind::D2))).collect();
-        WgpuBindings { textures, ..WgpuBindings::default() }
+        let textures: Vec<_> = (0..count).map(|at| (format!("t{at}"), TextureKind::D2, glsl_texture_type(TextureKind::D2))).collect();
+        let sampled = textures.iter().map(|(name, ..)| name.clone()).collect();
+        WgpuBindings { textures, sampled, ..WgpuBindings::default() }
     }
 
     /// Up to 16 textures and beyond, a texture has the slot of its number; a
@@ -556,6 +577,20 @@ mod tests {
         assert!(text.contains("#define hlsl_s_t3 hlsl_sampler1\n"), "{text}");
         assert_eq!(text.matches("uniform sampler hlsl_sampler").count(), 3, "{text}");
         assert!(textures(4).declare(Some(&[0, 1]), "").is_err());
+    }
+
+    /// A texture that is only loaded keeps its place and has no sampler; one
+    /// the other stage samples has one.
+    #[test]
+    fn a_loaded_texture_has_no_sampler() {
+        let mut bindings = textures(3);
+        bindings.sampled.remove("t1");
+        let interface = bindings.interface(None).unwrap();
+        assert_eq!(interface.textures.iter().map(|texture| texture.binding).collect::<Vec<_>>(), [0, 2, 4]);
+        assert_eq!(interface.samplers.iter().map(|sampler| sampler.slot).collect::<Vec<_>>(), [0, 2]);
+        let text = bindings.declare(None, "").unwrap();
+        assert!(text.contains(" t1;\n") && !text.contains("hlsl_s_t1") && !text.contains("hlsl_sampler1"), "{text}");
+        assert_eq!(bindings.union(&textures(3)).unwrap().interface(None).unwrap().samplers.len(), 3);
     }
 
     #[test]
@@ -635,9 +670,12 @@ mod tests {
         // COLOR2 shares BLENDWEIGHT3's slot; every location fits DX12's 30.
         assert_eq!(attribute_location("BLENDWEIGHT3"), Some(28));
         assert_eq!(attribute_location("COLOR2"), Some(28));
+        // So do Halo 2's BINORMAL1 and BLENDWEIGHT2.
+        assert_eq!(attribute_location("BLENDWEIGHT2"), Some(27));
+        assert_eq!(attribute_location("BINORMAL1"), Some(27));
         assert_eq!(attribute_location("COLOR3"), None);
         let every: Vec<u32> = ATTRIBUTES.iter().chain(SHARED_ATTRIBUTES.iter().map(|(shared, _)| shared)).filter_map(|semantic| attribute_location(semantic)).collect();
-        assert_eq!(every.len(), 31, "every semantic has a location");
+        assert_eq!(every.len(), 32, "every semantic has a location");
         assert!(every.iter().all(|&location| location < 30), "{every:?}");
         // Distinct but for the shared pairs, whose partners are in the table.
         let mut distinct = every;

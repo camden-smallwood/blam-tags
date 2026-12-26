@@ -35,11 +35,11 @@ use crate::decorators::decorator_light::decorator_light;
 use crate::effects::tag_image::TagImage;
 use crate::objects::light_definitions::LightDefinition;
 use crate::objects::light_locations::{LightLocationRule, LightSearch, light_find_valid_point};
-use crate::objects::lights::{LightSource, gel_aspect};
+use crate::objects::lights::{self, Halo3Light, LightGeometry, LightSource, gel_aspect};
 use crate::objects::objects::sphere_contact_cluster;
 use crate::render::rasterizer_performance_throttles::LevelThrottles;
 use crate::scenario::par_map::par_map;
-use crate::scenario::scenario::{LightData, LightPlacement};
+use crate::scenario::scenario::{LightData, LightPlacement, ScenarioModel};
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_level_assembly_halo1::{Halo1LevelAssembly, halo1_level_assembly};
 use crate::scenario::scenario_level_assembly_halo2::{Halo2LevelAssembly, halo2_level_assembly};
@@ -275,7 +275,7 @@ impl LevelAssembly {
                 GameAssembly::Halo3(Box::new(own))
             }
             GameId::Halo3Odst => GameAssembly::Odst(Box::new(odst_level_assembly(&mut job, !throttled)?)),
-            GameId::HaloReach => GameAssembly::Reach(Box::new(reach_level_assembly(&mut job, cubemaps)?)),
+            GameId::HaloReach => GameAssembly::Reach(Box::new(reach_level_assembly(&mut job, cubemaps, !throttled)?)),
             GameId::Halo4 | GameId::Halo2Amp => GameAssembly::Halo4(Box::new(halo4_level_assembly(&mut job, cubemaps, !throttled)?)),
             GameId::CampaignEvolved | GameId::Halo5 => GameAssembly::None,
         };
@@ -512,6 +512,34 @@ pub enum LevelLightDefinition {
     Reach { bsp: BspIndex, instance: u32 },
     /// An instance of the BSP's `Halo4LightingInfo`.
     Halo4 { bsp: BspIndex, instance: u32 },
+}
+
+impl LevelLight {
+    /// Halo 3 and ODST: the shape it is placed with, and the middle of its far
+    /// end.
+    pub fn halo3_shape(&self, scenario: &ScenarioModel) -> (LightGeometry, [f32; 3]) {
+        let geometry = match self.shape {
+            LightShape::Sphere { radius } => LightGeometry { radius, cutoff: radius, falloff: radius, ..LightGeometry::default() },
+            LightShape::Frustum { near_width, height_scale, field_of_view, falloff, cutoff } => {
+                LightGeometry { frustum: true, radius: cutoff, near_width, height_scale, field_of_view, falloff, cutoff }
+            }
+        };
+        let along = plus_scaled(self.position, self.forward, self.reach);
+        let target = match self.source {
+            LightSource::Scenario(index) => scenario.light_volumes.get(index as usize).map_or(along, |volume| {
+                lights::aim(volume.position.to_array(), self.forward, volume.data.target, &geometry, self.casts_shadow).1
+            }),
+            LightSource::Marker { .. } | LightSource::Object { .. } | LightSource::Effect { .. } => along,
+        };
+        (geometry, target)
+    }
+
+    /// Halo 3 and ODST: the sphere its fade by distance goes by.
+    pub fn halo3_size_sphere(&self, scenario: &ScenarioModel) -> BoundingSphere {
+        let (geometry, target) = self.halo3_shape(scenario);
+        let Self { position, forward, up, .. } = *self;
+        Halo3Light { position, forward, up, target, geometry, color: [0.0; 3], gel: None }.size_sphere()
+    }
 }
 
 /// A `scenario attached light cones` element at its cutscene flag.
@@ -826,7 +854,9 @@ impl LevelLights {
 }
 
 /// A `light volumes` element. One for the lightmap alone stands in the level
-/// only for its lens flare (Halo 2 `0x8EB8E0`, Halo 3 Ares `lights.cpp`).
+/// only for its lens flare (Halo 2 `0x8EB8E0`). Halo 3 and ODST leave it out
+/// without a flare too, but one with a flare they make as any other, and it
+/// shines (Halo 3 Sapien `0x140966CC0`, ODST Sapien `0x140A03950`).
 fn scenario_light(level: &Level, index: u32, volume: &LightPlacement, tags: &Tags) -> Option<LevelLight> {
     let tag = volume.definition.as_ref()?;
     let definition = tags.noted(tags.runtime::<LightDefinition>(tag, &()))?;
@@ -852,11 +882,16 @@ fn scenario_light(level: &Level, index: u32, volume: &LightPlacement, tags: &Tag
     let search = LightSearch { point, bounds: light.bounds(&placed, point, offset), falls_back: light.falls_back, owner: None, end: None };
     let mut light = tag_light(&light, &placed, search, tag, flare, LightSource::Scenario(index), None);
     light.cinematic_only = volume.data.cinematic_only;
-    if volume.data.lightmap_only || !lights_the_level {
+    if stands_for_its_flare(level.scenario.game, lights_the_level, volume.data.lightmap_only) {
         light.kind = LevelLightKind::Uber;
         light.casts_shadow = false;
     }
     Some(light)
+}
+
+/// Whether a placed light that has a flare gives no light of its own.
+fn stands_for_its_flare(game: GameId, lights_the_level: bool, lightmap_only: bool) -> bool {
+    !lights_the_level || (lightmap_only && !matches!(game, GameId::Halo3 | GameId::Halo3Odst))
 }
 
 /// Halo 3 and ODST: the lights of a structure's markers, facing along the
@@ -1110,6 +1145,15 @@ mod tests {
         let bounds = light.bounds(&aim(&light, [0.0; 3], [X, Z], [9.0, 0.0, 0.0]), [0.0; 3], 0.0);
         let rim = 0.5 * 4.0 * 2f32.sqrt();
         assert!((bounds.radius - rim).abs() < 1e-4 && (bounds.center[0] - (rim - 1.0)).abs() < 1e-4, "{bounds:?}");
+    }
+
+    /// Halo 3 Sapien `0x140966CC0` makes a `lightmaps only` light with a flare as
+    /// it makes any other; the other games keep its flare alone.
+    #[test]
+    fn a_halo_3_lightmap_light_with_a_flare_shines() {
+        assert!(!stands_for_its_flare(GameId::Halo3, true, true));
+        assert!(!stands_for_its_flare(GameId::Halo3Odst, true, true));
+        assert!(stands_for_its_flare(GameId::Halo2, true, true), "control");
     }
 
     #[test]

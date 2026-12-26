@@ -8,7 +8,9 @@
 
 use std::sync::Arc;
 
+use blam_sim::effects::effect_world::PartKey;
 use blam_sim::effects::screen_effect::ScreenSample;
+use blam_sim::objects::lights::LightSource;
 use blam_sim::render::camera_fx_settings::{CameraFxEase, CameraFxValues, ExposureStops, SelfIllum};
 use blam_sim::render::rasterizer_performance_throttles::BudgetState;
 use blam_sim::render::render_fog_halo1::FogEase;
@@ -18,17 +20,21 @@ use blam_sim::render::render_lightmap_shadows_halo4::SunCascades;
 use blam_sim::render::render_lights::{LightFades, SimpleLightRows};
 use blam_sim::render::render_patchy_fog_halo2::PatchyFogLayers;
 use blam_sim::scenario::scenario_fog_halo2::Halo2RenderFog;
+use blam_sim::scenario::scenario_level_assembly::LevelAssembly;
 use blam_sim::scenario::scenario_level_assembly_odst::VisrConstants;
 use blam_sim::sky_atm::atmosphere::FogView;
 use blam_sim::sky_atm::atmosphere_fog_halo4::FogTables;
 use blam_sim::sky_atm::patchy_fog::{PatchyConstants, PatchyFogState};
+use blam_sim::structures::structure_bsp_constants::ClusterReference;
 
 use crate::effects::effect_feed::EffectViewTerms;
 use crate::effects::weather::{ShelterMap, WeatherDraw, WeatherState};
+use crate::rasterizer::rasterizer_occlusion_queries::FlareWatch;
 use crate::render::render_flares::FlareDraw;
 use crate::render::render_game_frame::{FrameContext, FrameGame};
 use crate::render::render_light_patterns::RerenderLight;
 use crate::render::render_lights_screen::{ClassicLights, InlineLights, ScreenLight};
+use crate::render::render_mesh::MeshId;
 use crate::render::render_quad_batches::QuadList;
 use crate::render::render_shadow_pass::{ShadowDraw, ShadowKeys};
 use crate::render::render_sort::SortKey;
@@ -130,6 +136,25 @@ pub struct H2FogView {
     /// The whole record: the 21 `FOG` externs of the game's passes are worked
     /// out from it.
     pub render: Option<Arc<Halo2RenderFog>>,
+    /// Which clusters lie in which planar fog.
+    pub assembly: Option<Arc<LevelAssembly>>,
+}
+
+impl H2FogView {
+    /// Whether `cluster` owns the sky that the camera's cluster sees (Sapien
+    /// `0x81D870`).
+    pub fn owns_visible_sky(&self, cluster: Option<ClusterReference>, camera: Option<ClusterReference>) -> bool {
+        let level = self.assembly.as_ref().and_then(|assembly| assembly.halo2());
+        level.zip(cluster).is_some_and(|(level, cluster)| level.fog.owns_visible_sky(cluster, camera))
+    }
+
+    /// Whether `cluster` lies in the planar fog of the view (Sapien
+    /// `0x5D5420`). What stands in no cluster does not.
+    pub fn in_planar_fog(&self, cluster: Option<ClusterReference>) -> bool {
+        let planar = self.render.as_ref().and_then(|fog| fog.planar.planar);
+        let level = self.assembly.as_ref().and_then(|assembly| assembly.halo2());
+        level.zip(planar).zip(cluster).is_some_and(|((level, planar), at)| level.fog.in_planar_fog(at.bsp, at.cluster, planar))
+    }
 }
 
 /// Whether transparents and planar fog of a view are drawn apart, and which
@@ -147,13 +172,6 @@ pub struct H2PatchyView {
     pub layers: Option<Arc<PatchyFogLayers>>,
     /// Drawn early, before the planar fog: the camera is below its plane.
     pub below_plane: bool,
-}
-
-/// The camera is in no leaf of the BSP: the collision outline stands in place
-/// of the level.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct H2Outside {
-    pub color: [f32; 3],
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -181,8 +199,34 @@ pub struct H2LightViewState {
 // ---------------------------------------------------------------------------
 // Halo 3, ODST
 
+/// A light by what it is, whatever list it stands in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CollectedLight {
+    Level(LightSource),
+    Running(PartKey),
+}
+
+/// The lights a view of Halo 3 or ODST collected. Both the lights it draws and
+/// the flares it submits come from this one list (Halo 3 Sapien `0x140840B70`).
+/// The game stops at 50 (`MAXIMUM_RENDERED_LIGHTS`, `0x1407748A0`), which is the
+/// size of an array and no rule of a tag; this list takes them all.
+#[derive(Debug, Clone)]
+pub struct CollectedLights(Arc<[CollectedLight]>);
+
+impl CollectedLights {
+    pub fn new(lights: impl IntoIterator<Item = CollectedLight>) -> Self {
+        Self(lights.into_iter().collect())
+    }
+
+    pub fn has(&self, light: CollectedLight) -> bool {
+        self.0.contains(&light)
+    }
+}
+
 #[derive(Default)]
 pub struct Halo3LightsView {
+    /// `None`: no layer collected any, so none is left out.
+    pub collected: Option<CollectedLights>,
     pub rerender: Arc<[RerenderLight]>,
     /// The view's `simple_lights`, for its row of constants.
     pub simple: SimpleLightRows,
@@ -328,6 +372,8 @@ pub struct H4LightViewState {
 pub struct FlaresView {
     pub draws: Vec<FlareDraw>,
     pub quads: Arc<QuadList>,
+    /// Halo 2: the patches whose shares the CPU asks back, its suns'.
+    pub(crate) watches: Vec<FlareWatch>,
 }
 
 /// Halo 3 and later. `sort`: its place among the transparents, `None` while no
@@ -336,6 +382,8 @@ pub struct FlaresView {
 pub struct PatchyFogView {
     pub constants: Option<PatchyConstants>,
     pub sort: Option<SortKey>,
+    /// Halo 3, ODST: the fog's mesh and its vertices in this view.
+    pub quad: Option<(MeshId, Arc<[u8]>)>,
 }
 
 #[derive(Default)]

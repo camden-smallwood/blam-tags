@@ -21,8 +21,11 @@ pub enum Halo2Slot {
     LightReceivers, Overlay, DecalsLate, Sky, AtmosphericFog,
     /// The game draws patchy fog here when the camera is below its plane, else at `PatchyFog`.
     PatchyFogEarly,
-    FrameCopy, WaterReflection, Water, Weather, Transparents, Particles, Distortion, PatchyFog, LensFlares, HelpersUnder,
-    Resolve, Bloom, SunGlow, ScreenEffects, Gamma, HelpersOver,
+    FrameCopy, WaterReflection, Water, Weather, Transparents, Distortion, PatchyFog, LensFlares, HelpersUnder,
+    Resolve, Bloom,
+    /// The scenario's list: after the bloom, before the suns (Sapien `0xA6AA60`).
+    ScreenEffects,
+    SunGlow, Gamma, HelpersOver,
 }
 
 /// Halo 3 and ODST.
@@ -33,10 +36,7 @@ pub enum Halo3Slot {
     /// read as `ExternTexture::ScopeCamera`. Only there while a visible material asks for it.
     ScopeScreen,
     Ssao, AlbedoCopy,
-    StaticLighting, DecalsLit,
-    /// Halo 3 clears the dither bits under all shadow boxes once, before the first apply.
-    ShadowStencil,
-    Shadows, Lights, WaterRipples, Water,
+    StaticLighting, DecalsLit, Shadows, Lights, WaterRipples, Water,
     /// Before the sky's transparents: opaque particles write depth.
     SolidParticles,
     SkyTransparents, DistortionMap, CamoLight, Transparents, DistortionApply, Shields, LensFlares, HelpersUnder,
@@ -49,7 +49,10 @@ pub enum Halo3Slot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ReachSlot {
     Clear, DepthPrepass, StipplePattern, DepthPrepassFaded, Decorators, Imposters, SinglePass, SinglePassFar,
-    Albedo, AlbedoFaded, OcclusionTests, ObjectAlbedoDecals, DecalsAlbedo, DecalsBump, ShadowMaskClear, Shadows, Ssao,
+    Albedo, AlbedoFaded, OcclusionTests, ObjectAlbedoDecals, DecalsAlbedo, DecalsBump,
+    /// As [`Halo3Slot::ScopeScreen`]: the end of `render_albedo` (Sapien `0x140B72E20`).
+    ScopeScreen,
+    ShadowMaskClear, Shadows, Ssao,
     /// Drawn again: the ambient occlusion stamp and the shadow boxes overwrite the pattern.
     StippleAgain,
     SinglePassMask, OcclusionPoll, SolidParticles, StaticLighting, StaticLightingFaded, DecalsLit,
@@ -74,14 +77,19 @@ pub enum Halo4Slot {
     Clear, StipplePattern, Decorators, Imposters, Albedo, Decals, AlbedoDecals, ShadowMaskClear,
     /// The sun's live shadow round the camera.
     FloatingShadows,
-    Shadows, SelfShadows, DecoratorShadowMask, VolumeFogMap, StaticLighting,
+    Shadows, SelfShadows, DecoratorShadowMask,
+    /// Or the holograms' surface, which a frame has in its place.
+    VolumeFogMap, StaticLighting,
     /// Composite over the lit picture, never merged into it.
     SinglePassComposite,
     ShadowedTransparents, DynamicLights, ShadowedLights,
     /// Every subtracting light of every kind, after all adding ones.
-    LightsSubtract, DecalsLit, UnderwaterCopy, Water, WaterDepth, FogTable, ScreenFog, UnderwaterFog,
-    SkyTransparents, PatchyFog, VolumeFogApply, SolidParticles, CamoCopy, Transparents, CheapParticles, Splashes, Holograms, Camo, Shields,
-    DistortionMap, DistortionApply, LensFlares, HelpersUnder, ScreenEffects, LightShafts, Bloom, Composite, AntiAliasing, HelpersOver,
+    LightsSubtract, DecalsLit, UnderwaterCopy, WaterRipples, Water, WaterDepth, FogTable, ScreenFog, UnderwaterFog,
+    SkyTransparents, PatchyFog, VolumeFogApply, SolidParticles, Transparents, CheapParticles, Splashes,
+    DistortionMap, DistortionApply,
+    /// What the first-person pass draws of the effects (`0x140C71F50`).
+    FirstPersonEffects,
+    LensFlares, HelpersUnder, ScreenEffects, LightShafts, Bloom, Composite, AntiAliasing, HelpersOver,
 }
 
 #[cfg(test)]
@@ -152,13 +160,14 @@ mod tests {
     }
 
     /// Halo 4 Sapien `0x140C70460` draws the lens flares (`0x140C713E3`)
-    /// after the transparents and the distortion apply, before the
-    /// postprocess reads the light.
+    /// after the transparents, the distortion apply and the first-person pass
+    /// (`0x140C71F50`), before the postprocess reads the light.
     #[test]
     fn halo4_flares_come_after_the_transparents_and_before_the_bloom() {
         ascending(&[
             Halo4Slot::Transparents,
             Halo4Slot::DistortionApply,
+            Halo4Slot::FirstPersonEffects,
             Halo4Slot::LensFlares,
             Halo4Slot::LightShafts,
             Halo4Slot::Bloom,
@@ -166,11 +175,18 @@ mod tests {
         ]);
     }
 
-    /// The sun glow is drawn over the bloomed picture, before the gamma;
-    /// Halo CE's after its lens flares.
+    /// Sapien `0x140C70460`: the ripples after the lights, just before the
+    /// water that reads them.
+    #[test]
+    fn halo4_draws_the_ripples_before_the_water() {
+        ascending(&[Halo4Slot::DynamicLights, Halo4Slot::WaterRipples, Halo4Slot::Water, Halo4Slot::WaterDepth]);
+    }
+
+    /// The sun glow is drawn over the bloomed picture and the screen effects,
+    /// before the gamma; Halo CE's after its lens flares.
     #[test]
     fn the_sun_glow_comes_after_the_bloom_and_the_flares() {
-        ascending(&[Halo2Slot::LensFlares, Halo2Slot::Bloom, Halo2Slot::SunGlow, Halo2Slot::Gamma]);
+        ascending(&[Halo2Slot::LensFlares, Halo2Slot::Bloom, Halo2Slot::ScreenEffects, Halo2Slot::SunGlow, Halo2Slot::Gamma]);
         ascending(&[Halo1Slot::Transparents, Halo1Slot::LensFlares, Halo1Slot::SunGlow, Halo1Slot::ScreenEffects]);
     }
 }

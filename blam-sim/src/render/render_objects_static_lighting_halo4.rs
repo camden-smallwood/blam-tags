@@ -79,9 +79,6 @@ pub enum Halo4LightingSource {
     DefaultLighting,
     /// Its root's, in the terms of its own definition.
     Parent,
-    /// An object the scenario names as a sky: never sampled, the cleared
-    /// sample.
-    Sky,
     NamedAirProbe,
     /// `model use airprobe lighting first`, `samples lightprobes only` or a
     /// machine: the air-probe blend.
@@ -127,6 +124,10 @@ pub struct Halo4ObjectLight {
 }
 
 impl Halo4ObjectLight {
+    /// `setup_default_lighting(1)` (Halo 4 Sapien 0x140C4E690, Halo 2
+    /// Anniversary 0x140C4F2B0): the default lobes and a cleared probe of
+    /// confidence 0. A confidence of 1 would close the gate, and the lobes of
+    /// an unsharpened surface would light nothing.
     fn default_lighting(source: Halo4LightingSource) -> Self {
         Self {
             source,
@@ -134,8 +135,8 @@ impl Halo4ObjectLight {
             vmf: DEFAULT_LIGHTING,
             sh: [[0.0; 9]; 3],
             sh_normal: [0.0, 0.0, -1.0],
-            sh_gate: false,
-            confidence: 1.0,
+            sh_gate: true,
+            confidence: 0.0,
             sun: None,
             analytic: None,
             minimum_direct: MINIMUM_DIRECT_UNDER_SHADOW,
@@ -299,7 +300,7 @@ fn sample_toward(from: &Halo4Sample, to: &Halo4Sample, share: f32) -> Option<Hal
 /// The light of an object opened alone: the default lobes, a cleared probe that
 /// counts for nothing and no sun ([`default_sh`]).
 pub(crate) fn studio_light() -> Halo4ObjectLight {
-    Halo4ObjectLight { sh_gate: true, confidence: 0.0, ..Halo4ObjectLight::default_lighting(Halo4LightingSource::DefaultLighting) }
+    Halo4ObjectLight::default_lighting(Halo4LightingSource::DefaultLighting)
 }
 
 /// Read an `aulp` root, postprocessed as the game loads it.
@@ -733,10 +734,6 @@ impl GameLighting for Halo4Lighter {
         let bound = |light: Halo4ObjectLight| Ok(ObjectLight::Halo4(Arc::new(light)));
         if !self.sampling.any_lightmap() {
             return bound(Halo4ObjectLight::default_lighting(Halo4LightingSource::DefaultLighting));
-        }
-        let name = subject.placement.and_then(|placement| placement.name);
-        if name.is_some() && scene.level.scenario.skies.iter().any(|sky| sky.name == name) {
-            return bound(self.light_of(Halo4LightingSource::Sky, Halo4Sample::cleared(subject.center()), &Authored::NONE));
         }
         let (source, sample, unstable_surface) = self.sampled(scene, &subject)?;
         let Some(mut sample) = sample else {
@@ -1273,6 +1270,14 @@ mod tests {
         assert!(light.toward(&light.clone(), 0.5).is_none());
     }
 
+    /// Nothing lit by default loses its lobes to the gate in the last row's `w`.
+    #[test]
+    fn a_level_without_lightmaps_has_the_default_lobes() {
+        let light = Halo4ObjectLight::default_lighting(Halo4LightingSource::DefaultLighting);
+        assert_eq!((light.vmf, light.sh, light.sun), (DEFAULT_LIGHTING, [[0.0; 9]; 3], None));
+        assert_eq!(light.sh_constants()[7], [0.0, 0.0, -1.0, 1.0]);
+    }
+
     /// The game fills a rig nobody set; one number set and the others stay.
     #[test]
     fn a_rig_without_scales_takes_whole_ones() {
@@ -1416,7 +1421,7 @@ mod default_lighting_tests {
             lighter.light_all(&mut states);
             objects
                 .iter()
-                .filter(|(index, object)| object.parent.is_none() && matches!(&states.row(*index).light, ObjectLight::Halo4(light) if light.sample.is_some() && light.source != Halo4LightingSource::Sky))
+                .filter(|(index, object)| object.parent.is_none() && matches!(&states.row(*index).light, ObjectLight::Halo4(light) if light.sample.is_some()))
                 .count()
         };
         let lit = sampled(&loaded.lighter);
@@ -1424,6 +1429,13 @@ mod default_lighting_tests {
         assert!(!objects.objects.is_empty(), "no object placed");
         assert!(skies > 0, "the sky did not place");
         assert!(lit > 0, "every object took the default light: the samples did not reach the objects");
+        // A sky has no light of its own: it draws with the default lobes, which
+        // the game's lighting update leaves it (Sapien 0x140BD6120).
+        let mut states = ObjectStates::new(Arc::clone(objects), &ObjectClips::new(&tags));
+        loaded.lighter.light_all(&mut states);
+        for (index, _) in objects.iter().filter(|(_, object)| matches!(object.origin, ObjectOrigin::Sky { .. })) {
+            assert!(matches!(states.row(index).light, ObjectLight::None));
+        }
         let mut dark = loaded.level.clone();
         for bsp in &mut dark.bsps {
             Arc::make_mut(bsp).lightmap = None;

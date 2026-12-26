@@ -24,7 +24,7 @@ use blam_sim::render::camera_fx_settings::Measured;
 use blam_sim::render::render_view::View;
 use blam_sim::scenario::scenario_zone_sets::BspSelection;
 use blam_sim::tag_files::object_load::ObjectLoadSettings;
-use blam_sim::tag_files::test_kits::kit;
+use blam_sim::tag_files::test_kits::{kit, kit_without};
 use blam_sim::tag_files::{TagKit, Tags};
 use blam_tags::game::GameId;
 use blam_tags::math::floating_point_tools::half_to_f32;
@@ -198,6 +198,20 @@ impl WorldShot {
         })
     }
 
+    /// [`Self::level`] of a kit without the files and folders `missing`, by
+    /// their paths under the kit folder ([`kit_without`]).
+    pub fn level_missing(game: GameId, scenario: &str, missing: &[&str]) -> Option<Self> {
+        Self::loaded_from(game, kit_without(game, missing), (b"scnr", scenario), |_| Vec::new(), |load, _| {
+            load.level(LevelRequest {
+                scenario: scenario.into(),
+                selection: None,
+                creation: CreationOptions::default(),
+                previous: None,
+                options: LoadOptions::default(),
+            })
+        })
+    }
+
     fn loaded(game: GameId, tag: (&[u8; 4], &str), load: impl FnOnce(PreviewLoad, TagKey) -> Result<LoadedPreview, LoadError>) -> Option<Self> {
         Self::loaded_with(game, tag, |_| Vec::new(), load)
     }
@@ -209,9 +223,20 @@ impl WorldShot {
         documents: impl FnOnce(&Tags) -> Vec<(TagKey, TagFile)>,
         load: impl FnOnce(PreviewLoad, TagKey) -> Result<LoadedPreview, LoadError>,
     ) -> Option<Self> {
+        Self::loaded_from(game, kit(game), tag, documents, load)
+    }
+
+    /// `kit`: `None` where the game's kit is not set up.
+    fn loaded_from(
+        game: GameId,
+        kit: Option<TagKit>,
+        tag: (&[u8; 4], &str),
+        documents: impl FnOnce(&Tags) -> Vec<(TagKey, TagFile)>,
+        load: impl FnOnce(PreviewLoad, TagKey) -> Result<LoadedPreview, LoadError>,
+    ) -> Option<Self> {
         static OPENED: AtomicU64 = AtomicU64::new(1);
         let _ = gates::kit_required(game);
-        let Some(kit) = kit(game) else {
+        let Some(kit) = kit else {
             gates::skip(game, "no editing kit");
             return None;
         };
@@ -306,6 +331,22 @@ impl WorldShot {
         let step = self.clock.accept(elapsed, elapsed);
         let moment = WorldMoment { time: self.time(), dt: elapsed as f32, step };
         self.preview.world.step(&moment, &[eye]);
+    }
+
+    /// One step of `sixtieths` / 60 s under `view`. `watched`: as the app steps
+    /// it; else [`RenderWorld::step_unwatched`].
+    #[cfg(test)]
+    pub(crate) fn step_under(&mut self, view: View, sixtieths: u64, watched: bool) {
+        self.steps += sixtieths;
+        self.eye = Some(view);
+        let elapsed = sixtieths as f64 / STEPS_A_SECOND;
+        let step = self.clock.accept(elapsed, elapsed);
+        let moment = WorldMoment { time: self.time(), dt: elapsed as f32, step };
+        if watched {
+            self.preview.world.step(&moment, &[view]);
+        } else {
+            self.preview.world.step_unwatched(&moment, &[view]);
+        }
     }
 
     /// The app steps a world before it draws it for the first time.
@@ -404,7 +445,23 @@ impl WorldShot {
         for round in 0..SETTLE_ROUNDS {
             let frame = view_frame(world, &mut state, &at_app_frame(input, input.app_frame + round), &caps);
             if frame.exposure.settled {
-                return (state, frame);
+                if !frame.waits_for_flares() {
+                    return (state, frame);
+                }
+                // The view opens anew with the counts this frame asks for.
+                let out = SceneTargets::for_frame(gpu, frame.view.size, &frame.stages);
+                let packet = world.packet(Arc::clone(&frame), None, &state);
+                let (stats, counts) = draw_target_until_ready(gpu, &packet, opened(&mut self.caches, gpu), &out, TargetId::FlareCounts);
+                assert!(stats.errors.is_empty(), "counting the flares: {}", stats.errors.join("\n"));
+                let counts = texels(gpu, &counts.expect("the frame counts its flares"));
+                for watch in frame.flare_watches() {
+                    watch.answer.give(counts[watch.patch as usize]);
+                }
+                let mut known = new_view(world);
+                known.exposure = state.exposure.held();
+                known.hold_suns_of(&state);
+                state = known;
+                continue;
             }
             let at = frame.exposure.stops;
             let has_meter = frame.stages.targets.iter().any(|target| target.id == TargetId::Exposure);

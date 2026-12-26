@@ -64,6 +64,8 @@ pub(crate) fn view_xform_inverse(view: &View) -> Option<[f32; 16]> {
     Some(shader_matrix(&mat_mul(&inverse, &pixel)))
 }
 
+/// `matrix` as a kit shader's `mul(v, transpose(m))` reads it: its rows, one
+/// after the other.
 pub(crate) fn shader_matrix(matrix: &Mat4) -> [f32; 16] {
     std::array::from_fn(|i| matrix[i % 4][i / 4])
 }

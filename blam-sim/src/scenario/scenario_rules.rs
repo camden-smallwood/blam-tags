@@ -27,7 +27,7 @@ pub enum LayerRule {
     /// Halo 3, ODST (0x14041BAA0): a resource per kind, and per structure
     /// BSP a layer whose elements are appended.
     ResourcesAndBspLayers,
-    /// Halo 4, H2A (0x1401B2440, 0x1408E2740): child scenarios, pre-order,
+    /// Halo 4, H2A (0x1408E2740, 0x1408E0D00): child scenarios, pre-order,
     /// root first; none wins. Every block is appended, elements past the
     /// block's maximum are left out with a note. A block with a maximum of
     /// one keeps the earlier tag's value; script blocks are not merged; a

@@ -33,9 +33,10 @@ use std::f32::consts::TAU;
 
 use blam_tags::TagLoadError;
 use blam_tags::bitmap::BitmapHeader;
-use blam_tags::math::{RealPoint3d, RealVector3d};
+use blam_tags::math::{RealPlane2d, RealPoint3d, RealVector3d};
 use blam_tags_definitions::runtime::fold;
 
+use crate::math::convex_hulls::clip_polygon;
 use crate::physics::bsp2d::{PROJECTION_AXES, projection_axis};
 use crate::physics::collision_bsp::{CollisionBspModel, CollisionSurface, CollisionTestFlags};
 use crate::physics::collisions::BspCollision;
@@ -526,58 +527,6 @@ pub fn fast_vector_intersects_sphere(a: V3, v: V3, c: V3, r: f32) -> bool {
     -aa - b < 0.0 || b * b - aa * cc >= (aa + b) * (aa + b)
 }
 
-/// `convex_polygon2d_clip_to_plane` (MCC `0x7AE9D0`, epsilon 0): keeps the
-/// side where `n·p − d >= 0`. `(polygon, edge flags, clipped)`; `None` when
-/// the result would pass 12 vertices.
-fn clip_polygon(poly: &[[f32; 2]], flags: u32, n: [f32; 2], d: f32) -> Option<(Vec<[f32; 2]>, u32, bool)> {
-    let side = |p: [f32; 2]| n[0] * p[0] + n[1] * p[1] - d;
-    let mut out: Vec<[f32; 2]> = Vec::with_capacity(MAXIMUM_POLYGON);
-    let mut out_flags = 0u32;
-    let (mut clipped, mut any_in, mut any_out) = (false, false, false);
-    let mut prev = *poly.last()?;
-    let mut prev_in = side(prev) >= 0.0;
-    for (i, &cur) in poly.iter().enumerate() {
-        let dcur = side(cur);
-        let cur_in = dcur >= 0.0;
-        if dcur > 0.0 {
-            any_in = true;
-        } else if dcur < 0.0 {
-            any_out = true;
-        }
-        if cur_in != prev_in {
-            if out.len() == MAXIMUM_POLYGON {
-                return None;
-            }
-            clipped = true;
-            let dd = [prev[0] - cur[0], prev[1] - cur[1]];
-            let den = n[1] * dd[1] + n[0] * dd[0];
-            let t = if den == 0.0 { 0.0 } else { (-(dcur / den)).clamp(0.0, 1.0) };
-            out_flags |= 1 << out.len();
-            out.push([cur[0] + dd[0] * t, cur[1] + dd[1] * t]);
-        }
-        if cur_in {
-            if out.len() == MAXIMUM_POLYGON {
-                return None;
-            }
-            if flags & (1 << i) != 0 {
-                out_flags |= 1 << out.len();
-            }
-            out.push(cur);
-        }
-        prev = cur;
-        prev_in = cur_in;
-    }
-    if !any_in {
-        Some((Vec::new(), 0, clipped))
-    } else if !any_out {
-        Some((poly.to_vec(), flags, clipped))
-    } else if out.len() >= 3 {
-        Some((out, out_flags, clipped))
-    } else {
-        Some((Vec::new(), 0, clipped))
-    }
-}
-
 /// One edge of a surface's ring: the directed segment `b → a` and the
 /// surface across it.
 #[derive(Debug, Clone, Copy)]
@@ -737,7 +686,7 @@ impl Flood<'_> {
             } else {
                 let n = [n[0] / len, n[1] / len];
                 let dist = n[0] * p0[0] + n[1] * p0[1];
-                match clip_polygon(&poly, flags, n, dist) {
+                match clip_polygon(&poly, flags, &RealPlane2d { i: n[0], j: n[1], d: dist }, 0.0, MAXIMUM_POLYGON) {
                     Some((next, next_flags, clipped)) => {
                         poly = next;
                         flags = next_flags;
@@ -1656,23 +1605,6 @@ pub(crate) mod tests {
             let p = perpendicular(v);
             assert!(dot(p, v).abs() < 1e-6 && dot(p, p) > 0.0, "{v:?}");
         }
-    }
-
-    #[test]
-    fn a_quad_clips_to_a_square_surface() {
-        let quad = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
-        // Keep x <= 0.5: n = (-1, 0), d = -0.5.
-        let (out, flags, clipped) = clip_polygon(&quad, 0, [-1.0, 0.0], -0.5).unwrap();
-        assert!(clipped);
-        assert_eq!(out.len(), 4);
-        // The two new vertices lie on x = 0.5 and carry the edge flag.
-        assert_eq!(out.iter().filter(|p| p[0] == 0.5).count(), 2);
-        assert_eq!(flags.count_ones(), 2);
-        // Wholly inside: unchanged and not clipped.
-        let (same, _, clipped) = clip_polygon(&quad, 0, [-1.0, 0.0], -5.0).unwrap();
-        assert!(!clipped && same.len() == 4);
-        // Wholly outside: empty.
-        assert!(clip_polygon(&quad, 0, [-1.0, 0.0], 5.0).unwrap().0.is_empty());
     }
 
     #[test]

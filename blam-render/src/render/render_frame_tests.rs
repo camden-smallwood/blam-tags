@@ -4,7 +4,7 @@
 //! adapter leaves out the tests that draw.
 
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use blam_shade::engine_constants::{ConstantFamily, DRAW_WGSL};
@@ -41,12 +41,12 @@ use crate::harness::device::gpu_for;
 use crate::main::load_pool::LoadPool;
 use crate::rasterizer::rasterizer_dynamic_buffer::BindingWriter;
 use crate::rasterizer::rasterizer_readback::{read_back, read_back_depth};
-use crate::rasterizer::rasterizer_stencil_modes::{OdstStencilMode, stencil_mode, stipple_state};
+use crate::rasterizer::rasterizer_stencil_modes::{OdstStencilMode, pattern_stage, stencil_mode, stipple_state};
 use crate::rasterizer::rasterizer_stipple_odst::STIPPLE;
 use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
 use crate::rasterizer::rasterizer_wgsl::TO_CLIP_WGSL;
 use crate::rasterizer::{BlendKey, CullKey, DEPTH_FORMAT, Gpu, GpuTexture, PassState, SamplerState, SceneTargets, read_back_rgba8};
-use crate::rasterizer::{rasterizer_stipple_halo3, rasterizer_stipple_reach};
+use crate::render_methods::dx9_material::CeCarryState;
 use crate::render_methods::render_method_submit::{
     DrawContext, EntryFacts, EntryName, MaterialEntry, MaterialId, MaterialPasses, MaterialTexture, ObjectRows, Pass, PassRef, PassRows, Sharing, VertexKind,
     ViewVariant, next_revision,
@@ -322,7 +322,7 @@ impl Host {
         let mut encoders = Vec::new();
         let drawn = pane.store.draw(&mut cx, packet, &packet.frame, &out, &mut encoders).unwrap_or_else(|errors| panic!("{errors:?}"));
         if matches!(drawn.0, FrameState::Whole) {
-            assert!(pane.store.submit(self.gpu, &self.pool, encoders).expect("frame submission"));
+            pane.store.submit(self.gpu, &self.pool, encoders).expect("frame submission");
         }
         drawn
     }
@@ -387,7 +387,30 @@ fn passes_of(stages: Vec<StageDesc>) -> Vec<Range<u16>> {
     compiled.nodes.iter().filter_map(stages).collect()
 }
 
-/// A game's stipple pattern is laid bit by bit, all of it in one pass. Whatever
+/// The write mask and the reference of each stage of [`pattern_stages`].
+const PATTERN_WRITES: [(u32, u32); 3] = [(0x07, 0), (0x01, 0x01), (0x02, 0x02)];
+
+/// A stencil pattern in three stages: the low bits cleared, then bit 0 and
+/// bit 1 where `y & 2` and `(x ^ y) & 2` have them.
+static PATTERN_SHADERS: LazyLock<[Arc<ShaderStage>; 3]> = LazyLock::new(|| {
+    ["true", "(q.y & 2u) != 0u", "((q.x ^ q.y) & 2u) != 0u"].map(|kept| {
+        let text = format!(
+            "@fragment fn fs(@builtin(position) p: vec4<f32>) {{ let q = vec2<u32>(p.xy); if !({kept}) {{ discard; }} }}"
+        );
+        ShaderStage::wgsl("test stencil pattern", text, "fs")
+    })
+});
+
+fn pattern_stages() -> Vec<StageDesc> {
+    PATTERN_SHADERS.iter().zip(PATTERN_WRITES).map(|(shader, (write_mask, reference))| pattern_stage(shader.id(), write_mask, reference)).collect()
+}
+
+/// The stencil that [`pattern_stages`] leave at a pixel over `before`.
+fn pattern_after(x: u32, y: u32, before: u32) -> u32 {
+    (before & !0x07) | ((y & 2) >> 1) | ((x ^ y) & 2)
+}
+
+/// A stencil pattern is laid bit by bit, all of it in one pass. Whatever
 /// a pass cannot change on its way ends it.
 #[test]
 fn render_pass_continuation_keeps_attachment_and_state_boundaries() {
@@ -396,12 +419,10 @@ fn render_pass_continuation_keeps_attachment_and_state_boundaries() {
         clear: Some(CLEAR),
         ..StageDesc::clear(StageId::Clear)
     };
-    let reach = rasterizer_stipple_reach::pattern_stages(StageId::StipplePattern);
-    for pattern in [rasterizer_stipple_halo3::pattern_stages(), reach.clone()] {
-        let whole = 1..pattern.len() as u16 + 1;
-        let passes = passes_of(std::iter::once(start()).chain(pattern).collect());
-        assert!(passes.contains(&whole), "{whole:?} in {passes:?}");
-    }
+    let reach = pattern_stages();
+    let whole = 1..reach.len() as u16 + 1;
+    let passes = passes_of(std::iter::once(start()).chain(reach.iter().cloned()).collect());
+    assert!(passes.contains(&whole), "{whole:?} in {passes:?}");
 
     let [first, next, ..] = &reach[..] else { panic!("the pattern has a stage for each bit") };
     let stencil = Some(ClearValues { stencil: Some(0), ..ClearValues::default() });
@@ -424,7 +445,6 @@ fn render_pass_continuation_keeps_attachment_and_state_boundaries() {
 /// passes of their own.
 #[test]
 fn joined_stencil_pass_keeps_each_pattern_bit_and_depth() {
-    use crate::rasterizer::rasterizer_stipple_reach::{pattern_after, pattern_shaders, pattern_stages};
     const BEFORE: u32 = 0xE5;
     const DEPTH: f32 = 0.25;
 
@@ -443,12 +463,12 @@ fn joined_stencil_pass_keeps_each_pattern_bit_and_depth() {
             ..StageDesc::clear(StageId::Clear)
         };
         let mut stages = vec![start];
-        stages.extend(pattern_stages(StageId::StipplePattern));
+        stages.extend(pattern_stages());
         if apart {
             // The same pixels, but not the same scissor.
             stages[2].scissor = Some([0, 0, SIZE[0], SIZE[1]]);
         }
-        let (_, stats) = still(gpu, &mut caches, &world, FrameDesc { stages, shaders: pattern_shaders(), ..FrameDesc::default() }, &out);
+        let (_, stats) = still(gpu, &mut caches, &world, FrameDesc { stages, shaders: PATTERN_SHADERS.to_vec(), ..FrameDesc::default() }, &out);
         let stencil = read_back(gpu, &out.depth.texture, wgpu::TextureAspect::StencilOnly, 0, 0).expect("the stencil reads back");
         (stats.passes, stencil, read_back_depth(gpu, &out.depth))
     };
@@ -771,6 +791,27 @@ fn a_pending_full_screen_pass_with_a_shorter_lut_holds_the_picture() {
 
     host.draw_one(&mut pane, &green);
     assert_eq!(pixel(&pane.picture(gpu), CENTER), bytes(GREEN));
+}
+
+/// Halo CE's water leaves a limit on the detail levels of the first texture
+/// of every draw after it, for good. It belongs to the level: one opened next,
+/// or shown beside it, draws as if the other had never been.
+#[test]
+fn what_halo_ce_leaves_on_its_device_stays_with_the_level() {
+    let Some(gpu) = gpu_for("the state Halo CE carries") else { return };
+    let level = || world(GameId::HaloCe, Vec::new(), Vec::new(), Vec::new());
+    let shown = |world: &RenderWorld| packet(world, 1, frame(world, FrameDesc { stages: vec![cleared(BLACK)], ..FrameDesc::default() }));
+    let (water, dry) = (level(), level());
+    let left = CeCarryState { stage0_max_lod: Some(3), ..CeCarryState::default() };
+    let (mut host, mut pane, mut beside) = (Host::new(gpu, 1), Pane::new(gpu), Pane::new(gpu));
+    let (of_water, of_dry) = (shown(&water), shown(&dry));
+
+    pane.store.start_from(&of_water, left);
+    host.draw(&mut [(&mut pane, &of_water), (&mut beside, &of_dry)]);
+    assert_eq!(pane.store.ce_carry(), left, "the next frame of the level starts from it");
+    assert_eq!(beside.store.ce_carry(), CeCarryState::default(), "the level beside it does not");
+    host.draw_one(&mut pane, &of_dry);
+    assert_eq!(pane.store.ce_carry(), CeCarryState::default(), "nor the next one in the same view");
 }
 
 /// A stage that can never draw is reported and left out, and the rest of the

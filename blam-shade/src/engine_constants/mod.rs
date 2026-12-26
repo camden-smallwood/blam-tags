@@ -41,6 +41,9 @@ pub enum PassScope {
     /// to `Draw`. It has no material either, so the pass fills one block:
     /// everything that is not the view's.
     Screen,
+    /// A particle that is a model of Halo 4's: `mesh_vertices` is the emitter's
+    /// own buffer, so the compression it is stored in goes to `Draw`.
+    ParticleModel,
 }
 
 impl PassScope {
@@ -49,6 +52,7 @@ impl PassScope {
         match (self, row.lifetime) {
             (Self::Screen, BlockLifetime::Material | BlockLifetime::Object) => BlockLifetime::Draw,
             (Self::LightPass, _) if row.constant.is_of_the_light() => BlockLifetime::Draw,
+            (Self::ParticleModel, _) if row.constant.is_of_the_mesh() => BlockLifetime::Draw,
             (_, lifetime) => lifetime,
         }
     }
@@ -80,7 +84,6 @@ pub enum EngineConstant {
     ClipPlane,
     GlobalDepthConstants,
     GlobalCameraForward,
-    SoftDepthToDistance,
 
     // The view.
     Exposure,
@@ -271,6 +274,12 @@ impl EngineConstant {
                 | Self::SimpleLights
                 | Self::MaterialBlendConstant
         )
+    }
+
+    /// Whether the constant unpacks a mesh's own vertices, which
+    /// [`PassScope::ParticleModel`] sets for the buffer it draws.
+    pub fn is_of_the_mesh(self) -> bool {
+        matches!(self, Self::PositionCompressionScale | Self::PositionCompressionOffset | Self::UvCompressionScaleOffset)
     }
 }
 
@@ -469,7 +478,8 @@ pub struct ViewHeader {
     pub view_projection: [[f32; 4]; 4],
     /// xyz: eye in world units; w: the frame's exposure.
     pub eye: [f32; 4],
-    /// x: 0; y, z: target size in pixels; w: time in seconds.
+    /// x: the far plane's distance less the near one's for the Direct3D 9
+    /// games, else 0; y, z: target size in pixels; w: time in seconds.
     pub params: [f32; 4],
 }
 
@@ -581,6 +591,15 @@ mod tests {
         assert_eq!(place(PassScope::Screen, "Position_Compression_Scale"), BlockLifetime::Draw);
         assert_eq!(place(PassScope::Screen, "p_lightmap_compress_constant_0"), BlockLifetime::Draw);
         assert_eq!(place(PassScope::Screen, "g_exposure"), BlockLifetime::View);
+
+        let table = ConstantTable::of(ConstantFamily::Halo4);
+        for name in ["vs_mesh_position_compression_scale", "vs_mesh_position_compression_offset", "vs_mesh_uv_compression_scale_offset"] {
+            let row = table.named(name).unwrap();
+            assert_eq!(PassScope::Surface.lifetime(row), BlockLifetime::Object, "{name}");
+            assert_eq!(PassScope::ParticleModel.lifetime(row), BlockLifetime::Draw, "{name}");
+        }
+        let depth = table.named("psDepthConstants").unwrap();
+        assert_eq!(PassScope::ParticleModel.lifetime(depth), BlockLifetime::View);
     }
 
     #[test]

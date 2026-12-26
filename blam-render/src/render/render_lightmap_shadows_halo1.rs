@@ -1,7 +1,12 @@
-//! Halo CE's projected object shadows (MCC `0x82FDE0`, `0x85CC60`).
+//! Halo CE's projected object shadows (MCC `0x82FDE0`, `0x85CC60`). The map is
+//! blurred once by the kit's `shadow_convolve.psh` behind `convolution.vsh`: the
+//! four diagonal half texels, black outside. A kit without them draws no shadow,
+//! since the receivers read the blurred map.
 
 use std::sync::Arc;
 
+use blam_shade::link_dx9::VERTEX_BANK;
+use blam_shade::uniform_writer::UniformValue;
 use blam_sim::objects::object_attachments_halo1::{HALO1_SHADOW_MAP_SIZE, Halo1ShadowMatrix, halo1_level_of_detail_pixels, halo1_shadow_color_sent};
 use blam_sim::objects::object_states::ObjectLight;
 use blam_sim::render::render_lightmap_shadows::ShadowBox;
@@ -10,25 +15,33 @@ use blam_tags::math::color_math::rgb_brightness_halo1;
 use blam_tags::math::real_math::{Aabb, BoundingSphere, dot, plus_scaled};
 
 use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
+use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_frame_slots::Halo1Slot;
 use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList, StepContext, ViewContext};
 use crate::render::render_instance::DrawableTags;
+use crate::render::render_layer_filter::Layer;
 use crate::render::render_lights_halo1::receivers::{CeReceiverKind, CeReceiverMaterial};
 use crate::render::render_mesh::MeshPart;
 use crate::render::render_scene_patch::EditReport;
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_shadow_pass::{CasterRules, CasterSet, CasterShape, SHADOW_GENERATE, ShadowDraw, ShadowGenerate, ShadowKeys, ShadowMode, ShadowPass, shadow_stages};
-use crate::render::render_stages::{ClearValues, DrawStage, PassFilter, Read, Select, StageDesc, TargetDesc, TargetRef, TargetSet};
+use crate::render::render_stages::{ClearValues, Content, DrawOverrides, DrawStage, PassFilter, Read, Select, StageDesc, TargetDesc, TargetRef, TargetSet};
 use crate::render::render_structure_halo1::{ReceiverGather, ReceiverVolume};
 use crate::render::render_structure_halo1::surfaces::SurfaceGeometry;
-use crate::render::screen_postprocess::ScreenPass;
+use crate::render::screen_postprocess::ScreenQuad;
+use crate::render::screen_postprocess_halo1::{blur_taps, built, convolution_rows, kit_pass, placed};
 use crate::render::views::game_views::{Halo1Game, Halo1View, Halo1ViewState};
-use crate::render_methods::render_method_submit::MaterialEntry;
+use crate::render_methods::render_method_submit::{EntryName, MaterialEntry, MaterialTexture};
 
 const MAP: TargetRef = TargetRef::Frame(TargetId::ShadowMap);
 const BLUR: TargetRef = TargetRef::Frame(TargetId::ShadowMapBlur);
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+const BLUR_FILE: &str = "shaders\\fx\\shadow_convolve.psh";
+const BLUR_ENTRY: &str = "main_T0_P0";
+const BLUR_TAPS: [&str; 4] = ["s0", "s1", "s2", "s3"];
+const BLUR_PASS: EntryName = EntryName("ce shadow blur");
 
 /// A part casts by its material's own [`SHADOW_GENERATE`], `model_shadow.psh`
 /// over its base map (MCC Sapien 0x6828F0): only an object's `shader_model`
@@ -52,7 +65,7 @@ fn casts(material: &MaterialEntry) -> bool {
 pub struct Halo1Shadows {
     walls: Arc<SurfaceGeometry>,
     casters: CasterSet,
-    blur: ScreenPass,
+    blur: ScreenQuad,
 }
 
 impl Halo1Shadows {
@@ -60,9 +73,20 @@ impl Halo1Shadows {
         let Some(walls) = walls else { return Ok(None) };
         let walls = Arc::clone(walls);
         let casters = CasterSet::load(cx, sink, &CeCasterRules, false);
-        let blur = ScreenPass::new("ce shadow blur", 1, 0, BLUR_WGSL);
-        cx.sink.stage(blur.stage());
+        let Some(mut pass) = kit_pass(cx, "convolution.vsh", BLUR_FILE, BLUR_ENTRY)? else { return Ok(None) };
+        let border = SamplerState { address: [wgpu::AddressMode::ClampToBorder; 3], border: Some([0.0; 4]), ..SamplerState::LINEAR_CLAMP };
+        for name in BLUR_TAPS {
+            pass = pass.texture(name, MaterialTexture::frame(MAP, border));
+        }
+        let pass = pass.entry(BLUR_PASS).value(VERTEX_BANK, UniformValue::Rows(&convolution_rows(blur_taps(HALO1_SHADOW_MAP_SIZE))));
+        let Some(pass) = built(cx, pass) else { return Ok(None) };
+        let blur = placed(sink, BLUR_PASS, Layer::Shadows, pass, false);
         Ok(Some(Self { walls, casters, blur }))
+    }
+
+    fn blur_stage(&self, view: &View) -> StageDesc {
+        let targets = TargetSet { color: vec![BLUR], ..TargetSet::default() };
+        StageDesc { content: Content::Overwrite, ..self.blur.draw(StageId::ShadowBlurAcross, view, targets, &[MAP], DrawOverrides::default()) }
     }
 
     pub fn falling(&self, cx: &ViewContext<'_>, keys: &mut ShadowKeys) -> Vec<ShadowDraw> {
@@ -72,7 +96,8 @@ impl Halo1Shadows {
         for (object, row) in states.objects().iter() {
             let state = states.row(object);
             let ObjectLight::Halo1(light) = &state.light else { continue };
-            let (center, radius) = light.sphere;
+            // Where it stands now, not where its light was sampled.
+            let Some(BoundingSphere { center, radius }) = states.lighting_sphere(object) else { continue };
             if !light.casts_shadow || (!state.shown && row.parent.is_none()) || !radius.is_finite() || radius <= 0.0 {
                 continue;
             }
@@ -214,7 +239,7 @@ impl FrameFeature<Halo1Game> for Halo1Shadows {
             map: TargetId::ShadowMap, format: FORMAT,
             generate: ShadowGenerate { entry: SHADOW_GENERATE, state: None, clear: MAP_CLEAR },
             blur: &|draw| {
-                let mut blur = self.blur.draw(StageId::ShadowBlurAcross, &[MAP], BLUR, &[]);
+                let mut blur = self.blur_stage(&draw.view);
                 blur.keep = Some(super::render_lightmap_shadows_halo2::projected_key(cx, draw));
                 vec![blur]
             },
@@ -240,7 +265,7 @@ impl FrameFeature<Halo1Game> for Halo1Shadows {
                 ..DrawStage::default()
             })
         });
-        out.push(Halo1Slot::Shadows, self.blur.draw(StageId::ShadowBlurAcross, &[MAP], BLUR, &[]));
+        out.push(Halo1Slot::Shadows, self.blur_stage(&cx.input.view));
         let material = CeReceiverMaterial { kind: CeReceiverKind::Shadow, spot: false };
         let overrides = material.draw([[0.0; 4]; 5], [1.0; 4], None);
         out.push(Halo1Slot::Shadows, StageDesc {
@@ -273,39 +298,19 @@ const MAP_CLEAR: ClearValues = ClearValues { color: Some([0.0; 4]), depth: None,
 // back cull is the game's counter-clockwise one: the same faces are culled.
 
 impl LayerOutput for Halo1Shadows {
-    fn rebase(&mut self, _at: SceneBase) {}
-}
-
-const BLUR_WGSL: &str = r"
-fn texel(p: vec2<i32>) -> f32 {
-    let size = vec2<i32>(textureDimensions(input0));
-    if (p.x < 0 || p.y < 0 || p.x >= size.x || p.y >= size.y) {
-        return 0.0;
+    fn rebase(&mut self, at: SceneBase) {
+        self.blur.rebase(at);
     }
-    return textureLoad(input0, p, 0).b;
 }
-
-fn tap(p: vec2<i32>, o: vec2<i32>) -> f32 {
-    // The block from p + min(o, 0) to p + max(o, 0).
-    let a = p + min(o, vec2<i32>(0));
-    return (texel(a) + texel(a + vec2<i32>(1, 0)) + texel(a + vec2<i32>(0, 1)) + texel(a + vec2<i32>(1, 1))) * 0.25;
-}
-
-@fragment
-fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
-    let p = vec2<i32>(frag.xy);
-    let t0 = tap(p, vec2<i32>(-1, -1));
-    let t1 = tap(p, vec2<i32>(1, 1));
-    let t2 = tap(p, vec2<i32>(-1, 1));
-    let t3 = tap(p, vec2<i32>(1, -1));
-    let rgb = (t2 + t3) * 0.25 + (t0 + t1) * 0.25;
-    return vec4<f32>(rgb, rgb, rgb, (t0 + t1) * 0.5);
-}
-";
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_kits_blur_has_what_the_pass_sets() {
+        crate::render::screen_postprocess_halo1::assert_kit_pass("convolution.vsh", BLUR_FILE, BLUR_ENTRY, 0, &BLUR_TAPS);
+    }
 
     /// Sapien 0x6828F0 draws a part by its shader's own pass: one whose
     /// material has a [`SHADOW_GENERATE`] casts through it, holes and all, and
@@ -315,15 +320,18 @@ mod tests {
     fn a_part_casts_by_its_own_shadow_pass_alone() {
         use crate::rasterizer::rasterizer_vertex_definitions::position_layout;
         use crate::render::render_mesh::PartKind;
-        use crate::render::render_shadow_pass::solid_caster_pass;
         use crate::render_methods::render_method_submit::{MaterialId, MaterialPasses};
-        use blam_tags::game::GameId;
+        use crate::render_methods::shader_pass::ShaderPass;
+        use blam_shade::stage::ShaderStage;
 
-        let layout = position_layout().id();
+        let pass = || {
+            let text = "@vertex fn caster(@location(0) position: vec3<f32>) -> @builtin(position) vec4<f32> { return vec4<f32>(position, 1.0); }";
+            ShaderPass::wgsl(ShaderStage::wgsl("a caster", text, "caster"), None, &[]).entry(SHADOW_GENERATE).layout(position_layout().id())
+        };
         let entry = |pass: Arc<dyn MaterialPasses>| MaterialEntry { passes: pass, origin: None, wants_scope_camera: false };
-        let own = entry(solid_caster_pass(Some(GameId::HaloCe), layout, false).build().expect("the pass"));
+        let own = entry(pass().build().expect("the pass"));
         let opaque = crate::render_methods::render_method_submit_halo1::OPAQUE;
-        let other = entry(solid_caster_pass(Some(GameId::HaloCe), layout, false).entry(opaque).build().expect("the pass"));
+        let other = entry(pass().entry(opaque).build().expect("the pass"));
         let part = MeshPart::new(0, 3, MaterialId(0));
         let transparent = MeshPart { kind: PartKind::Transparent, ..part.clone() };
         assert_eq!(CeCasterRules.shape(&own, &part, DrawableTags::OBJECT), Some(CasterShape::Cutout));
@@ -353,6 +361,7 @@ mod tests {
         use crate::harness::gates::compare;
         use crate::harness::world_shot::WorldShot;
         use crate::render::render_frame_ids::StageId;
+        use crate::render::render_scene_patch::{EditView, PlacementPose, placement_of};
         use crate::render::render_stages::StageView;
         use crate::render::render_visibility::VisibleSet;
         use crate::render::views::render_view_frame::{ViewFrame, ViewInput};
@@ -385,7 +394,7 @@ mod tests {
             let casters: Vec<([f32; 3], f32)> = {
                 let states = &shot.preview.world.objects;
                 states.objects().iter().filter_map(|(object, _)| match &states.row(object).light {
-                    ObjectLight::Halo1(light) if light.casts_shadow && light.sphere.1 > 0.0 => Some(light.sphere),
+                    ObjectLight::Halo1(light) if light.casts_shadow => states.lighting_sphere(object).map(|sphere| (sphere.center, sphere.radius)).filter(|(_, radius)| *radius > 0.0),
                     _ => None,
                 }).take(8).collect()
             };
@@ -445,8 +454,9 @@ mod tests {
             let casters: Vec<([f32; 3], [f32; 2], [f32; 3])> = {
                 let states = &shot.preview.world.objects;
                 states.objects().iter().filter_map(|(object, row)| match &states.row(object).light {
-                    ObjectLight::Halo1(light) if row.parent.is_none() && light.casts_shadow && light.sphere.1 == 1.1 => {
-                        Some((light.sphere.0, [row.transform[0], row.transform[1]], light.lighting.shadow_vector))
+                    ObjectLight::Halo1(light) if row.parent.is_none() && light.casts_shadow => {
+                        let sphere = states.lighting_sphere(object).filter(|sphere| sphere.radius == 1.1)?;
+                        Some((sphere.center, [row.transform[0], row.transform[1]], light.lighting.shadow_vector))
                     }
                     _ => None,
                 }).collect()
@@ -488,6 +498,67 @@ mod tests {
             // About 0.22; 0.51 with the map upside down.
             let mean = middles.iter().sum::<f32>() / middles.len() as f32;
             assert!(mean < 0.35, "{scenario}: the shadows lie {mean} off their warthogs' lines");
+        }
+
+        /// While the gizmo drags a warthog, every frame throws its shadow from
+        /// where it stands and lights it on by the game's step toward the light
+        /// there; put back, it has the light it had.
+        #[test]
+        fn a_dragged_warthogs_shadow_goes_with_it() {
+            let scenario = r"levels\test\bloodgulch\bloodgulch";
+            let Some(mut shot) = WorldShot::level(GameId::HaloCe, scenario, None) else { return };
+            let states = &shot.preview.world.objects;
+            let (object, slot, from) = states.objects().iter().find_map(|(object, row)| {
+                let ObjectLight::Halo1(light) = &states.row(object).light else { return None };
+                let sphere = states.lighting_sphere(object).filter(|sphere| sphere.radius == 1.1)?;
+                (row.parent.is_none() && light.casts_shadow).then_some((object, placement_of(states.objects(), object)?, sphere.center))
+            }).expect("a warthog casts");
+            let light = states.row(object).light.clone();
+            let mut pose = PlacementPose::of(shot.preview.level.as_ref().expect("a level").scenario.placements.get(slot.at()).expect("its placement"));
+            // Clear of its old map, which is 1.1 to a side.
+            pose.position[0] += 3.0;
+            let back = PlacementPose { position: [pose.position[0] - 3.0, pose.position[1], pose.position[2]], ..pose };
+            let drag = |shot: &mut WorldShot, pose| {
+                let edit = {
+                    let world = &shot.preview.world;
+                    let view = EditView {
+                        assets: Arc::clone(&world.assets),
+                        instances: Arc::clone(&world.instances),
+                        objects: Arc::clone(&world.objects),
+                        level: shot.preview.level.clone(),
+                    };
+                    world.game.editor().expect("a level's editor").moved(&view, &[(slot, pose)])
+                };
+                shot.preview.world.edit(edit).expect("the drag");
+                shot.preview.world.objects.row(object).light.clone()
+            };
+            let first = drag(&mut shot, pose);
+            let mut last = first.clone();
+            for _ in 0..80 {
+                last = drag(&mut shot, pose);
+            }
+            let level = shot.preview.level.clone().expect("a level");
+            let states = Arc::clone(&shot.preview.world.objects);
+            let there = level.lighter.light_one(states.objects(), object, &states.row(object).transform);
+            let of = |light: &ObjectLight| match light {
+                ObjectLight::Halo1(light) => light.lighting.vertex_rows(),
+                _ => panic!("no Halo CE light"),
+            };
+            let apart = |a: &ObjectLight, b: &ObjectLight| {
+                of(a).iter().flatten().zip(of(b).iter().flatten()).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max)
+            };
+            assert!(apart(&light, &there) > 0.001, "control: the light is another there");
+            assert!(apart(&light, &first) > 0.0 && apart(&light, &first) < 0.05, "one step in the first frame");
+            assert!(apart(&last, &there) < 0.001, "the light of its new place: {}", apart(&last, &there));
+            let looking = input(&shot, [from[0] + 3.0, from[1], from[2] + 6.0], 0.0, -1.55);
+            let frame = shot.frame(&looking);
+            let draws = &frame.game.halo1().expect("a Halo CE frame").shadows.draws;
+            let draw = draws.iter().find(|draw| draw.object == Some(object)).expect("the dragged warthog casts");
+            for (axis, by) in [3.0, 0.0, 0.0].into_iter().enumerate() {
+                let off = draw.view.position[axis] - from[axis] - by;
+                assert!(off.abs() < 1e-3, "axis {axis}: the shadow is thrown {off} from the warthog");
+            }
+            assert_eq!(of(&drag(&mut shot, back)), of(&light), "put back, it has the light it had");
         }
 
         /// The game shadows only the objects its walk renders: from a10's

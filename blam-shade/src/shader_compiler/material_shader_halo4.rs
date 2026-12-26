@@ -95,7 +95,7 @@ pub static H4_DEFINES: std::sync::LazyLock<Vec<(&'static str, &'static str)>> =
 pub(crate) fn effect_stage(shader: &str, entry: StageEntry, extra: &[(String, String)]) -> StageRecipe {
     let mut defines: Vec<(String, String)> = H4_DEFINES.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect();
     defines.extend_from_slice(extra);
-    StageRecipe { text: StageText::Effect(shader.to_owned()), defines, entry, integer_inputs: &[] }
+    StageRecipe { text: StageText::Effect(shader.to_owned()), defines, entry, integer_inputs: &[], instance_vertices: None }
 }
 
 /// A technique's pass on `vertex`. `from`: another technique's vertex stage,
@@ -133,6 +133,12 @@ pub(crate) fn vertex_pass(vertex: VertexType) -> &'static str {
         VertexType::InstanceImposter => "structure_instance_imposter",
         VertexType::ObjectImposter => "object_imposter",
         VertexType::Water => "water",
+        VertexType::Particle => "particle",
+        VertexType::ParticleModel => "particle_model",
+        VertexType::LightVolume => "light_volume",
+        VertexType::Beam => "beam",
+        VertexType::Contrail => "contrail",
+        VertexType::Transparent => "transparent",
     }
 }
 
@@ -179,6 +185,11 @@ pub(crate) fn pixel_entry<'a>(program: &'a Program, name: &str, pass: Option<&st
         Some(shader) => Entry::Function(&shader.function, &shader.arguments),
         None => Entry::NoStage,
     }
+}
+
+pub(crate) fn compute_entry<'a>(program: &'a Program, name: &str) -> Entry<'a> {
+    let shader = technique(program, name).and_then(|found| stage_function(found, |_| true, "cs"));
+    shader.map_or(Entry::Missing, |shader| Entry::Function(&shader.function, &shader.arguments))
 }
 
 #[cfg(test)]
@@ -253,6 +264,13 @@ mod tests {
         assert_eq!(found(&pixel_entry(&program, "2", None, None)), "screen_ps", "under our own triangle");
         assert_eq!(found(&pixel_entry(&program, "none", None, None)), "missing");
         assert_eq!(*technique_names(&program), ["albedo", "shadow_generate", "2"].map(Box::<str>::from));
+    }
+
+    #[test]
+    fn a_compute_function_is_found_in_whatever_pass_has_it() {
+        let program = effect(&[("", &[("tiny_position", &[("cs", "update_cs")])]), ("_default", &[("world", &[("vs", "world_vs")])])]);
+        assert_eq!(found(&compute_entry(&program, "0")), "update_cs");
+        assert_eq!(found(&compute_entry(&program, "_default")), "missing");
     }
 
     /// The effect shaders' `BLEND_MODE_<mode>` defines are the engine enum's

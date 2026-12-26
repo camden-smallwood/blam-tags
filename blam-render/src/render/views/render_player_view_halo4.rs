@@ -46,7 +46,7 @@ use crate::decorators::decorator_layer::DecoratorLayer;
 use crate::decorators::decorators_halo4::H4DecoratorPass;
 use crate::effects::decals::DecalLayer;
 use crate::effects::decals_halo4::H4DecalRules;
-use crate::effects::effect_feed::{EffectLayer, effect_pvs_row};
+use crate::effects::effect_feed::EffectLayer;
 use crate::effects::effect_scenery::EffectFeatures;
 use crate::main::preview_load::{LoadCx, LoadError};
 use crate::rasterizer::rasterizer_render_targets::DEPTH_CLEAR;
@@ -82,8 +82,8 @@ use crate::render::render_scene_patch::{EditReport, LevelEditor, WorldEditor};
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_shields::{Halo4ShieldRules, ShieldLayer};
 use crate::render::render_stages::{
-    ClearValues, DrawOrder, DrawStage, FrameDesc, HdrFormat, PassFilter, Read, Select, StageDesc, StageKind, StageView, StippleDraw, StippleMode,
-    TargetDesc, TargetRef, TargetSet,
+    ClearValues, DrawOrder, DrawStage, FrameDesc, HdrFormat, PassFilter, Read, Select, SortedGroup, StageDesc, StageKind, StageView, StippleDraw,
+    StippleMode, TargetDesc, TargetRef, TargetSet,
 };
 use crate::render::render_structure::StructureLayer;
 use crate::render::render_transparents::{TRANSPARENT_ENTRY, transparents_stage};
@@ -262,7 +262,9 @@ impl Halo4Frame {
 
         // These name rows of other layers, so they come after the merge.
         let shields = match &objects {
-            Some(objects) => Some(SceneSink::over(scene, |sink| ShieldLayer::build(cx, sink, &Halo4ShieldRules, objects))?),
+            Some(objects) => Some(SceneSink::over(scene, |sink| {
+                ShieldLayer::build_with_imposters(cx, sink, &Halo4ShieldRules, objects, object_imposters.as_ref())
+            })?),
             None => None,
         };
         let sun_shadows = SceneSink::over(scene, |sink| H4SunShadows::load(cx, sink))?;
@@ -330,8 +332,7 @@ impl Halo4Frame {
         list.push_some(Some(Layer::Objects), holograms);
         list.push_some(Some(Layer::Objects), shields);
         list.push_some(Some(Layer::Objects), antennas);
-        if let Some(EffectFeatures { particles, trails, cheap, distortion, native_particles, native_trails }) = effects {
-            list.push_some(Some(Layer::Particles), particles);
+        if let Some(EffectFeatures { trails, cheap, distortion, native_particles, native_trails, .. }) = effects {
             list.push_some(Some(Layer::Particles), trails);
             list.push_some(Some(Layer::Particles), native_particles);
             list.push_some(Some(Layer::Particles), native_trails);
@@ -405,8 +406,11 @@ impl Halo4Frame {
             // Blended sky and world materials sample the table through a view
             // extern, whether or not the screen apply draws: the table is
             // theirs too, as in Reach's frame.
-            for stage in stages.iter_mut().filter(|stage| matches!(stage.id, StageId::SkyTransparents | StageId::Transparents)) {
-                stage.reads.push((TargetRef::Frame(TargetId::FogTable), Read::Sample));
+            for stage in stages.iter_mut().filter(|stage| matches!(stage.id, StageId::SkyTransparents | StageId::Transparents | StageId::DistortionAccumulate)) {
+                let table = TargetRef::Frame(TargetId::FogTable);
+                if !stage.reads.iter().any(|(read, _)| *read == table) {
+                    stage.reads.push((table, Read::Sample));
+                }
             }
         } else {
             targets.retain(|target| target.id != TargetId::FogTable);
@@ -493,7 +497,7 @@ impl GameFrame for Halo4Frame {
                 // `effect_update` marks an effect unseen when its location's
                 // cluster is not in the camera cluster's stored row (Halo 4
                 // Sapien 0x140653B2D, Halo 2 Anniversary 0x140651A0D).
-                view.effect_pvs = effect_pvs_row(&level.level.portals, visible.start, cx.input.all_clusters);
+                view.effect_pvs = cx.world.assets.visibility.as_ref().and_then(|level| level.effect_pvs_row(visible.start, cx.input.all_clusters));
                 let start = || level.level.start.as_ref().and_then(|start| level.level.cluster_at(start.position));
                 camera_row = self.camera_effects_row(visible.start.or_else(start));
                 let rules = Differences::of(self.game).exposure;
@@ -878,9 +882,21 @@ impl Transparents {
     }
 }
 
+/// Puts `group` into the list that [`Transparents`] made, as `add_element` does
+/// with what is no part (Halo 4 Sapien `0x140C77330`, Halo 2 Anniversary
+/// `0x140C759A0`). Without the list, under water, nothing draws the queue.
+pub(crate) fn queue_transparent(group: SortedGroup, out: &mut StageList<Halo4Game>) {
+    let list = out.find_mut(|stage| {
+        stage.id == StageId::Transparents && matches!(&stage.kind, StageKind::Draw(draw) if draw.select.tags != DrawableTags::default())
+    });
+    if let Some(StageDesc { kind: StageKind::Draw(draw), .. }) = list {
+        draw.sorted_groups = draw.sorted_groups.iter().cloned().chain([group]).collect();
+    }
+}
+
 impl FrameFeature<Halo4Game> for Transparents {
     fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo4Game>) {
-        let under_water = self.game == GameId::Halo2Amp && cx.game.halo4().is_some_and(|view| view.underwater.is_some());
+        let under_water = self.game == GameId::Halo2Amp && cx.game.halo4().is_some_and(|view| view.water.underwater.is_some());
         self.push(instance_fades(cx), cx.input.layers.shown(Layer::Transparents), !under_water, out);
     }
 
@@ -1116,6 +1132,26 @@ mod tests {
 
     fn stage(stages: &[StageDesc], id: StageId) -> &StageDesc {
         stages.iter().find(|stage| stage.id == id).expect("the stage is in the frame")
+    }
+
+    /// A second element joins the first, and an effect's own stage takes none.
+    #[test]
+    fn a_queued_element_joins_the_sorted_list_and_goes_with_it() {
+        let group = |id| SortedGroup { center: [0.0; 3], offset: 0.0, stages: vec![StageDesc::clear(id)] };
+        for (sorted, ids) in [(true, vec![StageId::Hologram, StageId::Shield]), (false, Vec::new())] {
+            let mut list = StageList::new();
+            list.push(Halo4Slot::Transparents, transparents_stage(StageId::Transparents, lit_targets(), TRANSPARENT_ENTRY));
+            Transparents { game: GameId::Halo2Amp }.push(None, true, sorted, &mut list);
+            queue_transparent(group(StageId::Hologram), &mut list);
+            queue_transparent(group(StageId::Shield), &mut list);
+            let stages = list.finish();
+            let queued: Vec<StageId> = stages
+                .iter()
+                .filter(|stage| stage.id == StageId::Transparents)
+                .flat_map(|stage| draw(stage).sorted_groups.iter().flat_map(|group| &group.stages).map(|stage| stage.id))
+                .collect();
+            assert_eq!(queued, ids);
+        }
     }
 
     #[test]

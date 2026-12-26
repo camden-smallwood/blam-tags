@@ -5,6 +5,7 @@ pub mod dx9_material;
 pub mod engine_rows;
 pub mod gen3_entries;
 pub mod gen3_material;
+pub(crate) mod hook_shader;
 pub mod material_build;
 pub mod material_pass_rules;
 pub mod material_refresh;

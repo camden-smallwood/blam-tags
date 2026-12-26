@@ -2,12 +2,16 @@
 //! The depth pass counts faces in stencil bit 6. A read-only overlap draw
 //! substitutes the scene depth for a hidden back face, then a second draw
 //! clears just bit 6, since the sampled depth/stencil attachment is read-only.
+//! The game clears it in the overlap draw itself, so that second draw is no
+//! shader of a game: it is a triangle without a pixel shader.
 
 use std::{ops::Range, sync::Arc};
 
 use blam_shade::interface::TextureKind;
 use blam_shade::shader_library::VertexType;
-use blam_shade::shader_library::engine_shaders::{HALO4_VOLUME_FOG, HALO4_VOLUME_FOG_SHADOW_GENERATE};
+use blam_shade::shader_library::engine_shaders::{
+    EngineShaderId, HALO4_BLUR_11_HORIZONTAL, HALO4_DOWNSAMPLE_4X4_BLOCK, HALO4_KERNEL_5, HALO4_VOLUME_FOG, HALO4_VOLUME_FOG_SHADOW_GENERATE,
+};
 use blam_shade::stage::ShaderStage;
 use blam_shade::uniform_writer::UniformValue;
 use blam_sim::camera::camera_rules::CameraRules;
@@ -20,8 +24,7 @@ use blam_tags::math::real_math::{Aabb, BoundingSphere, SphereTest, dot, sphere_t
 use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
 use crate::rasterizer::rasterizer_dynamic_buffer::BindingWriter;
 use crate::rasterizer::rasterizer_states::{BlendKey, CompareKey, CullKey, StencilKey};
-use crate::rasterizer::rasterizer_vertex_definitions::screen_quad_layout;
-use crate::rasterizer::rasterizer_wgsl::BILINEAR_WGSL;
+use crate::rasterizer::rasterizer_wgsl::SCREEN_TRIANGLE_WGSL;
 use crate::rasterizer::{PassState, SamplerState};
 use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_frame_slots::Halo4Slot;
@@ -36,8 +39,8 @@ use crate::render::render_transparents::TRANSPARENT_ENTRY;
 use crate::render::render_visibility::VisibleSet;
 use crate::render::views::game_views::{Halo4Game, Halo4View, Halo4ViewState};
 use crate::render_methods::gen3_entries::{VOLUME_FOG_DEPTH, VOLUME_FOG_STENCIL};
-use crate::render_methods::material_build::request_ahead;
-use crate::render_methods::render_method_submit::{DrawContext, EntryFacts, EntryName, MaterialEntry, MaterialId, MaterialPasses, MaterialTexture, PassRef, VertexKind};
+use crate::render_methods::material_build::{MaterialBuild, request_ahead};
+use crate::render_methods::render_method_submit::{DrawContext, EntryFacts, EntryName, MaterialEntry, MaterialPasses, MaterialTexture, PassRef, VertexKind};
 use crate::render_methods::shader_pass::ShaderPass;
 use crate::sky_atm::atmosphere_fog_halo4::{engine_texture, fog_layout, screen_material, screen_row, screen_stage};
 
@@ -127,14 +130,28 @@ impl H4VolumeFog {
             return Ok(None);
         }
 
+        match Self::of_parts(cx, sink, parts.into()) {
+            Err(LoadError::Failed(why)) => {
+                cx.note(format!("the volume fog is left out: {why}"));
+                Ok(None)
+            }
+            fog => fog.map(Some),
+        }
+    }
+
+    fn of_parts(cx: &LoadCx<'_>, sink: &mut SceneSink, parts: Arc<[VolumePart]>) -> Result<Self, LoadError> {
         let build = cx.materials()?;
+        let blurs = [
+            blur_pass(build, HALO4_DOWNSAMPLE_4X4_BLOCK, DOWNSAMPLE, FULL)?,
+            blur_pass(build, HALO4_BLUR_11_HORIZONTAL, BLUR_ACROSS, SMALL)?,
+            blur_pass(build, HALO4_KERNEL_5, BLUR_DOWN, SCRATCH)?,
+        ];
         let depth = engine_texture(build, HALO4_VOLUME_FOG_SHADOW_GENERATE, 0, &["depth_sampler", "depth_samplerTexture", "depth_sampler_texture"])?;
         let fix = ShaderPass::engine(build, HALO4_VOLUME_FOG_SHADOW_GENERATE, 0).map_err(LoadError::Failed)?
             .entry(FIX).layout(fog_layout().id()).state(fix_state())
             .texture(depth, MaterialTexture::frame(TargetRef::Depth, SamplerState::point_clamp()));
         let fix = screen_material(sink, fix)?;
         let fix = screen_row(sink, &[fix], true, Layer::Fog);
-        let parts: Arc<[VolumePart]> = parts.into();
 
         // The technique's screen vertex is needed: it carries the nearest
         // part's projected depth, used to test the apply.
@@ -169,30 +186,30 @@ impl H4VolumeFog {
         row.tags = DrawableTags::PATCHY_FOG.union(DrawableTags::SKY);
         sink.scene.meshes[(row.mesh.0 - sink.base.mesh) as usize].desc.parts[0].kind = PartKind::Transparent;
 
-        let reset = ShaderPass::wgsl(
-            ShaderStage::wgsl("volume fog screen vertex", SCREEN_VERTEX, "vs_main"),
-            Some(ShaderStage::wgsl("volume fog stencil reset", "@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(0.0); }", "fs_main")),
-            &[],
-        ).entry(RESET).layout(screen_quad_layout().id()).state(reset_state());
-        let materials = [
-            screen_material(sink, reset)?,
-            blur_material(sink, DOWNSAMPLE, FULL, DOWNSAMPLE_TAPS)?,
-            blur_material(sink, BLUR_ACROSS, SMALL, ACROSS_TAPS)?,
-            blur_material(sink, BLUR_DOWN, SCRATCH, DOWN_TAPS)?,
-        ];
-        let reset_and_blur = screen_row(sink, &materials, false, Layer::Fog);
-        Ok(Some(Self { parts, fix, reset_and_blur }))
+        let triangle = ShaderStage::wgsl("volume fog stencil reset", SCREEN_TRIANGLE_WGSL, "vs_screen");
+        let reset = ShaderPass::wgsl(triangle, None, &[]).entry(RESET).layout(fog_layout().id()).state(reset_state());
+        let mut materials = vec![screen_material(sink, reset)?];
+        for blur in blurs {
+            materials.push(screen_material(sink, blur)?);
+        }
+        let reset_and_blur = screen_row(sink, &materials, true, Layer::Fog);
+        Ok(Self { parts, fix, reset_and_blur })
     }
 
     fn draw_parts(&self, view: &View, parts: impl IntoIterator<Item = (u32, [u32; 4])>, warm: bool, out: &mut StageList<Halo4Game>) {
         let volume_targets = TargetSet { color: vec![FULL], depth: Some(TargetRef::Depth), inputs: Vec::new() };
         let reset = |scissor| StageDesc {
-            targets: volume_targets.clone(),
+            targets: TargetSet { depth: Some(TargetRef::Depth), ..Default::default() },
             scissor,
             ..screen_stage(StageId::VolumeFogClear, view, self.reset_and_blur, RESET, Vec::new())
         };
         let slot = Halo4Slot::VolumeFogMap;
-        out.push(slot, StageDesc { clear: Some(ClearValues { color: Some([0.0; 4]), ..Default::default() }), ..reset(None) });
+        out.push(slot, StageDesc {
+            targets: TargetSet { color: vec![FULL], ..Default::default() },
+            clear: Some(ClearValues { color: Some([0.0; 4]), ..Default::default() }),
+            ..StageDesc::clear(StageId::VolumeFogClear)
+        });
+        out.push(slot, reset(None));
         let near = CameraRules::HALO4.near;
         for (index, scissor) in parts {
             let Some(part) = self.parts.get(index as usize) else { continue };
@@ -215,12 +232,14 @@ impl H4VolumeFog {
             });
             out.push(slot, reset(Some(scissor)));
         }
-        for (entry, from, to) in [(DOWNSAMPLE, FULL, SMALL), (BLUR_ACROSS, SMALL, SCRATCH), (BLUR_DOWN, SCRATCH, SMALL)] {
+        // Copy 39 (`0x1408BEB30`), then `gaussian_blur_fixed` (`0x1408BF650`).
+        let small = TargetSize::Divided(4).at(view.size);
+        for (entry, from, size, to) in [(DOWNSAMPLE, FULL, view.size, SMALL), (BLUR_ACROSS, SMALL, small, SCRATCH), (BLUR_DOWN, SCRATCH, small, SMALL)] {
             out.push(slot, StageDesc {
                 targets: TargetSet { color: vec![to], ..Default::default() },
                 reads: vec![(from, Read::Material)],
                 content: Content::Overwrite,
-                ..screen_stage(StageId::VolumeFogBlur, view, self.reset_and_blur, entry, Vec::new())
+                ..screen_stage(StageId::VolumeFogBlur, view, self.reset_and_blur, entry, blur_values(entry, size))
             });
         }
     }
@@ -414,63 +433,78 @@ fn apply_state() -> PassState {
     }
 }
 
-const SCREEN_VERTEX: &str = r"
-@vertex fn vs_main(@location(0) pos: vec2<f32>) -> @builtin(position) vec4<f32> {
-    return vec4<f32>(pos, 0.0, 1.0);
-}";
+/// `gaussian_blur_fixed`'s five taps down the picture (`0x141B79260`): two
+/// offsets in texels and a weight.
+const KERNEL: [[f32; 4]; 5] = [
+    [0.5, -4.1, 10.0 / 512.0, 0.0],
+    [0.5, -2.3, 120.0 / 512.0, 0.0],
+    [0.5, -0.5, 252.0 / 512.0, 0.0],
+    [0.5, 1.3, 120.0 / 512.0, 0.0],
+    [0.5, 3.1, 10.0 / 512.0, 0.0],
+];
 
-// Halo 4 0x1408B5310: copy 39 then gaussian_blur_fixed(58, 59, 1, 1).
-const DOWNSAMPLE_TAPS: &str = r"
-    return 0.25 * (bilinear(image, uv + vec2<f32>(-1.0, -1.0) * t)
-        + bilinear(image, uv + vec2<f32>(1.0, -1.0) * t)
-        + bilinear(image, uv + vec2<f32>(-1.0, 1.0) * t)
-        + bilinear(image, uv + vec2<f32>(1.0, 1.0) * t));";
-const ACROSS_TAPS: &str = r"
-    return (10.0 * bilinear(image, uv + vec2<f32>(-4.6, 0.5) * t)
-        + 120.0 * bilinear(image, uv + vec2<f32>(-2.8, 0.5) * t)
-        + 252.0 * bilinear(image, uv + vec2<f32>(-0.5, 0.5) * t)
-        + 120.0 * bilinear(image, uv + vec2<f32>(0.8, 0.5) * t)
-        + 10.0 * bilinear(image, uv + vec2<f32>(2.6, 0.5) * t)) / 512.0;";
-const DOWN_TAPS: &str = r"
-    return (10.0 * bilinear(image, uv + vec2<f32>(0.5, -4.1) * t)
-        + 120.0 * bilinear(image, uv + vec2<f32>(0.5, -2.3) * t)
-        + 252.0 * bilinear(image, uv + vec2<f32>(0.5, -0.5) * t)
-        + 120.0 * bilinear(image, uv + vec2<f32>(0.5, 1.3) * t)
-        + 10.0 * bilinear(image, uv + vec2<f32>(0.5, 3.1) * t)) / 512.0;";
+const BLUR_SOURCES: [&str; 6] = [
+    "ps_source_sampler", "ps_source_samplerTexture", "ps_source_sampler_texture",
+    "source_sampler", "source_samplerTexture", "source_sampler_texture",
+];
 
-fn blur_material(sink: &mut SceneSink, entry: EntryName, source: TargetRef, taps: &str) -> Result<MaterialId, LoadError> {
-    let fragment = format!(r"
-@group(1) @binding(0) var image: texture_2d<f32>;
-struct Params {{ size: vec4<f32> }}
-@group(3) @binding(3) var<uniform> params: Params;
-{BILINEAR_WGSL}
-@fragment fn fs_main(@builtin(position) pixel: vec4<f32>) -> @location(0) vec4<f32> {{
-    let uv = pixel.xy / params.size.xy;
-    let t = 1.0 / vec2<f32>(textureDimensions(image));
-    {taps}
-}}");
-    let pass = ShaderPass::wgsl(
-        ShaderStage::wgsl("volume fog screen vertex", SCREEN_VERTEX, "vs_main"),
-        Some(ShaderStage::wgsl(entry.0, Arc::<str>::from(fragment), "fs_main")),
-        &[TextureKind::D2],
-    ).entry(entry).layout(screen_quad_layout().id())
+fn blur_pass(build: &MaterialBuild<'_>, shader: EngineShaderId, entry: EntryName, source: TargetRef) -> Result<ShaderPass, LoadError> {
+    let binding = engine_texture(build, shader, 0, &BLUR_SOURCES)?;
+    Ok(ShaderPass::engine(build, shader, 0).map_err(LoadError::Failed)?
+        .entry(entry).layout(fog_layout().id())
         .state(PassState {
             depth_write: false, cull: CullKey::NONE,
             write_mask: [wgpu::ColorWrites::ALL.bits() as u8; 4],
             ..PassState::default()
         })
-        .texture("image", MaterialTexture::frame(source, SamplerState::point_clamp()))
-        .draw_values(&["params"], Arc::new(|draw, slots| {
-            let [w, h] = TargetSize::Divided(4).at(draw.view.size);
-            slots.set(0, UniformValue::Rows(&[[w as f32, h as f32, 0.0, 0.0]]));
-        }));
-    screen_material(sink, pass)
+        .texture(binding, MaterialTexture::frame(source, SamplerState::bilinear_clamp())))
+}
+
+/// What the shader of `entry` reads beside its source, which is `size` large.
+fn blur_values(entry: EntryName, size: [u32; 2]) -> Vec<(Option<u32>, &'static str, OverrideValue)> {
+    let [w, h] = size.map(|side| side.max(1) as f32);
+    let mut values = vec![(None, "ps_pixel_size", OverrideValue::Vec4([w.recip(), h.recip(), w, h]))];
+    if entry == BLUR_ACROSS {
+        values.push((None, "vs_texture_size", OverrideValue::Vec4([w, h, w.recip(), h.recip()])));
+    } else if entry == BLUR_DOWN {
+        values.push((None, "ps_kernel", OverrideValue::Rows(Arc::from(KERNEL))));
+        values.push((None, "ps_scale", OverrideValue::Vec4([1.0; 4])));
+    }
+    values
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render_methods::shader_pass::named_texture;
+    use blam_shade::shader_library::{PassRequest, ShaderLibrary, ShaderLibraryConfig};
     use blam_sim::camera::flying_camera::FlyingCamera;
+    use blam_sim::render_methods::shader_files::TagShaderFiles;
+    use blam_sim::tag_files::test_kits;
+    use blam_tags::game::GameId;
+
+    /// Both kits' blur shaders hold a source and every name the stages set.
+    #[test]
+    fn the_kits_blurs_name_what_the_stages_set() {
+        let shaders = ShaderLibrary::new(ShaderLibraryConfig::default());
+        for game in [GameId::Halo4, GameId::Halo2Amp] {
+            let Some(kit) = test_kits::kit(game) else { continue };
+            let tags = kit.tags();
+            let session = shaders.session(TagShaderFiles::new(&tags));
+            for (shader, entry) in [(HALO4_DOWNSAMPLE_4X4_BLOCK, DOWNSAMPLE), (HALO4_BLUR_11_HORIZONTAL, BLUR_ACROSS), (HALO4_KERNEL_5, BLUR_DOWN)] {
+                let pass = session.pass(&PassRequest::Engine { shader, case: 0 }).unwrap_or_else(|fault| panic!("{game:?} {entry:?}: {fault:?}"));
+                assert!(BLUR_SOURCES.iter().any(|name| named_texture(&pass.interface, name).is_some()), "{game:?} {entry:?}");
+                for (_, name, _) in blur_values(entry, [640, 360]) {
+                    assert!(pass.interface.members().any(|(_, member)| member.name == name), "{game:?} {entry:?}: {name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_kernel_keeps_the_fogs_sum() {
+        assert_eq!(KERNEL.iter().map(|tap| tap[2]).sum::<f32>(), 1.0);
+    }
 
     #[test]
     fn volume_depth_uses_both_camera_planes() {

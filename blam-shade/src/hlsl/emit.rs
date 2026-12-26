@@ -10,8 +10,8 @@
 //! - a uniform goes to the block of its lifetime, which the family's
 //!   [`ConstantTable`] knows by name; no block holds an array of scalars or
 //!   2-vectors, or a `bool`;
-//! - textures and samplers are apart, one sampler a texture unless a pass has
-//!   more than 16; `StructuredBuffer` and `ByteAddressBuffer` are storage
+//! - textures and samplers are apart, one sampler a sampled texture unless a
+//!   pass has more than 16; `StructuredBuffer` and `ByteAddressBuffer` are storage
 //!   buffers;
 //! - every attribute and varying has a fixed location, by semantic;
 //! - what naga needs beyond GLSL: `invariant gl_Position`, a `return` on every
@@ -25,15 +25,19 @@
 //! is not enough, [`TranslateOptions::turned_dfdy`] the pixel stage's side.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+use super::atomics::{Atomic, barrier_marker};
+use super::early_returns::{EarlyReturns, early_returns, statics_written};
+use super::known_indices::known_indices;
 use super::parse::{
-    Direction, Expression, Function, Interpolation, Program, Scalar, Statement, TextureKind, Type, Variable,
+    Direction, Expression, Function, Interpolation, Program, Scalar, Statement, TextureKind, Type, Variable, array_of, global_constant,
+    whole_constant,
 };
 use super::pre::number_value;
-use super::wgpu_layout::{BlockMember, Layout, WgpuBindings, attribute_location, varying_location};
+use super::wgpu_layout::{BlockMember, Layout, STENCIL_TEXTURE, WgpuBindings, attribute_location, varying_location};
 use crate::engine_constants::{ConstantFamily, ConstantRow, ConstantTable, EngineConstant, PassScope};
 use crate::interface::{self as shader_interface, Attribute, BlockLifetime, ValueType, Varying, WgpuInterface};
 
@@ -41,6 +45,7 @@ use crate::interface::{self as shader_interface, Attribute, BlockLifetime, Value
 pub enum Stage {
     Vertex,
     Pixel,
+    Compute,
 }
 
 /// A shader input or output the caller must wire up, by semantic.
@@ -72,6 +77,12 @@ pub struct Translated {
     /// [`PassScope::Screen`] stage none is: its pass sets all of its values.
     pub unknown: Vec<String>,
 }
+
+/// Stands in a pixel function that samples after an early return some lanes of
+/// a quad take, and that had to be written as its source has it, before its
+/// name and the reason. The derivatives of that sample are undefined outside
+/// Direct3D.
+pub const KEPT_RETURN: &str = "// early return kept in ";
 
 /// The part of a translation the library needs for linking and diagnostics.
 /// The standalone interface's bindings and public emitter metadata are not
@@ -170,6 +181,12 @@ vec3 hlsl_f16tof32(uvec3 h) { return vec3(hlsl_f16tof32(h.x), hlsl_f16tof32(h.y)
 vec4 hlsl_f16tof32(uvec4 h) { return vec4(hlsl_f16tof32(h.xy), hlsl_f16tof32(h.zw)); }
 ";
 
+const F32TOF16_HELPERS: &str = "uint hlsl_f32tof16(float v) { return packHalf2x16(vec2(v, 0.0)) & 0xFFFFu; }
+uvec2 hlsl_f32tof16(vec2 v) { return uvec2(hlsl_f32tof16(v.x), hlsl_f32tof16(v.y)); }
+uvec3 hlsl_f32tof16(vec3 v) { return uvec3(hlsl_f32tof16(v.x), hlsl_f32tof16(v.y), hlsl_f32tof16(v.z)); }
+uvec4 hlsl_f32tof16(vec4 v) { return uvec4(hlsl_f32tof16(v.xy), hlsl_f32tof16(v.zw)); }
+";
+
 /// naga's GLSL front end truncates a 2D array's layer where Direct3D rounds
 /// it to the nearest.
 const LAYER_HELPER: &str = "vec3 hlsl_layer(vec3 c) { return vec3(c.xy, max(floor(c.z + 0.5), 0.0)); }\n";
@@ -199,6 +216,9 @@ vec4 hlsl_flipped_screen_fetch(in texture2D image_texture, ivec2 texel, int leve
 }
 "#;
 
+/// A coordinate from DX11's screen to storage ([`ScreenCoordinates::FlippedScreen`]).
+const FLIPPED_HELPER: &str = "vec2 hlsl_flipped(vec2 uv) { return vec2(uv.x, 1.0 - uv.y); }\n";
+
 const DX11_SCREEN_ATAN2_HELPER: &str = r#"
 float hlsl_dx11_screen_atan2(float x, float storage_y) {
     return atan(x, -storage_y);
@@ -227,6 +247,16 @@ vec4 hlsl_loaded(in texture2D image_texture, vec2 uv) {
 }
 "#;
 
+/// `pow(x, n)` for a constant whole `n` from 2 on, with `y` as `x * x`.
+///
+/// Direct3D's compiler writes such a power as multiplications, which have a
+/// value for an `x` below zero; WGSL's and GLSL's `pow` have none. The kits'
+/// compiled shaders show how far it goes: 4 and 8 are products
+/// (`chud_meter_gradient`, Reach's `hud_camera_nightvision`), 16 is
+/// `exp2(16 * log2(x))` (`chud_meter_single_color`).
+pub(crate) const WHOLE_POWERS: [&str; 7] = ["y", "y * x", "y * y", "y * y * x", "y * y * y", "y * y * y * x", "(y * y) * (y * y)"];
+pub(crate) const LAST_WHOLE_POWER: usize = WHOLE_POWERS.len() + 1;
+
 /// A call in the emitted stage, excluding longer names such as `f0_hlsl_fmod`.
 fn calls_helper(body: &str, call: &str) -> bool {
     body.match_indices(call).any(|(at, _)| {
@@ -248,11 +278,14 @@ struct Code {
     ty: Type,
     /// An array of arrays, stored flat: the base and this value's offset.
     flat: Option<(String, String)>,
+    /// A local's value where its declaration gives a whole number. HLSL takes
+    /// it for a length only from a constant, so nothing else writes it then.
+    whole: Option<i64>,
 }
 
 impl Code {
     fn new(text: impl Into<String>, ty: Type) -> Self {
-        Self { text: text.into(), ty, flat: None }
+        Self { text: text.into(), ty, flat: None, whole: None }
     }
 }
 
@@ -260,7 +293,7 @@ impl Code {
 /// block holding one at its own level. An `if` or a loop does not count,
 /// as naga's GLSL front end's culling does not count them, but for an `if`
 /// that is written as the one side it always takes.
-fn terminates(statement: &Statement) -> bool {
+pub(super) fn terminates(statement: &Statement) -> bool {
     match statement {
         Statement::Return(_) | Statement::Discard | Statement::Break | Statement::Continue => true,
         Statement::Block(statements) => statements.iter().any(terminates),
@@ -275,7 +308,7 @@ fn terminates(statement: &Statement) -> bool {
 
 /// What `condition` always is, from its literals alone: the kits' macros leave
 /// `if (false)`, `if (true && x)` and `if (4 > 2)` behind.
-fn known_truth(condition: &Expression) -> Option<bool> {
+pub(super) fn known_truth(condition: &Expression) -> Option<bool> {
     match condition {
         Expression::Number(text) => number_value(text).map(|value| value != 0),
         Expression::Name(name) => match &**name {
@@ -369,6 +402,7 @@ fn sampler_type(kind: TextureKind) -> &'static str {
         TextureKind::FlatArray => "sampler2DArray",
         TextureKind::Volume => "sampler3D",
         TextureKind::Cube => "samplerCube",
+        TextureKind::Stencil => "usampler2D",
         TextureKind::Bytes => "usamplerBuffer",
     }
 }
@@ -460,6 +494,17 @@ fn float_text(text: &str) -> String {
     if text.bytes().all(|byte| byte.is_ascii_digit()) { format!("{text}.0") } else { text.to_owned() }
 }
 
+/// What a call gives a function that is then written apart for it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+struct Given {
+    /// The parameters that get [`ScreenCoordinates::FlippedImage`]'s texture:
+    /// that texture alone is turned.
+    images: Vec<usize>,
+    /// The parameters that get a constant `int2`, with it: a texel offset has
+    /// to be a constant where it is used.
+    offsets: Vec<(usize, String)>,
+}
+
 fn number_code(text: &str) -> Code {
     let hexadecimal = text.starts_with("0x") || text.starts_with("0X");
     let is_float = !hexadecimal && text.contains(['.', 'e', 'E', 'f', 'F', 'h', 'H']);
@@ -478,12 +523,14 @@ struct Emitter<'a> {
     stage: Stage,
     /// Vertex input semantics fed as integers ([`TranslateOptions::integer_inputs`]).
     integer_inputs: &'a [&'a str],
+    /// [`TranslateOptions::instance_vertices`].
+    instance_vertices: Option<u32>,
     scopes: Vec<HashMap<Arc<str>, Code>>,
-    functions: HashMap<usize, String>,
+    functions: HashMap<(usize, Given), String>,
     function_text: Vec<String>,
     /// Functions being written, which HLSL forbids reaching again.
     open: HashSet<usize>,
-    /// The `StructuredBuffer`s whose loader is written.
+    /// The functions written that load from a buffer or store to one.
     loaders: HashSet<String>,
     structs: Vec<Arc<str>>,
     struct_text: Vec<String>,
@@ -501,6 +548,16 @@ struct Emitter<'a> {
     /// The function being written's dead locals ([`dead_locals`]), which are
     /// left out.
     dead: HashSet<Arc<str>>,
+    /// What every lane of the function being written keeps when it returns
+    /// early ([`EarlyReturns::RunOn`]): each place, and its copy.
+    run_on: Option<Vec<(String, String)>>,
+    /// The texture parameters of the function being written that are
+    /// [`ScreenCoordinates::FlippedImage`]'s.
+    images: Vec<String>,
+    /// How many `if`s are open around the statement being written.
+    nested: usize,
+    /// Indices that are one number wherever they are read ([`known_indices`]).
+    known: HashMap<*const Expression, usize>,
     /// [`TranslateOptions::lod_bias`], for a pixel stage.
     lod_bias: bool,
     screen: ScreenCoordinates<'a>,
@@ -556,12 +613,31 @@ struct WgpuState {
     /// The texture values (by GLSL text) a sampling, load or size call
     /// reads, directly or through a parameter the callee reads.
     sampled: HashSet<String>,
+    /// Those a call reads through a sampler. One that is only loaded binds
+    /// none, as in fxc's output.
+    through_sampler: HashSet<String>,
     /// Per function (by index), whether each parameter is passed: a
     /// texture parameter its body never reads is dropped.
     kept: HashMap<usize, Vec<bool>>,
     buffers: Vec<String>,
+    /// Those of `buffers` something is stored to.
+    written: BTreeSet<String>,
     attributes: Vec<Attribute>,
     varyings: Vec<Varying>,
+}
+
+/// A place in an element of a structured buffer.
+struct Stored {
+    /// What the buffer is declared as.
+    buffer: String,
+    /// The element's number.
+    at: String,
+    /// The words of an element.
+    stride: usize,
+    ty: Type,
+    /// The words of the place within the element, in the order of `ty`'s
+    /// components.
+    words: Vec<usize>,
 }
 
 /// What a translation takes beyond the program, entry and stage. The
@@ -577,6 +653,9 @@ pub struct TranslateOptions<'a> {
     /// its bits intact, where every other arrives as a float. A packed
     /// `uint` past 24 bits is not a float.
     pub integer_inputs: &'a [&'a str],
+    /// In a vertex stage: the instances are drawn as one index list, `n`'s
+    /// vertices from `n` times this on. Both ids come from the vertex index.
+    pub instance_vertices: Option<u32>,
     /// In a pixel stage: the samplers' LOD bias (Direct3D 11's `MipLODBias`,
     /// which wgpu samplers lack). Each texture gets a float `<name>_lod_bias`
     /// in the `Material` block, carried with it into functions, and every
@@ -605,6 +684,7 @@ impl Default for TranslateOptions<'_> {
         Self {
             arguments: &[],
             integer_inputs: &[],
+            instance_vertices: None,
             lod_bias: false,
             constants: ConstantFamily::Plain,
             scope: PassScope::Surface,
@@ -640,6 +720,16 @@ pub enum ScreenCoordinates<'a> {
     /// depth's `Gather` taps back to storage, after applying their DX11
     /// offsets.
     FlippedHalfResolution { source: &'a str, depth: &'a str },
+    /// Pixel stage. The whole stage works in DX11 window coordinates:
+    /// `SV_Position`, over a target of the size of the texture `size_of`, and
+    /// `TEXCOORD0`. A sample turns its coordinate back to storage, wherever it
+    /// is. For a stage that makes a coordinate of its pixel's position. A read
+    /// that takes more than a coordinate and a level is refused.
+    FlippedScreen { size_of: &'a str },
+    /// Pixel stage. The entry works in storage UVs and lays the bitmap `image`
+    /// over the screen, whose first row is the picture's top one: `Sample`
+    /// turns that texture's coordinate, whatever the source made of it.
+    FlippedImage { image: &'a str },
     /// Pixel stage. The entry walks in storage UVs, but its `atan2(x, y)`
     /// computes an angle for a bitmap in DX11 screen space. Negate its second
     /// operand.
@@ -654,7 +744,8 @@ pub fn translate(
     options: &TranslateOptions<'_>,
 ) -> Result<Translated, String> {
     let (mut emitter, index) = emitter_for(program, entry, stage, options)?;
-    let name = emitter.function(index).map_err(|error| format!("{entry}: {error}"))?;
+    emitter.known = known_indices(program, &program.functions[index]);
+    let name = emitter.function(index, Given::default()).map_err(|error| format!("{entry}: {error}"))?;
     let (attributes, main) = emitter.main_function(&program.functions[index], &name, options.arguments)?;
     emitter.global_lines.sort_by_key(|(at, _)| *at);
     emitter.global_inits.sort_by_key(|(at, _)| *at);
@@ -689,14 +780,23 @@ pub fn translate(
     for (enabled, call, definitions) in [
         (true, "hlsl_fmod(", FMOD_HELPERS),
         (true, "hlsl_f16tof32(", F16TOF32_HELPERS),
+        (true, "hlsl_f32tof16(", F32TOF16_HELPERS),
         (true, "hlsl_layer(", LAYER_HELPER),
         (stage == Stage::Pixel, "hlsl_clip(", CLIP_HELPERS),
         (stage == Stage::Pixel, "hlsl_loaded(", LOADED_HELPER),
         (stage == Stage::Pixel, "hlsl_flipped_screen_fetch(", FLIPPED_SCREEN_FETCH_HELPER),
+        (stage == Stage::Pixel, "hlsl_flipped(", FLIPPED_HELPER),
         (stage == Stage::Pixel, "hlsl_dx11_screen_atan2(", DX11_SCREEN_ATAN2_HELPER),
     ] {
         if enabled && calls_helper(&source[helpers_at..], call) {
             helpers.push_str(definitions);
+        }
+    }
+    for (power, product) in (2..).zip(WHOLE_POWERS) {
+        if calls_helper(&source[helpers_at..], &format!("hlsl_pow{power}(")) {
+            for ty in ["float", "vec2", "vec3", "vec4"] {
+                let _ = writeln!(helpers, "{ty} hlsl_pow{power}({ty} x) {{ {ty} y = x * x; return {product}; }}");
+            }
         }
     }
     source.insert_str(helpers_at, &helpers);
@@ -713,7 +813,7 @@ pub fn reflect(
     options: &TranslateOptions<'_>,
 ) -> Result<Translated, String> {
     let (mut emitter, index) = emitter_for(program, entry, stage, options)?;
-    let name = emitter.function(index).map_err(|error| format!("{entry}: {error}"))?;
+    let name = emitter.function(index, Given::default()).map_err(|error| format!("{entry}: {error}"))?;
     let (attributes, main) = emitter.main_function(&program.functions[index], &name, options.arguments)?;
     let bindings = emitter.bindings(&main)?;
     emitter.finished(String::new(), attributes, bindings)
@@ -726,7 +826,7 @@ fn emitter_for<'a>(
     stage: Stage,
     options: &TranslateOptions<'a>,
 ) -> Result<(Emitter<'a>, usize), String> {
-    let TranslateOptions { arguments: _, integer_inputs, lod_bias, constants, scope, screen, turned_dfdy, loaded } = *options;
+    let TranslateOptions { arguments: _, integer_inputs, instance_vertices, lod_bias, constants, scope, screen, turned_dfdy, loaded } = *options;
     let index = program
         .functions
         .iter()
@@ -735,12 +835,16 @@ fn emitter_for<'a>(
     let of_this_stage = match screen {
         ScreenCoordinates::Native => true,
         ScreenCoordinates::SourceRows => stage == Stage::Vertex,
-        ScreenCoordinates::FlippedHalfResolution { .. } | ScreenCoordinates::FlippedAtan2Y => stage == Stage::Pixel,
+        ScreenCoordinates::FlippedHalfResolution { .. }
+        | ScreenCoordinates::FlippedScreen { .. }
+        | ScreenCoordinates::FlippedImage { .. }
+        | ScreenCoordinates::FlippedAtan2Y => stage == Stage::Pixel,
     };
     let emitter = Emitter {
         program,
         stage,
         integer_inputs,
+        instance_vertices,
         scopes: Vec::new(),
         functions: HashMap::new(),
         function_text: Vec::new(),
@@ -758,6 +862,10 @@ fn emitter_for<'a>(
         temporaries: 0,
         returns: Type::Void,
         dead: HashSet::new(),
+        run_on: None,
+        images: Vec::new(),
+        nested: 0,
+        known: HashMap::new(),
         lod_bias: lod_bias && stage == Stage::Pixel,
         screen: if of_this_stage { screen } else { ScreenCoordinates::Native },
         turned_dfdy: turned_dfdy && stage == Stage::Pixel,
@@ -979,19 +1087,24 @@ fn refuse_array_interface(ty: &Type, semantic: &str) -> Result<(), String> {
 fn size_axes(kind: TextureKind) -> usize {
     match kind {
         TextureKind::Line | TextureKind::Bytes => 1,
-        TextureKind::Flat | TextureKind::Cube => 2,
+        TextureKind::Flat | TextureKind::Cube | TextureKind::Stencil => 2,
         TextureKind::FlatArray | TextureKind::Volume => 3,
     }
 }
 
 /// The integer texel offset a sample of `kind` takes, or `None` where GLSL
 /// allows none (a cube).
+/// Whether `text` is an `ivec2` of two numbers.
+fn is_constant_offset(text: &str) -> bool {
+    text.strip_prefix("ivec2(").is_some_and(|rest| rest.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'-' | b'+' | b',' | b' ' | b'(' | b')')))
+}
+
 fn texel_offset_type(kind: TextureKind) -> Option<Type> {
     match kind {
         TextureKind::Line => Some(Type::Scalar(Scalar::Int)),
         TextureKind::Flat | TextureKind::FlatArray => Some(Type::Vector(Scalar::Int, 2)),
         TextureKind::Volume => Some(Type::Vector(Scalar::Int, 3)),
-        TextureKind::Cube | TextureKind::Bytes => None,
+        TextureKind::Cube | TextureKind::Stencil | TextureKind::Bytes => None,
     }
 }
 
@@ -999,7 +1112,7 @@ fn texel_offset_type(kind: TextureKind) -> Option<Type> {
 fn gradient_type(kind: TextureKind) -> Type {
     match kind {
         TextureKind::Line | TextureKind::Bytes => Type::Scalar(Scalar::Float),
-        TextureKind::Flat | TextureKind::FlatArray => Type::Vector(Scalar::Float, 2),
+        TextureKind::Flat | TextureKind::FlatArray | TextureKind::Stencil => Type::Vector(Scalar::Float, 2),
         TextureKind::Volume | TextureKind::Cube => Type::Vector(Scalar::Float, 3),
     }
 }
@@ -1018,52 +1131,22 @@ impl<'a> Emitter<'a> {
         Ok(Translated { source, uniforms: self.uniforms, textures: self.textures, attributes, interface, bindings, unknown: self.unknown })
     }
 
-    fn resolved(&mut self, variable: &Variable) -> Result<Type, String> {
-        let mut ty = variable.ty.clone();
-        for dimension in variable.dimensions.iter().rev() {
-            let length = dimension.as_ref().map(|dimension| self.constant(dimension)).transpose()?;
-            let length = length
-                .map(|length| usize::try_from(length).map_err(|_| format!("array length {length} is negative")))
-                .transpose()?;
-            ty = Type::Array(Box::new(ty), length);
-        }
-        Ok(ty)
+    fn resolved(&self, variable: &Variable) -> Result<Type, String> {
+        array_of(variable.ty.clone(), &variable.dimensions, &|name| global_constant(&self.program.globals, name))
     }
 
-    /// An array length or other value known at compile time.
-    fn constant(&mut self, expression: &Expression) -> Result<i64, String> {
-        match expression {
-            Expression::Number(text) => {
-                number_value(text).ok_or_else(|| format!("{text} is not a whole number"))
-            }
-            Expression::Name(name) => {
-                let global = self.program.globals.iter().rev().find(|global| global.name == *name);
-                let init = global.and_then(|global| global.init.clone());
-                let init = init.ok_or_else(|| format!("{name} is not constant"))?;
-                self.constant(&init)
-            }
-            Expression::Cast(_, value) => self.constant(value),
-            Expression::Unary(mark, value) if &**mark == "-" => {
-                self.constant(value)?.checked_neg().ok_or_else(|| "a constant overflows".to_owned())
-            }
-            Expression::Binary(mark, left, right) => {
-                let (left, right) = (self.constant(left)?, self.constant(right)?);
-                // Kit source can hold any constant: an overflow is an error,
-                // never a panic or a silently wrapped length.
-                let overflow = || "a constant overflows".to_owned();
-                match &**mark {
-                    "+" => left.checked_add(right).ok_or_else(overflow),
-                    "-" => left.checked_sub(right).ok_or_else(overflow),
-                    "*" => left.checked_mul(right).ok_or_else(overflow),
-                    "/" => left.checked_div(right).ok_or_else(|| "divides by zero".to_owned()),
-                    "<<" => u32::try_from(right)
-                        .ok()
-                        .and_then(|shift| left.checked_shl(shift))
-                        .ok_or_else(overflow),
-                    _ => Err(format!("{mark} in a constant")),
-                }
-            }
-            _ => Err("not a constant".to_owned()),
+    /// The type of a local, whose lengths may name the function's own
+    /// constants: Halo 4's `cui_directional_blur` has a `const static int
+    /// sample_count` for its `normal_dist[sample_count]`.
+    fn resolved_local(&self, variable: &Variable) -> Result<Type, String> {
+        array_of(variable.ty.clone(), &variable.dimensions, &|name| self.constant_named(name))
+    }
+
+    /// The whole number that `name` is where the emitter stands.
+    fn constant_named(&self, name: &str) -> Result<i64, String> {
+        match self.scopes.iter().rev().find_map(|scope| scope.get(name)) {
+            Some(local) => local.whole.ok_or_else(|| format!("{name} is not constant")),
+            None => global_constant(&self.program.globals, name),
         }
     }
 
@@ -1168,6 +1251,13 @@ impl<'a> Emitter<'a> {
                 Some(Expression::List(items)) => matches!(items.get(1), Some(Expression::Name(item)) if glsl_safe_name(item) == texture),
                 _ => false,
             })
+    }
+
+    /// Whether `texture` is [`ScreenCoordinates::FlippedImage`]'s, also as a
+    /// parameter of the function that is being written.
+    fn is_flipped_image(&self, texture: &str) -> bool {
+        matches!(self.screen, ScreenCoordinates::FlippedImage { image } if self.is_texture(image, texture))
+            || self.images.iter().any(|image| image == texture)
     }
 
     /// Whether the program may write the global `name`.
@@ -1330,9 +1420,9 @@ impl<'a> Emitter<'a> {
         let of_material = (known.is_none() && self.constants.is_material_parameter(name))
             || name.strip_suffix("_lod_bias").is_some_and(|texture| self.wgpu.samplers_of.contains_key(texture));
         match self.scope {
-            PassScope::Surface | PassScope::LightPass if of_material => packed(BlockLifetime::Material),
+            PassScope::Surface | PassScope::LightPass | PassScope::ParticleModel if of_material => packed(BlockLifetime::Material),
             PassScope::Screen => packed(BlockLifetime::Draw),
-            PassScope::Surface | PassScope::LightPass => {
+            PassScope::Surface | PassScope::LightPass | PassScope::ParticleModel => {
                 // A DX9 shader's registers are its pass's to explain.
                 if self.constants.family != ConstantFamily::Dx9 && !name.starts_with("baboon_") {
                     self.unknown.push(name.to_owned());
@@ -1611,8 +1701,12 @@ impl<'a> Emitter<'a> {
         // Only what something reads: fxc strips the rest (`function_text_of`).
         for (name, kind) in self.wgpu.textures.iter().filter(|(name, _)| self.wgpu.sampled.contains(name)) {
             bindings.textures.push((name.clone(), wgpu_texture_kind(*kind)?, texture_type(*kind)));
+            if self.wgpu.through_sampler.contains(name) {
+                bindings.sampled.insert(name.clone());
+            }
         }
         bindings.buffers.clone_from(&self.wgpu.buffers);
+        bindings.written.clone_from(&self.wgpu.written);
         Ok(bindings)
     }
 
@@ -1649,10 +1743,11 @@ impl<'a> Emitter<'a> {
     }
 
     /// The texture `text` as a sampling call takes it: paired with its sampler.
-    fn sampled(&self, text: &str, kind: TextureKind) -> Result<String, String> {
+    fn sampled(&mut self, text: &str, kind: TextureKind) -> Result<String, String> {
         if self.is_loaded(text) {
             return Err(format!("{text} is read with four loads and has no other sample"));
         }
+        self.wgpu.through_sampler.insert(text.to_owned());
         Ok(format!("{}({text}, {})", sampler_type(kind), self.sampler_of(text)?))
     }
 
@@ -1764,6 +1859,14 @@ impl<'a> Emitter<'a> {
                 } else {
                     let mut flat = Vec::new();
                     self.flatten(items, &mut flat)?;
+                    // `float w[16] = { a, b, c, d }` of four `float4`.
+                    if matches!(**element, Type::Scalar(_) | Type::Vector(..)) {
+                        let mut scalars = Vec::with_capacity(length);
+                        for code in flat {
+                            self.split_into_scalars(code, &mut scalars)?;
+                        }
+                        flat = scalars;
+                    }
                     let each = component_count(element).max(1);
                     for chunk in flat.chunks(each) {
                         let inner: Vec<_> = chunk.iter().map(|code| code.text.clone()).collect();
@@ -1973,14 +2076,12 @@ impl<'a> Emitter<'a> {
             }
             // HLSL's `(S)t` between structs: t's scalars in order fill S
             // member by member (Reach's `(s_atmosphere_constants)k_vs_LUT_constants`).
-            // Neither side may be a texture-sampler pair.
+            // What t has beyond S is left out (Halo 4's
+            // `(s_skinned_vertex)vertex` of a blendshaped vertex). Neither
+            // side may be a texture-sampler pair.
             (Type::Named(from), Type::Named(target)) if pair_kind(from).is_none() && pair_kind(target).is_none() => {
-                let from = from.clone();
                 let mut scalars = self.flattened_scalars(&value)?.into_iter();
                 let text = self.init_from_scalars(to, &mut scalars)?;
-                if scalars.next().is_some() {
-                    return Err(format!("casting {from:?} to {to:?}: the source has more scalars"));
-                }
                 done(text)
             }
             (from, _) => Err(format!("cannot convert {from:?} to {to:?}: {}", value.text)),
@@ -2045,8 +2146,11 @@ impl<'a> Emitter<'a> {
         Ok(best.map(|(_, index)| index))
     }
 
-    fn function(&mut self, index: usize) -> Result<String, String> {
-        if let Some(name) = self.functions.get(&index) {
+    /// The name of the function `index`, written if it was not yet. One that is
+    /// `given` something is written apart for it.
+    fn function(&mut self, index: usize, given: Given) -> Result<String, String> {
+        let version = (index, given);
+        if let Some(name) = self.functions.get(&version) {
             return Ok(name.clone());
         }
         if !self.open.insert(index) {
@@ -2054,14 +2158,25 @@ impl<'a> Emitter<'a> {
         }
         let program = self.program;
         let function: &Function = &program.functions[index];
-        let name = format!("f{index}_{}", function.name);
+        let given = &version.1;
+        let turned: String = given.images.iter().map(|at| format!("_turned{at}")).collect();
+        let versions = self.functions.keys().filter(|(known, _)| *known == index).count();
+        let offset = if given.offsets.is_empty() { String::new() } else { format!("_offset{versions}") };
+        let name = format!("f{index}_{}{turned}{offset}", function.name);
+        let images = given.images.iter().map(|&at| format!("l_{}", function.parameters[at].variable.name)).collect();
+        let saved_images = std::mem::replace(&mut self.images, images);
         // A function is written whole between another's statements.
         let saved_scopes = std::mem::take(&mut self.scopes);
         let saved_before = std::mem::take(&mut self.before);
         let saved_after = std::mem::take(&mut self.after);
         let saved_returns = std::mem::replace(&mut self.returns, function.returns.clone());
         let saved_dead = std::mem::replace(&mut self.dead, dead_locals(program, function));
-        let written = self.function_text_of(function, &name, index);
+        let saved_run_on = self.run_on.take();
+        let saved_nested = std::mem::take(&mut self.nested);
+        let written = self.function_text_of(function, &name, index, &version.1.offsets);
+        self.images = saved_images;
+        self.run_on = saved_run_on;
+        self.nested = saved_nested;
         self.dead = saved_dead;
         self.scopes = saved_scopes;
         self.before = saved_before;
@@ -2070,7 +2185,7 @@ impl<'a> Emitter<'a> {
         self.open.remove(&index);
         let text = written.map_err(|error| format!("{}: {error}", function.name))?;
         self.function_text.push(text);
-        self.functions.insert(index, name.clone());
+        self.functions.insert(version, name.clone());
         Ok(name)
     }
 
@@ -2080,15 +2195,20 @@ impl<'a> Emitter<'a> {
     /// every material's `detail_bump` to `calc_bumpmap`, which reads it only
     /// while fewer than four materials are active (`terrain_new_fx`,
     /// `DETAIL_BUMP_ENABLED`).
-    fn function_text_of(&mut self, function: &Function, name: &str, index: usize) -> Result<String, String> {
+    fn function_text_of(&mut self, function: &Function, name: &str, index: usize, offsets: &[(usize, String)]) -> Result<String, String> {
         self.use_type(&function.returns)?;
         let mut scope = HashMap::new();
         // Each parameter's declaration, and for a texture its name.
         let mut parameters: Vec<(String, Option<String>)> = Vec::new();
         let mut positions = Vec::new();
-        for parameter in &function.parameters {
+        for (at, parameter) in function.parameters.iter().enumerate() {
             let ty = self.resolved(&parameter.variable)?;
             self.use_type(&ty)?;
+            if let Some((_, offset)) = offsets.iter().find(|(known, _)| *known == at) {
+                scope.insert(parameter.variable.name.clone(), Code::new(offset.clone(), ty));
+                positions.push(None);
+                continue;
+            }
             if ty == Type::Sampler {
                 scope.insert(parameter.variable.name.clone(), Code::new("", Type::Sampler));
                 positions.push(None);
@@ -2125,13 +2245,20 @@ impl<'a> Emitter<'a> {
         }
         self.scopes.push(scope);
         let mut body = String::new();
+        self.begin_running_on(function, &mut body)?;
         self.statements(&function.body, &mut body)?;
+        let ended = function.body.iter().any(terminates);
+        if self.run_on.is_some() && !ended {
+            self.end_running_on(None, &mut body);
+            if function.returns != Type::Void {
+                body.push_str("return hlsl_value;\n");
+            }
         // naga refuses a function that can reach its end without a value.
-        if function.returns != Type::Void && !function.body.iter().any(terminates) {
+        } else if function.returns != Type::Void && !ended {
             let returns = function.returns.clone();
             match self.zero(&returns) {
                 Ok(zero) => { let _ = writeln!(body, "return {zero};"); }
-                Err(_) => { let _ = writeln!(body, "{} hlsl_ret; return hlsl_ret;", glsl_base(&returns)); }
+                Err(_) => { let _ = writeln!(body, "{}; return hlsl_ret;", declaration(&returns, "hlsl_ret")); }
             }
         }
         self.scopes.pop();
@@ -2143,12 +2270,106 @@ impl<'a> Emitter<'a> {
             parameters.iter().zip(&kept).filter(|(_, kept)| **kept).map(|((text, _), _)| text.as_str()).collect();
         let by_parameter = positions.iter().map(|position| position.is_none_or(|at| kept[at])).collect();
         self.wgpu.kept.insert(index, by_parameter);
-        Ok(format!("{} {name}({}) {{\n{body}}}\n", glsl_base(&function.returns), declared.join(", ")))
+        // An array's length stands with its type, not after the name.
+        let returns = format!("{}{}", glsl_base(&function.returns), array_suffix(&function.returns));
+        Ok(format!("{returns} {name}({}) {{\n{body}}}\n", declared.join(", ")))
+    }
+
+    /// Opens a function whose lanes all have to run to its end
+    /// ([`EarlyReturns`]): whether this one has returned, with what value, and
+    /// what it had written to where a caller sees it.
+    fn begin_running_on(&mut self, function: &Function, text: &mut String) -> Result<(), String> {
+        if self.stage != Stage::Pixel {
+            return Ok(());
+        }
+        let program = self.program;
+        let assigned = self.assigned.get_or_insert_with(|| assigned_names(program));
+        match early_returns(program, function, assigned) {
+            EarlyReturns::Harmless => return Ok(()),
+            EarlyReturns::Kept(why) => {
+                let _ = writeln!(text, "{KEPT_RETURN}{}: {why}", function.name);
+                return Ok(());
+            }
+            EarlyReturns::RunOn => {}
+        }
+        text.push_str("bool hlsl_returned = false;\n");
+        if function.returns != Type::Void {
+            let _ = writeln!(text, "{};", declaration(&function.returns, "hlsl_value"));
+        }
+        let mut places = Vec::new();
+        for parameter in function.parameters.iter().filter(|parameter| parameter.direction != Direction::In) {
+            places.push(Code::new(format!("l_{}", parameter.variable.name), self.resolved(&parameter.variable)?));
+        }
+        for global in statics_written(program, function) {
+            places.push(self.global(global)?);
+        }
+        let mut kept = Vec::with_capacity(places.len());
+        for (at, place) in places.into_iter().enumerate() {
+            let copy = format!("hlsl_kept{at}");
+            let _ = writeln!(text, "{};", declaration(&place.ty, &copy));
+            kept.push((place.text, copy));
+        }
+        self.run_on = Some(kept);
+        Ok(())
+    }
+
+    /// The end of such a function: a lane that returned before takes back what
+    /// it had then, and `value` is what it returned.
+    fn end_running_on(&self, value: Option<&str>, text: &mut String) {
+        let kept = self.run_on.as_deref().unwrap_or_default();
+        if value.is_none() && kept.is_empty() {
+            return;
+        }
+        text.push_str("if (hlsl_returned) {\n");
+        if let Some(value) = value {
+            let _ = writeln!(text, "{value} = hlsl_value;");
+        }
+        for (place, copy) in kept {
+            let _ = writeln!(text, "{place} = {copy};");
+        }
+        text.push_str("}\n");
+    }
+
+    /// A `return` of such a function.
+    fn return_running_on(&mut self, value: Option<&Expression>, text: &mut String) -> Result<(), String> {
+        let value = match value {
+            Some(value) => {
+                let returns = self.returns.clone();
+                let value = self.convert_init(value, &returns)?;
+                let name = self.temporary();
+                self.flushed(&format!("{} = {};\n", declaration(&returns, &name), value.text), text);
+                Some(name)
+            }
+            None => None,
+        };
+        if self.nested == 0 {
+            self.end_running_on(value.as_deref(), text);
+            let _ = match value {
+                Some(value) => writeln!(text, "return {value};"),
+                None => writeln!(text, "return;"),
+            };
+            return Ok(());
+        }
+        text.push_str("if (!hlsl_returned) {\n");
+        if let Some(value) = value {
+            let _ = writeln!(text, "hlsl_value = {value};");
+        }
+        for (place, copy) in self.run_on.iter().flatten() {
+            let _ = writeln!(text, "{copy} = {place};");
+        }
+        text.push_str("hlsl_returned = true;\n}\n");
+        Ok(())
     }
 
     fn statements(&mut self, statements: &[Statement], text: &mut String) -> Result<(), String> {
-        for statement in statements {
-            self.statement(statement, text)?;
+        for (at, statement) in statements.iter().enumerate() {
+            match statement {
+                Statement::For(Some(init), condition, step, body) if outlives_its_loop(init, &statements[at + 1..]) => {
+                    self.statement(init, text)?;
+                    self.loop_after_its_init(condition.as_ref(), step.as_ref(), body, text)?;
+                }
+                _ => self.statement(statement, text)?,
+            }
             // naga's GLSL front end culls what follows a `return`, `discard`,
             // `break` or `continue` in a block (and a block ending one), but
             // the expressions it built for that code stay behind, unvisited,
@@ -2195,9 +2416,11 @@ impl<'a> Emitter<'a> {
                     if self.dead.contains(&variable.name) {
                         continue;
                     }
-                    let mut ty = self.resolved(variable)?;
+                    let mut ty = self.resolved_local(variable)?;
                     self.use_type(&ty)?;
-                    let glsl = format!("l_{}", variable.name);
+                    // A loop's counter that outlives it may meet its name here.
+                    let is_taken = self.scopes.last().is_some_and(|scope| scope.contains_key(&variable.name));
+                    let glsl = if is_taken { self.temporary() } else { format!("l_{}", variable.name) };
                     if let Type::Named(pair) = &ty
                         && pair_kind(pair).is_some()
                     {
@@ -2222,7 +2445,11 @@ impl<'a> Emitter<'a> {
                         None => format!("{};\n", declaration(&ty, &glsl)),
                     };
                     self.flushed(&line, text);
-                    self.declare(&variable.name, Code::new(glsl, ty));
+                    let whole = match (&ty, &variable.init) {
+                        (Type::Scalar(Scalar::Int | Scalar::Uint), Some(init)) => whole_constant(init, &|name| self.constant_named(name)).ok(),
+                        _ => None,
+                    };
+                    self.declare(&variable.name, Code { whole, ..Code::new(glsl, ty) });
                 }
             }
             Statement::Expression(expression) => {
@@ -2244,11 +2471,13 @@ impl<'a> Emitter<'a> {
                 let condition = self.truth(condition)?;
                 let condition = self.settled(condition, text);
                 let _ = writeln!(text, "if ({condition})");
+                self.nested += 1;
                 self.scoped_statement(then, text)?;
                 if let Some(otherwise) = otherwise {
                     text.push_str("else\n");
                     self.scoped_statement(otherwise, text)?;
                 }
+                self.nested -= 1;
             }
             Statement::For(init, condition, step, body) => {
                 self.scopes.push(HashMap::new());
@@ -2256,52 +2485,7 @@ impl<'a> Emitter<'a> {
                 if let Some(init) = init {
                     self.statement(init, text)?;
                 }
-                let condition = match condition {
-                    Some(condition) => Some(self.truth(condition)?),
-                    None => None,
-                };
-                let condition_hoists = self.take_hoists();
-                let step = match step {
-                    Some(step) => self.expression(step)?.text,
-                    None => String::new(),
-                };
-                let step_hoists = self.take_hoists();
-                if condition_hoists.0.is_empty()
-                    && condition_hoists.1.is_empty()
-                    && step_hoists.0.is_empty()
-                    && step_hoists.1.is_empty()
-                {
-                    // The test in parentheses: naga's GLSL front end reads a
-                    // test that opens with a type (`bool(l_n)`) as a
-                    // declaration and refuses it (Halo 4's
-                    // `forge_lightmap_postprocess`).
-                    let condition = condition.as_ref().map_or(String::new(), |condition| format!("({})", condition.text));
-                    let _ = writeln!(text, "for (; {condition}; {step})");
-                } else {
-                    // A hoist in the header would run once, before the loop,
-                    // and a write-back after it would become the loop's body.
-                    // The step goes at the top, skipped on the first pass, so
-                    // `continue` still reaches it; the test follows it.
-                    let first = self.temporary();
-                    let _ = writeln!(text, "for (bool {first} = true; ; {first} = false) {{");
-                    if !step.is_empty() {
-                        let _ = writeln!(text, "if (!{first}) {{");
-                        (self.before, self.after) = step_hoists;
-                        self.flushed(&format!("{step};\n"), text);
-                        text.push_str("}\n");
-                    }
-                    if let Some(condition) = condition {
-                        (self.before, self.after) = condition_hoists;
-                        let condition = self.settled(condition, text);
-                        let _ = writeln!(text, "if (!({condition})) break;");
-                    }
-                    self.scoped_statement(body, text)?;
-                    text.push_str("}\n");
-                    text.push_str("}\n");
-                    self.scopes.pop();
-                    return Ok(());
-                }
-                self.scoped_statement(body, text)?;
+                self.loop_after_its_init(condition.as_ref(), step.as_ref(), body, text)?;
                 text.push_str("}\n");
                 self.scopes.pop();
             }
@@ -2361,6 +2545,7 @@ impl<'a> Emitter<'a> {
                 self.scopes.pop();
                 text.push_str("}\n");
             }
+            Statement::Return(value) if self.run_on.is_some() => self.return_running_on(value.as_ref(), text)?,
             Statement::Return(value) => {
                 let line = match value {
                     Some(value) => {
@@ -2380,11 +2565,60 @@ impl<'a> Emitter<'a> {
                 };
                 self.flushed(&line, text);
             }
+            Statement::Discard if self.run_on.is_some() => text.push_str("if (!hlsl_returned) discard;\n"),
             Statement::Discard => text.push_str("discard;\n"),
             Statement::Break => text.push_str("break;\n"),
             Statement::Continue => text.push_str("continue;\n"),
         }
         Ok(())
+    }
+
+    /// A `for` without what it declares.
+    fn loop_after_its_init(&mut self, condition: Option<&Expression>, step: Option<&Expression>, body: &Statement, text: &mut String) -> Result<(), String> {
+        let condition = match condition {
+            Some(condition) => Some(self.truth(condition)?),
+            None => None,
+        };
+        let condition_hoists = self.take_hoists();
+        let step = match step {
+            Some(step) => self.expression(step)?.text,
+            None => String::new(),
+        };
+        let step_hoists = self.take_hoists();
+        if condition_hoists.0.is_empty()
+            && condition_hoists.1.is_empty()
+            && step_hoists.0.is_empty()
+            && step_hoists.1.is_empty()
+        {
+            // The test in parentheses: naga's GLSL front end reads a
+            // test that opens with a type (`bool(l_n)`) as a
+            // declaration and refuses it (Halo 4's
+            // `forge_lightmap_postprocess`).
+            let condition = condition.as_ref().map_or(String::new(), |condition| format!("({})", condition.text));
+            let _ = writeln!(text, "for (; {condition}; {step})");
+        } else {
+            // A hoist in the header would run once, before the loop,
+            // and a write-back after it would become the loop's body.
+            // The step goes at the top, skipped on the first pass, so
+            // `continue` still reaches it; the test follows it.
+            let first = self.temporary();
+            let _ = writeln!(text, "for (bool {first} = true; ; {first} = false) {{");
+            if !step.is_empty() {
+                let _ = writeln!(text, "if (!{first}) {{");
+                (self.before, self.after) = step_hoists;
+                self.flushed(&format!("{step};\n"), text);
+                text.push_str("}\n");
+            }
+            if let Some(condition) = condition {
+                (self.before, self.after) = condition_hoists;
+                let condition = self.settled(condition, text);
+                let _ = writeln!(text, "if (!({condition})) break;");
+            }
+            self.scoped_statement(body, text)?;
+            text.push_str("}\n");
+            return Ok(());
+        }
+        self.scoped_statement(body, text)
     }
 
     /// `value`, with every hoist it made written to `text` now: when there
@@ -2562,6 +2796,9 @@ impl<'a> Emitter<'a> {
                 if &**mark != "=" && self.has_side_effect(target) {
                     return Err(format!("side effect in an assigned value ({mark})"));
                 }
+                if let Some(place) = self.stored_place(target)? {
+                    return self.store(&place, mark, target, value);
+                }
                 let target = self.expression(target)?;
                 refuse_row_write(&target)?;
                 let mut value = self.convert_init(value, &target.ty)?;
@@ -2621,16 +2858,34 @@ impl<'a> Emitter<'a> {
                 self.method(object, name, arguments)
             }
             Expression::Member(object, name) => {
+                if let Some(part) = self.stored_read(expression)? {
+                    return Ok(part);
+                }
                 let object = self.expression(object)?;
                 self.member(object, name)
             }
             Expression::Index(object, index) => {
+                if let Some(part) = self.stored_read(expression)? {
+                    return Ok(part);
+                }
                 let object = self.expression(object)?;
-                let index = self.expression(index)?;
-                let index = self.convert(index, &Type::Scalar(Scalar::Int))?;
+                let index = self.index_into(&object.ty, index)?;
                 self.index(&object, &index)
             }
             Expression::List(_) => Err("a list outside an initializer".to_owned()),
+        }
+    }
+
+    /// `index` as a whole number for a value of type `object`.
+    fn index_into(&mut self, object: &Type, index: &Expression) -> Result<Code, String> {
+        let known = self.known.get(&std::ptr::from_ref(index)).copied();
+        match (known, object) {
+            // Out of the array it stays what Direct3D makes of it.
+            (Some(known), Type::Array(_, Some(length))) if known < *length => Ok(Code::new(known.to_string(), Type::Scalar(Scalar::Int))),
+            _ => {
+                let index = self.expression(index)?;
+                self.convert(index, &Type::Scalar(Scalar::Int))
+            }
         }
     }
 
@@ -2746,7 +3001,7 @@ impl<'a> Emitter<'a> {
                 Ok(Code::new(format!("{}[{}]", object.text, index.text), Type::Vector(*scalar, *columns)))
             }
             Type::Structured(element) => {
-                let loader = self.storage_loader(element, &object.text)?;
+                let loader = self.storage_loader(element, &object.text, false)?;
                 Ok(Code::new(format!("{loader}({})", index.text), (**element).clone()))
             }
             other => Err(format!("cannot index {other:?}")),
@@ -2783,17 +3038,29 @@ impl<'a> Emitter<'a> {
     }
 
     fn call(&mut self, name: &str, arguments: &[Expression]) -> Result<Code, String> {
+        if touches_memory(name) && !self.program.functions.iter().any(|function| *function.name == *name) {
+            return self.memory_intrinsic(name, arguments);
+        }
         let mut values = Vec::with_capacity(arguments.len());
         for argument in arguments {
             values.push(self.expression(argument)?);
         }
         let types: Vec<_> = values.iter().map(|value| value.ty.clone()).collect();
         let Some(index) = self.overload(name, &types)? else {
+            if name == "pow"
+                && let [_, power] = arguments
+                && let Some(power) = self.whole_power(power)
+            {
+                let (texts, ty) = self.unified(values, Some(Scalar::Float))?;
+                let text = if power == 1 { format!("({})", texts[0]) } else { format!("hlsl_pow{power}({})", texts[0]) };
+                return Ok(Code::new(text, ty));
+            }
             return self.intrinsic(name, values);
         };
-        let symbol = self.function(index)?;
         let program = self.program;
         let function = &program.functions[index];
+        let given = self.given(function, &values)?;
+        let symbol = self.function(index, given.clone())?;
         let mut passed = Vec::with_capacity(function.parameters.len());
         for (at, parameter) in function.parameters.iter().enumerate() {
             let ty = self.resolved(&parameter.variable)?;
@@ -2803,7 +3070,7 @@ impl<'a> Emitter<'a> {
                 passed.push(value.text);
                 continue;
             };
-            if ty == Type::Sampler {
+            if ty == Type::Sampler || given.offsets.iter().any(|(known, _)| *known == at) {
                 continue;
             }
             if parameter.direction == Direction::In && texture_kind(&ty).is_ok() {
@@ -2817,6 +3084,7 @@ impl<'a> Emitter<'a> {
                 }
                 let sampler = self.sampler_of(&texture)?.to_owned();
                 self.wgpu.sampled.insert(texture.clone());
+                self.wgpu.through_sampler.insert(texture.clone());
                 match self.lod_bias_of(&texture) {
                     Some(bias) => passed.push(format!("{texture}, {sampler}, {bias}")),
                     None => passed.push(format!("{texture}, {sampler}")),
@@ -2841,12 +3109,80 @@ impl<'a> Emitter<'a> {
                     let _ = writeln!(line, "{temporary} = {};", held.text);
                 }
                 self.before.push(line);
-                let back = self.convert(Code::new(temporary.clone(), ty.clone()), &value.ty)?;
-                self.after.push(format!("{} = {};\n", value.text, back.text));
+                let held = Code::new(temporary.clone(), ty.clone());
+                match arguments.get(at) {
+                    Some(Expression::Cast(_, inner)) if matches!(ty, Type::Named(_)) => self.write_through_cast(inner, &held)?,
+                    _ => {
+                        let back = self.convert(held, &value.ty)?;
+                        self.after.push(format!("{} = {};\n", value.text, back.text));
+                    }
+                }
                 passed.push(temporary);
             }
         }
         Ok(Code::new(format!("{symbol}({})", passed.join(", ")), function.returns.clone()))
+    }
+
+    /// What a call with `values` writes `function` apart for.
+    fn given(&mut self, function: &Function, values: &[Code]) -> Result<Given, String> {
+        let mut given = Given::default();
+        let mut written = None;
+        for (at, (value, parameter)) in values.iter().zip(&function.parameters).enumerate() {
+            if texture_kind(&value.ty).is_ok() {
+                if self.is_flipped_image(&value.text) {
+                    given.images.push(at);
+                }
+                continue;
+            }
+            let ty = self.resolved(&parameter.variable)?;
+            if parameter.direction == Direction::In && ty == Type::Vector(Scalar::Int, 2) {
+                let offset = self.convert(value.clone(), &ty)?.text;
+                let written = written.get_or_insert_with(|| names_written(self.program, &function.body));
+                if is_constant_offset(&offset) && !written.contains(&parameter.variable.name) {
+                    given.offsets.push((at, offset));
+                }
+            }
+        }
+        Ok(given)
+    }
+
+    /// What an `out` parameter gives back through a cast between structs: the
+    /// scalars of `held` over the leading ones of `inner`, whose others stay.
+    fn write_through_cast(&mut self, inner: &Expression, held: &Code) -> Result<(), String> {
+        let target = self.expression(inner)?;
+        let (from, to) = (self.flattened_scalars(held)?, self.flattened_scalars(&target)?);
+        if from.len() > to.len() {
+            return Err(format!("an out argument cast from {:?} to {:?}: the source has fewer scalars", target.ty, held.ty));
+        }
+        for (from, to) in from.into_iter().zip(to) {
+            let value = self.convert(from, &to.ty)?;
+            self.after.push(format!("{} = {};\n", to.text, value.text));
+        }
+        Ok(())
+    }
+
+    /// The exponent of a `pow` that Direct3D's compiler writes as
+    /// multiplications ([`WHOLE_POWERS`]), which take a base below zero.
+    fn whole_power(&mut self, exponent: &Expression) -> Option<usize> {
+        match exponent {
+            Expression::Number(text) => {
+                let value: f64 = text.trim_end_matches(['f', 'F', 'h', 'H', 'l', 'L', 'u', 'U']).parse().ok()?;
+                (1..=LAST_WHOLE_POWER).find(|&power| value == power as f64)
+            }
+            Expression::Cast(_, value) => self.whole_power(value),
+            Expression::Construct(_, parts) => {
+                let (first, rest) = parts.split_first()?;
+                let power = self.whole_power(first)?;
+                rest.iter().all(|part| self.whole_power(part) == Some(power)).then_some(power)
+            }
+            Expression::Name(name) if !self.scopes.iter().any(|scope| scope.contains_key(name)) => {
+                let program = self.program;
+                let global = program.globals.iter().rev().find(|global| global.name == *name && global.is_static)?;
+                let init = global.init.as_ref().filter(|_| !self.is_assigned(name))?;
+                self.whole_power(init)
+            }
+            _ => None,
+        }
     }
 
     /// Every argument in the widest shape all share, as floats unless given.
@@ -2913,6 +3249,11 @@ impl<'a> Emitter<'a> {
                 let (texts, ty) = self.unified(values, Some(Scalar::Uint))?;
                 let ty = with_scalar(&ty, Scalar::Float);
                 Ok(Code::new(format!("hlsl_f16tof32({})", texts[0]), ty))
+            }
+            // A half float in the low half of each word.
+            "f32tof16" => {
+                let (texts, ty) = self.unified(values, float)?;
+                Ok(Code::new(format!("hlsl_f32tof16({})", texts[0]), with_scalar(&ty, Scalar::Uint)))
             }
             "saturate" => {
                 let (texts, ty) = self.unified(values, float)?;
@@ -3024,7 +3365,12 @@ impl<'a> Emitter<'a> {
                 Ok(Code::new(format!("{name}({})", texts[0]), ty))
             }
             "clip" => {
-                let (texts, _) = self.unified(values, float)?;
+                let (texts, ty) = self.unified(values, float)?;
+                // A lane that has returned runs on, and is not discarded.
+                if self.run_on.is_some() {
+                    let zero = self.zero(&ty)?;
+                    return Ok(Code::new(format!("hlsl_clip((hlsl_returned ? {zero} : {}))", texts[0]), Type::Void));
+                }
                 Ok(Code::new(format!("hlsl_clip({})", texts[0]), Type::Void))
             }
             "sincos" => {
@@ -3104,6 +3450,9 @@ impl<'a> Emitter<'a> {
             "tex2D" | "tex3D" | "texCUBE" => {
                 let (texture, coordinate) = two(values)?;
                 let kind = texture_kind(&texture.ty)?;
+                if self.is_flipped_image(&texture.text) {
+                    return Err(format!("{name} of a flipped image"));
+                }
                 let coordinate = self.coordinate(coordinate, kind)?;
                 self.wgpu.sampled.insert(texture.text.clone());
                 if self.is_loaded(&texture.text) && kind == TextureKind::Flat {
@@ -3148,20 +3497,25 @@ impl<'a> Emitter<'a> {
 
     /// The function that reads element `i` of a `StructuredBuffer` of
     /// `element`: its fields' words in order, packed as D3D packs a structured
-    /// buffer (4-byte aligned, no padding to 16).
+    /// buffer (4-byte aligned, no padding to 16). `by_word`: it reads a part of
+    /// an element, from word `w` of the buffer.
     ///
     /// A storage buffer cannot be a parameter, so the loader reads one buffer
     /// and is named for it.
-    fn storage_loader(&mut self, element: &Type, buffer: &str) -> Result<String, String> {
+    fn storage_loader(&mut self, element: &Type, buffer: &str, by_word: bool) -> Result<String, String> {
         let base = glsl_base(element);
-        let name = format!("hlsl_load_{base}_{buffer}");
+        let name = if by_word { format!("hlsl_load_at_{base}_{buffer}") } else { format!("hlsl_load_{base}_{buffer}") };
         if self.loaders.contains(&name) {
             return Ok(name);
         }
         let mut body = String::new();
         let mut word = 0usize;
         self.load_fields(buffer, element, "r", &mut word, &mut body)?;
-        let text = format!("{base} {name}(int i) {{\n    {base} r;\n    int w = i * {word};\n{body}    return r;\n}}\n");
+        let text = if by_word {
+            format!("{base} {name}(int w) {{\n    {base} r;\n{body}    return r;\n}}\n")
+        } else {
+            format!("{base} {name}(int i) {{\n    {base} r;\n    int w = i * {word};\n{body}    return r;\n}}\n")
+        };
         self.function_text.push(text);
         self.loaders.insert(name.clone());
         Ok(name)
@@ -3191,8 +3545,336 @@ impl<'a> Emitter<'a> {
                 let _ = writeln!(body, "    {place} = {value};");
                 Ok(())
             }
+            // Column after column, as fxc stores a matrix that names no order.
+            // An HLSL row is a column here.
+            Type::Matrix(Scalar::Float, rows, columns) => {
+                for row in 0..*rows {
+                    let words: Vec<String> = (0..*columns).map(|column| fetch(*word + column * rows + row)).collect();
+                    let _ = writeln!(body, "    {place}[{row}] = uintBitsToFloat(uvec{columns}({}));", words.join(", "));
+                }
+                *word += rows * columns;
+                Ok(())
+            }
+            Type::Array(item, Some(length)) if flat_length(item).is_none() => {
+                for at in 0..*length {
+                    self.load_fields(buffer, item, &format!("{place}[{at}]"), word, body)?;
+                }
+                Ok(())
+            }
             other => Err(format!("a structured buffer of {other:?}")),
         }
+    }
+
+    /// Whether a value of type `ty` holds an array or a matrix.
+    fn holds_rows(&self, ty: &Type) -> Result<bool, String> {
+        let Type::Named(name) = ty else { return Ok(matches!(ty, Type::Array(..) | Type::Matrix(..))) };
+        for field in self.struct_fields(name)? {
+            if self.holds_rows(&self.resolved(field)?)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// `expression` read by itself, if it is a part of an element that holds
+    /// arrays or matrices in a structured buffer. Reach's particles have all
+    /// functions of a system in one element of 488 words, and read one of them
+    /// at a time.
+    fn stored_read(&mut self, expression: &Expression) -> Result<Option<Code>, String> {
+        let mut steps = Vec::new();
+        let mut inner = expression;
+        let (name, element) = loop {
+            match inner {
+                Expression::Index(object, index) => {
+                    if let Expression::Name(name) = &**object {
+                        break (name, &**index);
+                    }
+                    steps.push(inner);
+                    inner = object;
+                }
+                Expression::Member(object, _) => {
+                    steps.push(inner);
+                    inner = object;
+                }
+                _ => return Ok(None),
+            }
+        };
+        if steps.is_empty() {
+            return Ok(None);
+        }
+        let buffer = self.lookup(name)?;
+        let Type::Structured(mut ty) = buffer.ty else { return Ok(None) };
+        if !self.holds_rows(&ty)? {
+            return Ok(None);
+        }
+        let element = self.index_into(&ty, element)?;
+        let mut place = format!("({}) * {}", element.text, self.stored_words(&ty)?);
+        let mut fixed = 0;
+        while let Some(&step) = steps.last() {
+            let part = match (step, &*ty) {
+                (Expression::Member(_, name), Type::Named(structure)) => {
+                    let mut part = None;
+                    for field in self.struct_fields(structure)? {
+                        let ty = self.resolved(field)?;
+                        if field.name == *name {
+                            part = Some(ty);
+                            break;
+                        }
+                        fixed += self.stored_words(&ty)?;
+                    }
+                    part.ok_or_else(|| format!("{structure} has no {name}"))?
+                }
+                (Expression::Index(_, index), Type::Array(item, _)) => {
+                    let index = self.index_into(&ty, index)?;
+                    let _ = write!(place, " + ({}) * {}", index.text, self.stored_words(item)?);
+                    (**item).clone()
+                }
+                _ => break,
+            };
+            *ty = part;
+            steps.pop();
+        }
+        if matches!(*ty, Type::Array(..)) {
+            return Err(format!("a whole array of the structured buffer {}", buffer.text));
+        }
+        let loader = self.storage_loader(&ty, &buffer.text, true)?;
+        let mut value = Code::new(format!("{loader}({place} + {fixed})"), *ty);
+        // What is left is a swizzle, or a row of a matrix.
+        for step in steps.into_iter().rev() {
+            value = match step {
+                Expression::Member(_, name) => self.member(value, name)?,
+                Expression::Index(_, index) => {
+                    let index = self.index_into(&value.ty, index)?;
+                    self.index(&value, &index)?
+                }
+                _ => value,
+            };
+        }
+        Ok(Some(value))
+    }
+
+    /// Where `target` is, if it is an element of a structured buffer, or a
+    /// field or some components of one.
+    fn stored_place(&mut self, target: &Expression) -> Result<Option<Stored>, String> {
+        let mut parts = Vec::new();
+        let mut inner = target;
+        while let Expression::Member(object, name) = inner {
+            parts.push(name);
+            inner = object;
+        }
+        let Expression::Index(object, index) = inner else { return Ok(None) };
+        let Expression::Name(name) = &**object else { return Ok(None) };
+        let buffer = self.lookup(name)?;
+        let Type::Structured(element) = buffer.ty else { return Ok(None) };
+        let index = self.expression(index)?;
+        let index = self.convert(index, &Type::Scalar(Scalar::Int))?;
+        let stride = self.stored_words(&element)?;
+        let (mut ty, mut words) = (*element, (0..stride).collect::<Vec<usize>>());
+        for part in parts.into_iter().rev() {
+            (ty, words) = self.stored_part(&ty, &words, part)?;
+        }
+        Ok(Some(Stored { buffer: buffer.text, at: index.text, stride, ty, words }))
+    }
+
+    /// The words a value takes in a structured buffer.
+    fn stored_words(&mut self, ty: &Type) -> Result<usize, String> {
+        match ty {
+            Type::Scalar(_) | Type::Vector(..) | Type::Matrix(..) => Ok(component_count(ty)),
+            Type::Array(item, Some(length)) => Ok(length * self.stored_words(item)?),
+            Type::Named(name) => {
+                let mut words = 0;
+                for field in self.struct_fields(name)? {
+                    let ty = self.resolved(field)?;
+                    words += self.stored_words(&ty)?;
+                }
+                Ok(words)
+            }
+            other => Err(format!("a structured buffer of {other:?}")),
+        }
+    }
+
+    /// The field or the components `part` of a value of type `ty` that takes
+    /// `words`.
+    fn stored_part(&mut self, ty: &Type, words: &[usize], part: &str) -> Result<(Type, Vec<usize>), String> {
+        match ty {
+            Type::Named(name) => {
+                let mut at = 0;
+                for field in self.struct_fields(name)? {
+                    let ty = self.resolved(field)?;
+                    let end = at + self.stored_words(&ty)?;
+                    if &*field.name == part {
+                        return Ok((ty, words[at..end].to_vec()));
+                    }
+                    at = end;
+                }
+                Err(format!("{name} has no {part}"))
+            }
+            Type::Vector(scalar, _) => {
+                let component = |letter: char| "xyzw".find(letter).or_else(|| "rgba".find(letter)).and_then(|at| words.get(at).copied());
+                let picked = part.chars().map(component).collect::<Option<Vec<usize>>>().ok_or_else(|| format!("bad swizzle .{part}"))?;
+                let ty = if picked.len() == 1 { Type::Scalar(*scalar) } else { Type::Vector(*scalar, picked.len()) };
+                Ok((ty, picked))
+            }
+            other => Err(format!("a store to .{part} of {other:?}")),
+        }
+    }
+
+    /// `target mark value` into a structured buffer. It has no value of its
+    /// own: a statement by itself is the one way the kits write it.
+    fn store(&mut self, place: &Stored, mark: &str, target: &Expression, value: &Expression) -> Result<Code, String> {
+        if self.stage == Stage::Vertex {
+            return Err(format!("a vertex stage stores to {}", place.buffer));
+        }
+        let mut value = self.convert_init(value, &place.ty)?;
+        if mark != "=" {
+            let now = self.expression(target)?;
+            value = self.binary(mark.trim_end_matches('='), now, value)?;
+            value = self.convert(value, &place.ty)?;
+        }
+        self.wgpu.written.insert(place.buffer.clone());
+        let words: Vec<String> = place.words.iter().map(usize::to_string).collect();
+        let base = glsl_base(&place.ty);
+        let name = format!("hlsl_store_{base}_{}_{}", place.buffer, words.join("_"));
+        if !self.loaders.contains(&name) {
+            let mut body = String::new();
+            self.store_fields(&place.buffer, &place.ty, "v", &mut place.words.iter(), &mut body)?;
+            self.function_text.push(format!("void {name}(int i, {base} v) {{\n    int w = i * {};\n{body}}}\n", place.stride));
+            self.loaders.insert(name.clone());
+        }
+        Ok(Code::new(format!("{name}({}, {})", place.at, value.text), Type::Void))
+    }
+
+    fn store_fields(
+        &mut self,
+        buffer: &str,
+        ty: &Type,
+        value: &str,
+        words: &mut std::slice::Iter<'_, usize>,
+        body: &mut String,
+    ) -> Result<(), String> {
+        match ty {
+            Type::Named(name) => {
+                for field in self.struct_fields(name)? {
+                    let ty = self.resolved(field)?;
+                    self.store_fields(buffer, &ty, &format!("{value}.{}", field_name(&field.name)), words, body)?;
+                }
+                Ok(())
+            }
+            Type::Scalar(scalar) | Type::Vector(scalar, _) => {
+                let count = component_count(ty);
+                for (component, word) in words.by_ref().take(count).enumerate() {
+                    let one = if count == 1 { value.to_owned() } else { format!("{value}[{component}]") };
+                    let bits = match scalar {
+                        Scalar::Float => format!("floatBitsToUint({one})"),
+                        Scalar::Uint => one,
+                        Scalar::Int | Scalar::Bool => format!("uint({one})"),
+                    };
+                    let _ = writeln!(body, "    {buffer}[w + {word}] = {bits};");
+                }
+                Ok(())
+            }
+            other => Err(format!("a structured buffer of {other:?}")),
+        }
+    }
+
+    /// An `Interlocked` intrinsic, or a barrier.
+    fn memory_intrinsic(&mut self, name: &str, arguments: &[Expression]) -> Result<Code, String> {
+        if name.starts_with("Interlocked") {
+            let (target, rest) = arguments.split_first().ok_or_else(|| format!("{name} takes a destination"))?;
+            let place = self.stored_place(target)?.ok_or_else(|| format!("{name} of what is in no buffer"))?;
+            let (Type::Scalar(scalar), [word]) = (&place.ty, &place.words[..]) else { return Err(format!("{name} of a {:?}", place.ty)) };
+            let word = format!("({}) * {} + {word}", place.at, place.stride);
+            return self.atomic(name, &place.buffer, word, *scalar, rest);
+        }
+        let (symbol, text) = barrier_marker(name).ok_or_else(|| format!("{name}: WGSL has only barriers at which the thread group waits"))?;
+        if self.stage != Stage::Compute || !arguments.is_empty() {
+            return Err(format!("{name} with arguments or outside a compute stage"));
+        }
+        if self.loaders.insert(symbol.clone()) {
+            self.function_text.push(text);
+        }
+        Ok(Code::new(format!("{symbol}()"), Type::Void))
+    }
+
+    /// The `Interlocked` intrinsic `name` on the word `word` of `buffer`, which
+    /// holds a `scalar`. `arguments` are those after the destination.
+    fn atomic(&mut self, name: &str, buffer: &str, word: String, scalar: Scalar, arguments: &[Expression]) -> Result<Code, String> {
+        let atomic = Atomic::of(name).ok_or_else(|| format!("unknown function {name}"))?;
+        if self.stage != Stage::Compute {
+            return Err(format!("{name} outside a compute stage"));
+        }
+        if scalar == Scalar::Bool || scalar == Scalar::Float && atomic != Atomic::Exchange {
+            return Err(format!("{name} of a {scalar:?}"));
+        }
+        let (values, original) = match arguments.split_at_checked(atomic.values()) {
+            Some((values, [])) => (values, None),
+            Some((values, [original])) if name != "InterlockedCompareStore" => (values, Some(original)),
+            _ => return Err(format!("{name} does not take {} arguments", arguments.len() + 1)),
+        };
+        let ty = Type::Scalar(scalar);
+        let mut passed = vec![word];
+        for value in values {
+            let value = self.expression(value)?;
+            let value = self.convert(value, &ty)?.text;
+            passed.push(match scalar {
+                Scalar::Float => format!("floatBitsToUint({value})"),
+                Scalar::Int => format!("uint({value})"),
+                Scalar::Uint | Scalar::Bool => value,
+            });
+        }
+        self.wgpu.written.insert(buffer.to_owned());
+        let call = format!("{}({})", self.atomic_function(atomic, buffer, scalar == Scalar::Int), passed.join(", "));
+        let Some(original) = original else { return Ok(Code::new(call, Type::Void)) };
+        if self.stored_place(original)?.is_some() {
+            return Err(format!("{name} gives the word as it was to a buffer"));
+        }
+        let original = self.expression(original)?;
+        refuse_row_write(&original)?;
+        let was = match scalar {
+            Scalar::Float => format!("uintBitsToFloat({call})"),
+            Scalar::Int => format!("int({call})"),
+            Scalar::Uint | Scalar::Bool => call,
+        };
+        let was = self.convert(Code::new(was, ty), &original.ty)?;
+        Ok(Code::new(format!("({} = {})", original.text, was.text), Type::Void))
+    }
+
+    /// The function that does `atomic` to a word of `buffer` and gives the word
+    /// as it was: the marker by itself, or a loop around the one that compares.
+    fn atomic_function(&mut self, atomic: Atomic, buffer: &str, signed: bool) -> String {
+        // The words are `uint`, whose order is not that of an `int`.
+        let picks = match atomic {
+            Atomic::Min if signed => Some("min"),
+            Atomic::Max if signed => Some("max"),
+            _ => None,
+        };
+        let marked = if picks.is_some() { Atomic::CompareExchange } else { atomic };
+        let (marker, text) = marked.marker(buffer);
+        if self.loaders.insert(marker.clone()) {
+            self.function_text.push(text);
+        }
+        let (symbol, text) = if let Some(pick) = picks {
+            let symbol = format!("hlsl_signed_{pick}_{buffer}");
+            let text = format!(
+                "uint {symbol}(int w, uint v) {{\n    uvec2 now = uvec2({buffer}[w], 0u);\n    uint was = now.x;\n    while (now.y == 0u) {{\n        \
+                 was = now.x;\n        now = {marker}(w, was, uint({pick}(int(now.x), int(v))));\n    }}\n    return was;\n}}\n"
+            );
+            (symbol, text)
+        } else if atomic == Atomic::CompareExchange {
+            // WGSL's may fail for no reason, HLSL's does not.
+            let symbol = format!("hlsl_compare_exchange_{buffer}");
+            let text = format!(
+                "uint {symbol}(int w, uint c, uint v) {{\n    uvec2 now = {marker}(w, c, v);\n    while (now.y == 0u && now.x == c) {{\n        \
+                 now = {marker}(w, c, v);\n    }}\n    return now.x;\n}}\n"
+            );
+            (symbol, text)
+        } else {
+            return marker;
+        };
+        if self.loaders.insert(symbol.clone()) {
+            self.function_text.push(text);
+        }
+        symbol
     }
 
     /// A `ByteAddressBuffer`'s `Load` to `Load4`: that many words from a byte
@@ -3215,10 +3897,44 @@ impl<'a> Emitter<'a> {
         Ok(Code::new(format!("uvec{count}({})", words.join(", ")), Type::Vector(Scalar::Uint, count)))
     }
 
+    /// An `RWByteAddressBuffer`'s `Store` to `Store4`: that many words to a
+    /// byte address.
+    fn store_words(&mut self, buffer: &str, name: &str, values: Vec<Code>) -> Result<Code, String> {
+        let ty = match name {
+            "Store" => Type::Scalar(Scalar::Uint),
+            "Store2" => Type::Vector(Scalar::Uint, 2),
+            "Store3" => Type::Vector(Scalar::Uint, 3),
+            "Store4" => Type::Vector(Scalar::Uint, 4),
+            other => return Err(format!("{other} of an RWByteAddressBuffer")),
+        };
+        if self.stage == Stage::Vertex {
+            return Err(format!("a vertex stage stores to {buffer}"));
+        }
+        let (address, value) = two(values)?;
+        let address = self.convert(address, &Type::Scalar(Scalar::Int))?;
+        let value = self.convert(value, &ty)?;
+        self.wgpu.written.insert(buffer.to_owned());
+        let base = glsl_base(&ty);
+        let symbol = format!("hlsl_store_bytes_{base}_{buffer}");
+        if self.loaders.insert(symbol.clone()) {
+            let words: Vec<usize> = (0..component_count(&ty)).collect();
+            let mut body = String::new();
+            self.store_fields(buffer, &ty, "v", &mut words.iter(), &mut body)?;
+            self.function_text.push(format!("void {symbol}(int at, {base} v) {{\n    int w = at / 4;\n{body}}}\n"));
+        }
+        Ok(Code::new(format!("{symbol}({}, {})", address.text, value.text), Type::Void))
+    }
+
     fn coordinate(&mut self, value: Code, kind: TextureKind) -> Result<Code, String> {
         match kind {
             TextureKind::Line => self.convert(value, &Type::Scalar(Scalar::Float)),
-            TextureKind::Flat => self.convert(value, &Type::Vector(Scalar::Float, 2)),
+            TextureKind::Flat => {
+                let value = self.convert(value, &Type::Vector(Scalar::Float, 2))?;
+                Ok(match self.screen {
+                    ScreenCoordinates::FlippedScreen { .. } => Code::new(format!("hlsl_flipped({})", value.text), value.ty),
+                    _ => value,
+                })
+            }
             TextureKind::FlatArray => {
                 let value = self.convert(value, &Type::Vector(Scalar::Float, 3))?;
                 Ok(Code::new(format!("hlsl_layer({})", value.text), value.ty))
@@ -3229,6 +3945,12 @@ impl<'a> Emitter<'a> {
 
     fn method(&mut self, object: Code, name: &str, arguments: &[Expression]) -> Result<Code, String> {
         let kind = texture_kind(&object.ty)?;
+        if kind == TextureKind::Bytes && name.starts_with("Interlocked") {
+            let (address, rest) = arguments.split_first().ok_or_else(|| format!("{name} takes an address"))?;
+            let address = self.expression(address)?;
+            let address = self.convert(address, &Type::Scalar(Scalar::Int))?;
+            return self.atomic(name, &object.text, format!("({}) / 4", address.text), Scalar::Uint, rest);
+        }
         let mut values = Vec::with_capacity(arguments.len());
         for argument in arguments {
             values.push(self.expression(argument)?);
@@ -3239,15 +3961,30 @@ impl<'a> Emitter<'a> {
         }
         let texture = object.text;
         if kind == TextureKind::Bytes {
-            return self.load_words(&texture, name, values);
+            return if name.starts_with("Store") { self.store_words(&texture, name, values) } else { self.load_words(&texture, name, values) };
         }
         self.wgpu.sampled.insert(texture.clone());
+        if kind == TextureKind::Stencil && !matches!(name, "Load" | "GetDimensions") {
+            return Err(format!("{name} of a stencil"));
+        }
+        if matches!(self.screen, ScreenCoordinates::FlippedScreen { .. })
+            && kind == TextureKind::Flat
+            && !matches!((name, values.len()), ("Sample", 1) | ("SampleBias" | "SampleLevel", 2) | ("GetDimensions", _))
+        {
+            return Err(format!("{name} in a stage of flipped screen coordinates"));
+        }
+        if self.is_flipped_image(&texture) && !matches!(name, "Sample" | "SampleBias" | "SampleLevel" | "SampleGrad" | "GetDimensions") {
+            return Err(format!("{name} of a flipped image"));
+        }
         let mut parts = values.into_iter();
         let mut next = |what: &str| parts.next().ok_or_else(|| format!("{name} needs {what}"));
         match name {
             "Sample" | "SampleBias" | "SampleLevel" | "SampleGrad" => {
                 let coordinate = next("a coordinate")?;
-                let coordinate = self.coordinate(coordinate, kind)?;
+                let mut coordinate = self.coordinate(coordinate, kind)?;
+                if self.is_flipped_image(&texture) {
+                    coordinate = Code::new(format!("hlsl_flipped({})", coordinate.text), coordinate.ty);
+                }
                 let mut rest: Vec<Code> = parts.collect();
                 let count = match name {
                     "Sample" => 0,
@@ -3300,6 +4037,16 @@ impl<'a> Emitter<'a> {
                     _ => "texture",
                 };
                 let text = match offset {
+                    // naga takes a constant for the offset and nothing else, as
+                    // GLSL does ([`Given::offsets`]). For any other the
+                    // coordinate moves by whole texels.
+                    Some(offset) if name == "SampleLevel" && kind == TextureKind::Flat && !is_constant_offset(&offset.text) => {
+                        let [sampled, coordinate, level] = &inputs[..] else { return Err(format!("{name} needs a level")) };
+                        format!(
+                            "textureLod({sampled}, {coordinate} + vec2({}) / vec2(textureSize({texture}, int({level}))), {level})",
+                            offset.text
+                        )
+                    }
                     Some(offset) => {
                         // GLSL puts a bias after the offset.
                         let bias = biased.then(|| inputs.pop()).flatten();
@@ -3316,7 +4063,7 @@ impl<'a> Emitter<'a> {
                 let offset = parts.next();
                 let (position, level) = match kind {
                     TextureKind::Line => (1, 1),
-                    TextureKind::Flat => (2, 2),
+                    TextureKind::Flat | TextureKind::Stencil => (2, 2),
                     _ => (3, 3),
                 };
                 let whole = Type::Vector(Scalar::Int, position + 1);
@@ -3328,6 +4075,10 @@ impl<'a> Emitter<'a> {
                 if let Some(offset) = offset {
                     let offset = self.convert(offset, &offset_type)?;
                     text = format!("({text} + {})", offset.text);
+                }
+                if kind == TextureKind::Stencil {
+                    // Direct3D gives the stencil in green, wgpu in red.
+                    return Ok(Code::new(format!("texelFetch({texture}, {text}, {held}.{lod}).rr"), Type::Vector(Scalar::Uint, 2)));
                 }
                 let fetch = if let ScreenCoordinates::FlippedHalfResolution { source, .. } = self.screen
                     && kind == TextureKind::Flat && texture == self.screen_texture(source)?
@@ -3496,6 +4247,12 @@ impl<'a> Emitter<'a> {
         arguments: &[Expression],
     ) -> Result<(Vec<Interface>, String), String> {
         let mut header = String::new();
+        if self.stage == Stage::Compute {
+            let threads = function.threads.as_ref().ok_or_else(|| format!("{symbol} has no numthreads"))?;
+            let count = |at: usize| whole_constant(&threads[at], &|name| global_constant(&self.program.globals, name));
+            let [x, y, z] = [count(0)?, count(1)?, count(2)?];
+            let _ = writeln!(header, "layout(local_size_x = {x}, local_size_y = {y}, local_size_z = {z}) in;");
+        }
         let mut body = String::from("    hlsl_init_globals();\n");
         let mut attributes = Vec::new();
         let mut call = Vec::new();
@@ -3597,7 +4354,11 @@ impl<'a> Emitter<'a> {
             return Ok(());
         }
         refuse_array_interface(ty, semantic)?;
-        let (upper, centroid) = semantic_of(semantic);
+        let (mut upper, centroid) = semantic_of(semantic);
+        // What the vertex stage writes as `POSITION` is the clip position.
+        if self.stage == Stage::Pixel && upper == "POSITION0" {
+            "SV_POSITION".clone_into(&mut upper);
+        }
         if self.stage == Stage::Pixel && upper.starts_with("SV_CLIPDISTANCE") {
             return Ok(());
         }
@@ -3609,6 +4370,10 @@ impl<'a> Emitter<'a> {
                     let texture = self.screen_texture(source)?;
                     format!("vec4(gl_FragCoord.x, floor(float(textureSize({texture}, 0).y) * 0.5 + 0.5) - gl_FragCoord.y, gl_FragCoord.z, 1.0 / gl_FragCoord.w)")
                 }
+                ScreenCoordinates::FlippedScreen { size_of } => {
+                    let texture = self.screen_texture(size_of)?;
+                    format!("vec4(gl_FragCoord.x, float(textureSize({texture}, 0).y) - gl_FragCoord.y, gl_FragCoord.z, 1.0 / gl_FragCoord.w)")
+                }
                 _ => "vec4(gl_FragCoord.xyz, 1.0 / gl_FragCoord.w)".to_owned(),
             },
             (Stage::Pixel, "VPOS0") => "floor(gl_FragCoord.xy)".to_owned(),
@@ -3616,8 +4381,18 @@ impl<'a> Emitter<'a> {
             // D3D9's VFACE is a sign: negative for a back face.
             (Stage::Pixel, "VFACE0") => "(gl_FrontFacing ? 1.0 : -1.0)".to_owned(),
             // Vulkan's spelling, which naga reads; both indices are `uint`.
-            (Stage::Vertex, "SV_VERTEXID") => "int(gl_VertexIndex)".to_owned(),
-            (Stage::Vertex, "SV_INSTANCEID") => "int(gl_InstanceIndex)".to_owned(),
+            (Stage::Vertex, "SV_VERTEXID") => match self.instance_vertices {
+                Some(vertices) => format!("(int(gl_VertexIndex) % {vertices})"),
+                None => "int(gl_VertexIndex)".to_owned(),
+            },
+            (Stage::Vertex, "SV_INSTANCEID") => match self.instance_vertices {
+                Some(vertices) => format!("(int(gl_VertexIndex) / {vertices})"),
+                None => "int(gl_InstanceIndex)".to_owned(),
+            },
+            (Stage::Compute, "SV_DISPATCHTHREADID") => "gl_GlobalInvocationID".to_owned(),
+            (Stage::Compute, "SV_GROUPTHREADID") => "gl_LocalInvocationID".to_owned(),
+            (Stage::Compute, "SV_GROUPID") => "gl_WorkGroupID".to_owned(),
+            (Stage::Compute, _) => return Err(format!("a compute stage takes {semantic}")),
             (Stage::Vertex, _) => {
                 // The preview's vertices are all floats, whatever HLSL calls
                 // them, but for the integers a caller says it feeds.
@@ -3648,7 +4423,7 @@ impl<'a> Emitter<'a> {
                 if !header.contains(&line) {
                     header.push_str(&line);
                 }
-                if upper == "TEXCOORD0" && matches!(self.screen, ScreenCoordinates::FlippedHalfResolution { .. }) {
+                if upper == "TEXCOORD0" && matches!(self.screen, ScreenCoordinates::FlippedHalfResolution { .. } | ScreenCoordinates::FlippedScreen { .. }) {
                     if *ty != Type::Vector(Scalar::Float, 2) {
                         return Err("flipped screen TEXCOORD0 must be float2".to_owned());
                     }
@@ -3664,6 +4439,7 @@ impl<'a> Emitter<'a> {
             "SV_ISFRONTFACE" => Type::Scalar(Scalar::Bool),
             "VFACE0" => Type::Scalar(Scalar::Float),
             "SV_VERTEXID" | "SV_INSTANCEID" => Type::Scalar(Scalar::Int),
+            "SV_DISPATCHTHREADID" | "SV_GROUPTHREADID" | "SV_GROUPID" => Type::Vector(Scalar::Uint, 3),
             _ => ty.clone(),
         };
         let value = self.convert(Code::new(source, source_type), ty)?;
@@ -3708,6 +4484,7 @@ impl<'a> Emitter<'a> {
             return Ok(());
         }
         match (self.stage, upper.as_str()) {
+            (Stage::Compute, _) => return Err(format!("a compute stage writes {semantic}")),
             (Stage::Vertex, "SV_POSITION" | "POSITION0") => {
                 let _ = writeln!(after, "    gl_Position = {source};");
                 // The target's first row is the picture's bottom one.
@@ -3715,6 +4492,8 @@ impl<'a> Emitter<'a> {
                     after.push_str("    gl_Position.y = -gl_Position.y;\n");
                 }
             }
+            // Points are drawn as quads: WebGPU has no point size.
+            (Stage::Vertex, "PSIZE0") => {}
             (Stage::Pixel, "SV_DEPTH" | "DEPTH0") => {
                 let _ = writeln!(after, "    gl_FragDepth = {source};");
             }
@@ -3728,14 +4507,21 @@ impl<'a> Emitter<'a> {
             }
             (Stage::Pixel, _) => {
                 let index = target_index(&upper).ok_or_else(|| format!("output {semantic}"))?;
-                let _ = writeln!(header, "layout(location = {index}) out vec4 o_target{index};");
-                let wide = Type::Vector(Scalar::Float, 4);
+                // Whole numbers go to a target of whole numbers, bit by bit:
+                // Halo 4's `forge_block_compress` writes compressed blocks.
+                let (scalar, zero) = match scalar_of(ty) {
+                    Some(Scalar::Uint) => (Scalar::Uint, "0u"),
+                    Some(Scalar::Int) => (Scalar::Int, "0"),
+                    _ => (Scalar::Float, "0.0"),
+                };
+                let wide = Type::Vector(scalar, 4);
+                let base = glsl_base(&wide);
+                let _ = writeln!(header, "layout(location = {index}) out {base} o_target{index};");
                 let value = match ty {
                     Type::Vector(_, 4) => Code::new(source, ty.clone()),
-                    Type::Scalar(_) => Code::new(format!("vec4({source}, 0.0, 0.0, 0.0)"), wide.clone()),
-                    Type::Vector(_, size) => {
-                        let padding = vec!["0.0"; 4usize.checked_sub(*size).ok_or("output wider than four")?].join(", ");
-                        Code::new(format!("vec4({source}, {padding})"), wide.clone())
+                    Type::Scalar(_) | Type::Vector(..) => {
+                        let padding = vec![zero; 4usize.checked_sub(component_count(ty)).ok_or("output wider than four")?].join(", ");
+                        Code::new(format!("{base}({source}, {padding})"), wide.clone())
                     }
                     other => return Err(format!("output of {other:?}")),
                 };
@@ -3835,9 +4621,46 @@ fn whole_number(text: &str) -> Option<usize> {
 }
 
 /// Every global or local that `program` may write: the target of an
-/// assignment, of `++` or `--`, or an argument that comes back out. Names in an
-/// index count too: one more copy is harmless, one too few is not.
+/// assignment, of `++` or `--`, or an argument that comes back out. A name that
+/// only picks the element written is read, not written.
 fn assigned_names(program: &Program) -> HashSet<Arc<str>> {
+    let mut assigned = HashSet::new();
+    note_written(program, &mut assigned, &mut |note| {
+        for function in &program.functions {
+            visit_statements(&function.body, &mut |_: &Variable| true, note);
+        }
+        for init in program.globals.iter().filter_map(|global| global.init.as_ref()) {
+            visit_expression(init, note);
+        }
+    });
+    assigned
+}
+
+/// The names that `statements` alone may write, by the same rule.
+pub(super) fn names_written(program: &Program, statements: &[Statement]) -> HashSet<Arc<str>> {
+    let mut assigned = HashSet::new();
+    note_written(program, &mut assigned, &mut |note| visit_statements(statements, &mut |_: &Variable| true, note));
+    assigned
+}
+
+/// Puts the names that a write to `target` changes in `assigned`.
+fn note_target(target: &Expression, assigned: &mut HashSet<Arc<str>>) {
+    match target {
+        // What the index does itself, as `i++`, is another expression.
+        Expression::Index(inner, _) | Expression::Member(inner, _) => note_target(inner, assigned),
+        _ => visit_expression(target, &mut |inner| {
+            if let Expression::Name(name) = inner {
+                assigned.insert(name.clone());
+            }
+        }),
+    }
+}
+
+/// Is given each expression of a visit.
+pub(super) type Note<'a> = &'a mut (dyn FnMut(&Expression) + 'a);
+
+/// Puts what the expressions that `visit` goes through may write in `assigned`.
+fn note_written(program: &Program, assigned: &mut HashSet<Arc<str>>, visit: &mut dyn FnMut(Note<'_>)) {
     let mut writers: HashMap<&str, Vec<&Function>> = HashMap::new();
     let mut functions: HashSet<&str> = HashSet::new();
     for function in &program.functions {
@@ -3846,14 +4669,7 @@ fn assigned_names(program: &Program) -> HashSet<Arc<str>> {
             writers.entry(&*function.name).or_default().push(function);
         }
     }
-    let mut assigned: HashSet<Arc<str>> = HashSet::new();
-    let mut names = |target: &Expression| {
-        visit_expression(target, &mut |inner| {
-            if let Expression::Name(name) = inner {
-                assigned.insert(name.clone());
-            }
-        });
-    };
+    let mut names = |target: &Expression| note_target(target, assigned);
     let mut note = |expression: &Expression| match expression {
         Expression::Assign(_, target, _) => names(target),
         Expression::Unary(mark, target) | Expression::Postfix(mark, target) if matches!(&**mark, "++" | "--") => names(target),
@@ -3875,13 +4691,7 @@ fn assigned_names(program: &Program) -> HashSet<Arc<str>> {
         }
         _ => {}
     };
-    for function in &program.functions {
-        visit_statements(&function.body, &mut |_: &Variable| true, &mut note);
-    }
-    for init in program.globals.iter().filter_map(|global| global.init.as_ref()) {
-        visit_expression(init, &mut note);
-    }
-    assigned
+    visit(&mut note);
 }
 
 /// Textures `source` may read out of bounds through `Load`, each once, in
@@ -3921,11 +4731,12 @@ pub fn texels_read_outside(source: &str, target: [u32; 2], size: impl Fn(&str) -
 
 /// An array with a semantic: each element takes the next semantic index
 /// (`float4 t[2] : TEXCOORD0` is `TEXCOORD0`, `TEXCOORD1`), as HLSL numbers it.
+/// So does each target of a pixel stage; the other system values have no index.
 /// Its element type and length.
 fn numbered_array<'t>(ty: &'t Type, semantic: &str) -> Option<(&'t Type, usize)> {
     let upper = semantic.to_ascii_uppercase();
     match ty {
-        Type::Array(element, Some(length)) if !upper.starts_with("SV_") => Some((&**element, *length)),
+        Type::Array(element, Some(length)) if !upper.starts_with("SV_") || upper.starts_with("SV_TARGET") => Some((&**element, *length)),
         _ => None,
     }
 }
@@ -3980,7 +4791,7 @@ fn interface_value(ty: &Type) -> Result<ValueType, String> {
 /// texture, and a buffer is a storage binding, not a texture.
 fn wgpu_texture_kind(kind: TextureKind) -> Result<shader_interface::TextureKind, String> {
     Ok(match kind {
-        TextureKind::Flat => shader_interface::TextureKind::D2,
+        TextureKind::Flat | TextureKind::Stencil => shader_interface::TextureKind::D2,
         TextureKind::FlatArray => shader_interface::TextureKind::D2Array,
         TextureKind::Volume => shader_interface::TextureKind::D3,
         TextureKind::Cube => shader_interface::TextureKind::Cube,
@@ -3997,6 +4808,7 @@ fn texture_type(kind: TextureKind) -> &'static str {
         TextureKind::FlatArray => "texture2DArray",
         TextureKind::Volume => "texture3D",
         TextureKind::Cube => "textureCube",
+        TextureKind::Stencil => STENCIL_TEXTURE,
         TextureKind::Bytes => "utexture2D",
     }
 }
@@ -4093,7 +4905,7 @@ fn intrinsic_arity(name: &str) -> Option<usize> {
         "frac" | "ddx" | "ddx_fine" | "ddx_coarse" | "ddy" | "ddy_fine" | "ddy_coarse" | "abs" | "sign"
         | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh" | "exp" | "exp2"
         | "log" | "log2" | "sqrt" | "floor" | "ceil" | "round" | "trunc" | "fwidth" | "radians"
-        | "degrees" | "normalize" | "f16tof32" | "saturate" | "length" | "rcp" | "rsqrt" | "log10"
+        | "degrees" | "normalize" | "f16tof32" | "f32tof16" | "saturate" | "length" | "rcp" | "rsqrt" | "log10"
         | "transpose" | "determinant" | "all" | "any" | "isnan" | "isinf" | "clip" => 1,
         "min" | "max" | "step" | "pow" | "atan2" | "fmod" | "reflect" | "ldexp" | "distance" | "dot"
         | "cross" | "mul" => 2,
@@ -4122,7 +4934,7 @@ fn dead_locals(program: &Program, function: &Function) -> HashSet<Arc<str>> {
             Expression::Unary(op, _) | Expression::Postfix(op, _) if &**op == "++" || &**op == "--" => ok = false,
             Expression::Call(name, _) => {
                 let writes = program.functions.iter().filter(|f| f.name == *name).any(|f| !function_is_pure(program, f, 8));
-                if writes || name.starts_with("Interlocked") || &**name == "clip" || &**name == "abort" || &**name == "printf" || &**name == "errorf" {
+                if writes || touches_memory(name) || &**name == "clip" || &**name == "abort" || &**name == "printf" || &**name == "errorf" {
                     ok = false;
                 }
             }
@@ -4193,6 +5005,11 @@ fn dead_locals(program: &Program, function: &Function) -> HashSet<Arc<str>> {
     }
 }
 
+/// Whether the intrinsic `name` is of the `Interlocked` family or a barrier.
+fn touches_memory(name: &str) -> bool {
+    name.starts_with("Interlocked") || name.contains("MemoryBarrier")
+}
+
 /// Whether calling `function` has no effect beyond its value: every
 /// parameter `in`, no `discard`, no write to a global (a `static` one a
 /// function may set), and the same of what it calls, `depth` calls deep
@@ -4214,7 +5031,7 @@ fn function_is_pure(program: &Program, function: &Function, depth: usize) -> boo
         Expression::Assign(_, target, _) if root(target).is_none_or(global) => ok = false,
         Expression::Unary(op, target) | Expression::Postfix(op, target) if (&**op == "++" || &**op == "--") && root(target).is_none_or(global) => ok = false,
         Expression::Call(name, _) => {
-            if name.starts_with("Interlocked")
+            if touches_memory(name)
                 || &**name == "clip"
                 || &**name == "abort"
                 || &**name == "printf"
@@ -4232,7 +5049,7 @@ fn function_is_pure(program: &Program, function: &Function, depth: usize) -> boo
 }
 
 /// Whether a `discard` is anywhere in `statements`.
-fn contains_discard(statements: &[Statement]) -> bool {
+pub(super) fn contains_discard(statements: &[Statement]) -> bool {
     statements.iter().any(|statement| match statement {
         Statement::Discard => true,
         Statement::Block(inner) => contains_discard(inner),
@@ -4245,7 +5062,7 @@ fn contains_discard(statements: &[Statement]) -> bool {
 
 /// Each expression of `statements`, a declaration's initializer and array
 /// lengths only where `keep` says.
-fn visit_statements(statements: &[Statement], keep: &mut dyn FnMut(&Variable) -> bool, visit: &mut dyn FnMut(&Expression)) {
+pub(super) fn visit_statements(statements: &[Statement], keep: &mut dyn FnMut(&Variable) -> bool, visit: &mut dyn FnMut(&Expression)) {
     for statement in statements {
         visit_statement(statement, keep, visit);
     }
@@ -4298,8 +5115,62 @@ fn visit_statement(statement: &Statement, keep: &mut dyn FnMut(&Variable) -> boo
     }
 }
 
+/// Whether `after`, the statements that follow a `for` in its block, use what
+/// `init` declares there. HLSL lets them: the counter belongs to the block
+/// around the loop (Halo 4's `forge_block_compress` counts with it again).
+/// Another `for` that declares the name again takes it over.
+pub(super) fn outlives_its_loop(init: &Statement, after: &[Statement]) -> bool {
+    let Statement::Declare(variables) = init else { return false };
+    variables.iter().any(|variable| first_use(after, &variable.name) == Some(NameUse::Used))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NameUse {
+    Used,
+    /// Declared again in the same block.
+    Hidden,
+}
+
+/// What `statements`, one block's, do first with a `name` from outside.
+fn first_use(statements: &[Statement], name: &Arc<str>) -> Option<NameUse> {
+    let names = |expression: &Expression| {
+        let mut found = false;
+        visit_expression(expression, &mut |inner| found |= matches!(inner, Expression::Name(inner) if inner == name));
+        found
+    };
+    // In a block of its own a declaration hides the name only to its end.
+    let inside = |statements: &[Statement]| first_use(statements, name) == Some(NameUse::Used);
+    let within = |statement: &Statement| match statement {
+        Statement::Block(statements) => inside(statements),
+        other => inside(std::slice::from_ref(other)),
+    };
+    statements.iter().find_map(|statement| {
+        let used = match statement {
+            Statement::Declare(variables) => {
+                return variables.iter().find_map(|variable| {
+                    let used = variable.init.iter().chain(variable.dimensions.iter().flatten()).any(names);
+                    if used { Some(NameUse::Used) } else { (variable.name == *name).then_some(NameUse::Hidden) }
+                });
+            }
+            Statement::For(init, condition, step, body) => {
+                if let Some(first) = init.as_deref().and_then(|init| first_use(std::slice::from_ref(init), name)) {
+                    return Some(first);
+                }
+                condition.iter().chain(step).any(names) || within(body)
+            }
+            Statement::Expression(expression) | Statement::Return(Some(expression)) => names(expression),
+            Statement::Block(_) => within(statement),
+            Statement::If(condition, then, otherwise) => names(condition) || within(then) || otherwise.as_deref().is_some_and(within),
+            Statement::While(condition, body) | Statement::DoWhile(body, condition) => names(condition) || within(body),
+            Statement::Switch(value, cases) => names(value) || cases.iter().any(|(label, statements)| label.iter().any(names) || inside(statements)),
+            Statement::Return(None) | Statement::Discard | Statement::Break | Statement::Continue => false,
+        };
+        used.then_some(NameUse::Used)
+    })
+}
+
 /// `expression` and every expression inside it.
-fn visit_expression(expression: &Expression, visit: &mut dyn FnMut(&Expression)) {
+pub(super) fn visit_expression(expression: &Expression, visit: &mut dyn FnMut(&Expression)) {
     visit(expression);
     match expression {
         Expression::Number(_) | Expression::Name(_) => {}
@@ -4485,6 +5356,44 @@ float4 main_ps(float2 uv : TEXCOORD0) : SV_Target {
         assert!(text.contains(" = v_TEXCOORD0;"), "{text}");
     }
 
+    /// ODST's VISR reads its targets where they are and turns its mask alone.
+    #[test]
+    fn a_flipped_image_turns_no_other_read() {
+        let mut include = |_: &str, _: &str| None;
+        // As the kit has it: `sample2D` is a function of a texture and its sampler.
+        let source = "struct texture_sampler_2d { sampler s; texture2D t; };\nsampler mask_s; texture2D mask_t; sampler depth_s; texture2D depth_t;\n\
+            static const texture_sampler_2d mask_map = { mask_s, mask_t };\nstatic const texture_sampler_2d depth_map = { depth_s, depth_t };\n\
+            float4 sample2D(in texture_sampler_2d m, in float2 uv) { return m.t.Sample(m.s, uv); }\n\
+            float4 main_ps(float2 uv : TEXCOORD0) : SV_Target { return sample2D(mask_map, uv * 2) + sample2D(depth_map, uv); }\n";
+        let tokens = Preprocessor::new(&[], &mut include).run(source).unwrap();
+        let program = parse(&tokens).unwrap();
+        let text = |screen, stage| translate(&program, "main_ps", stage, &TranslateOptions { screen, ..TranslateOptions::default() }).unwrap().source;
+        let turned = text(ScreenCoordinates::FlippedImage { image: "mask_map" }, Stage::Pixel);
+        let main = turned.replace(FLIPPED_HELPER, "");
+        // The function is there twice, and the mask alone goes to the one that turns.
+        assert_eq!(main.matches("hlsl_flipped(").count(), 1, "{turned}");
+        assert_eq!(main.matches("vec4 f0_sample2D").count(), 2, "{turned}");
+        assert!(main.contains("f0_sample2D_turned0(mask_t,") && main.contains("f0_sample2D(depth_t,"), "{turned}");
+        assert!(!text(ScreenCoordinates::Native, Stage::Pixel).contains("hlsl_flipped("));
+    }
+
+    /// The scopes and the VISR read the stencil in green, where Direct3D has it.
+    #[test]
+    fn a_stencil_is_read_as_whole_numbers() {
+        let read = |body: &str| {
+            let mut include = |_: &str, _: &str| None;
+            let source = format!("texture2D<uint2> stencil_map : register(t1);\nfloat4 main_ps(float2 uv : TEXCOORD0) : SV_Target {{ {body} }}\n");
+            let tokens = Preprocessor::new(&[], &mut include).run(&source).unwrap();
+            translate(&parse(&tokens).unwrap(), "main_ps", Stage::Pixel, &TranslateOptions::default())
+        };
+        let text = read("float2 size; stencil_map.GetDimensions(size.x, size.y); uint raw = stencil_map.Load(int3(uv * size, 0)).g; return raw / 255.0f;")
+            .unwrap()
+            .source;
+        assert!(text.contains("uniform utexture2D stencil_map;"), "{text}");
+        assert!(text.contains(".rr"), "{text}");
+        assert!(read("return stencil_map.Sample(uv).g;").is_err(), "no sampler filters a stencil");
+    }
+
     /// Malformed kit source is an error, not a panic: missing intrinsic
     /// arguments, too many components assigned through a constructor, a bad
     /// matrix swizzle and an oversized template vector.
@@ -4653,6 +5562,47 @@ float4 main_ps(float2 uv : TEXCOORD0) : SV_Target {
         assert!(source.contains("    mat4x3 t;"), "{source}");
     }
 
+    /// Direct3D's compiler multiplies: a base below zero has a value.
+    #[test]
+    fn a_power_of_a_small_whole_number_is_a_product() {
+        let entry = |power: &str| glsl(
+            &format!("static const float five = 5.0f; float asked;\nfloat4 main_ps(float4 a : TEXCOORD0) : SV_Target {{ return pow(a - 0.5f, {power}); }}"),
+            "main_ps", Stage::Pixel,
+        ).source;
+        for (power, call) in [("3.0", "hlsl_pow3("), ("2", "hlsl_pow2("), ("8.0f", "hlsl_pow8("), ("five", "hlsl_pow5("), ("float4(4, 4, 4, 4)", "hlsl_pow4(")] {
+            let text = entry(power);
+            // One call and the helper for each width, which takes its base once.
+            assert_eq!(text.matches(call).count(), 5, "{power}: {text}");
+            assert!(!text.contains(" pow("), "{power}: {text}");
+            crate::hlsl::naga_check::naga_check(&text, Stage::Pixel).unwrap_or_else(|why| panic!("{why}\n{text}"));
+        }
+        assert!(!entry("1").contains("pow"));
+        for power in ["2.5", "16.0", "asked", "0.0", "-2.0", "float4(4, 4, 4, 2)"] {
+            let text = entry(power);
+            assert!(text.contains("pow(") && !text.contains("hlsl_pow"), "{power}: {text}");
+        }
+    }
+
+    /// Halo 3's second bloom threshold makes a coordinate of its pixel's
+    /// position.
+    #[test]
+    fn a_flipped_screen_works_from_the_top_and_samples_from_the_bottom() {
+        let screen = ScreenCoordinates::FlippedScreen { size_of: "level" };
+        let options = TranslateOptions { screen, ..TranslateOptions::default() };
+        let source = |read: &str| format!(
+            "Texture2D level; Texture2D whole; SamplerState s; float2 size;\nfloat4 at(float2 u) {{ return whole.Sample(s, u); }}\n\
+             float4 main_ps(float4 p : SV_Position, float2 u : TEXCOORD0) : SV_Target {{ return at(u) + {read}; }}"
+        );
+        let text = with(&source("level.Sample(s, (p.xy + 0.5f) * size)"), "main_ps", Stage::Pixel, &options).unwrap().source;
+        assert!(text.contains("float(textureSize(level, 0).y) - gl_FragCoord.y"), "{text}");
+        assert!(text.contains("1.0 - ") && text.contains("vec2 hlsl_flipped(vec2 uv)"), "{text}");
+        assert_eq!(text.matches("hlsl_flipped(").count(), 3, "the helper and both samples: {text}");
+        crate::hlsl::naga_check::naga_check(&text, Stage::Pixel).unwrap_or_else(|why| panic!("{why}\n{text}"));
+        for read in ["level.Load(int3(p.xy, 0))", "level.Sample(s, u, int2(1, 0))", "level.SampleGrad(s, u, u, u)"] {
+            assert!(with(&source(read), "main_ps", Stage::Pixel, &options).is_err(), "{read}");
+        }
+    }
+
     #[test]
     fn overloads_bind_to_the_closest_parameter_type() {
         let source = pixel("float f(float2 a) { return 1; } float f(float3 a) { return 2; } float4 main_ps(float3 a : TEXCOORD0) : SV_Target { return f(a); }");
@@ -4684,7 +5634,7 @@ float4 main_ps(float2 uv : TEXCOORD0) : SV_Target {
     }
 
     /// A `StructuredBuffer<T>[i]` reads `T`'s fields from `i` times its
-    /// size in words; a field of a type it cannot hold fails.
+    /// size in words.
     #[test]
     fn a_structured_buffer_loads_its_struct_by_index() {
         let source = "struct s { float4 pos; uint2 vel; int k; };\nStructuredBuffer<s> b : register(t16);\n\
@@ -4699,10 +5649,6 @@ float4 main_ps(float2 uv : TEXCOORD0) : SV_Target {
         assert!(text.contains("= hlsl_load_T_s_b("), "{text}");
         assert_eq!(translated.interface.buffers.len(), 1);
         assert_eq!(translated.textures, [("b".to_owned(), TextureKind::Bytes)]);
-        let mut include = |_: &str, _: &str| None;
-        let matrix = "struct m { float4x4 x; };\nStructuredBuffer<m> b;\nfloat4 main_vs(uint id : SV_VertexID) : SV_Position { return b[id].x[0]; }\n";
-        let tokens = Preprocessor::new(&[], &mut include).run(matrix).unwrap();
-        assert!(translate(&parse(&tokens).unwrap(), "main_vs", Stage::Vertex, &TranslateOptions::default()).is_err(), "a matrix field is not read");
     }
 
     #[test]
@@ -4841,6 +5787,20 @@ float4 main_ps(float2 uv : TEXCOORD0) : SV_Target {
         assert!(plain.source.contains("in float a_POSITION1;"), "{}", plain.source);
     }
 
+    /// Instances in one index list: both ids come from the vertex index.
+    #[test]
+    fn an_instance_and_its_vertex_come_from_one_index() {
+        let source = "float4 main_vs(uint corner : SV_VertexID, uint strip : SV_InstanceID) : SV_Position { return float4(corner, strip, 0, 1); }\n";
+        let mut include = |_: &str, _: &str| None;
+        let program = parse(&Preprocessor::new(&[], &mut include).run(source).unwrap()).unwrap();
+        let listed = translate(&program, "main_vs", Stage::Vertex, &TranslateOptions { instance_vertices: Some(256), ..TranslateOptions::default() }).unwrap();
+        assert!(listed.source.contains("(int(gl_VertexIndex) % 256)"), "{}", listed.source);
+        assert!(listed.source.contains("(int(gl_VertexIndex) / 256)"), "{}", listed.source);
+        assert!(!listed.source.contains("gl_InstanceIndex"), "{}", listed.source);
+        let drawn = translate(&program, "main_vs", Stage::Vertex, &TranslateOptions::default()).unwrap();
+        assert!(drawn.source.contains("int(gl_InstanceIndex)") && !drawn.source.contains('%'), "control: {}", drawn.source);
+    }
+
     #[test]
     fn writing_out_through_another_shape_goes_by_way_of_a_copy() {
         let source = pixel("void f(out float3 a) { a = 1; } float4 main_ps() : SV_Target { float4 b = 0; f(b); return b; }");
@@ -4879,6 +5839,25 @@ float4 main_ps(float2 uv : TEXCOORD0) : SV_Target {
         };
         assert!(attempt(&shader("0")).is_ok());
         assert!(attempt(&shader("1")).is_err());
+    }
+
+    /// Halo 4's `deform_skinned((s_skinned_vertex)vertex, ..)`: the callee
+    /// gets the leading members, and what it wrote comes back into them.
+    #[test]
+    fn an_inout_argument_cast_to_a_shorter_struct_is_written_back() {
+        let source = pixel(
+            "struct wide { float2 at; float w; float4 more; };\nstruct narrow { float2 at; float w; };\n\
+             void f(inout narrow v, inout float c) { v.at = v.at * 2; c = v.w; }\n\
+             float4 main_ps(float4 u : TEXCOORD0) : SV_Target { wide v; v.at = u.xy; v.w = u.z; v.more = u; float c = 1; f((narrow)v, c); return v.more + v.at.xyxy * c; }",
+        );
+        assert!(source.contains("T_narrow(vec2(l_v.at.x, l_v.at.y), l_v.w)"), "{source}");
+        assert!(source.contains("l_v.at.y = hlsl_t") && source.contains("l_v.w = hlsl_t"), "{source}");
+        assert!(!source.contains("T_narrow(vec2(l_v.at.x, l_v.at.y), l_v.w) =") && !source.contains("l_v.more.x ="), "{source}");
+        crate::hlsl::naga_check::naga_check(&source, Stage::Pixel).unwrap();
+        // The other way there is nothing to fill the rest from.
+        let longer = "struct wide { float a; float b; };\nstruct narrow { float a; };\n\
+                      float4 main_ps(float4 u : TEXCOORD0) : SV_Target { narrow v; v.a = u.x; wide w = (wide)v; return w.b; }\n";
+        assert!(attempt(longer).is_err());
     }
 
     #[test]
@@ -4942,6 +5921,43 @@ float4 main_ps(float2 uv : TEXCOORD0) : SV_Target {
         }
     }
 
+    /// Halo 3's `sample2DlodOffset`, which FXAA calls with each neighbor's
+    /// offset, and its `sample2Doffset`, which the scope's glass calls through
+    /// another: fxc puts the numbers where they are used, and so do we.
+    #[test]
+    fn a_helper_is_written_for_each_constant_offset() {
+        let source = pixel(
+            "Texture2D t; SamplerState s;\n\
+             float4 tap(float2 uv, int2 offset) { return t.Sample(s, uv, offset); }\n\
+             float4 again(float2 uv, int2 offset) { return tap(uv * 2, offset); }\n\
+             float4 main_ps(float2 uv : TEXCOORD0) : SV_Target { return again(uv, int2(-1, 0)) + again(uv, int2(0, 1)) + again(uv, int2(-1, 0)); }",
+        );
+        assert_eq!(source.matches("vec4 f0_tap").count(), 2, "{source}");
+        assert_eq!(source.matches("vec4 f1_again").count(), 2, "{source}");
+        assert!(!source.contains("l_offset"), "{source}");
+        crate::hlsl::naga_check::naga_check(&source, Stage::Pixel).unwrap();
+    }
+
+    /// Halo 3's radial blur has its sixteen weights in four constants.
+    #[test]
+    fn vectors_fill_an_array_of_numbers() {
+        let source = pixel("float4 a; float4 b;\nfloat4 main_ps(float i : TEXCOORD0) : SV_Target { float w[8] = { a, b }; return w[int(i)]; }");
+        assert!(source.contains("float[8]("), "{source}");
+        crate::hlsl::naga_check::naga_check(&source, Stage::Pixel).unwrap();
+    }
+
+    #[test]
+    fn a_texel_offset_that_is_no_constant_moves_the_coordinate() {
+        let source = pixel(
+            "Texture2D t; SamplerState s;\n\
+             float4 tap(float2 uv, float lod, int2 offset) { return t.SampleLevel(s, uv, lod, offset); }\n\
+             float4 main_ps(float2 uv : TEXCOORD0) : SV_Target { return tap(uv, 0.0, int2(uv)) + t.SampleLevel(s, uv, 0.0, int2(1, 0)); }",
+        );
+        assert!(source.contains("l_uv + vec2(l_offset) / vec2(textureSize(t, int(l_lod))), l_lod)"), "{source}");
+        assert_eq!(source.matches("textureLodOffset(").count(), 1, "a constant one stays: {source}");
+        crate::hlsl::naga_check::naga_check(&source, Stage::Pixel).unwrap();
+    }
+
     #[test]
     fn frexp_writes_its_exponent_through_an_integer_temporary() {
         let source = pixel("float4 main_ps(float2 v : TEXCOORD0) : SV_Target { float2 e; float2 m = frexp(v, e); return m.xyxy + e.xyxy; }");
@@ -4998,6 +6014,7 @@ float4 main_ps(float2 uv : TEXCOORD0) : SV_Target {
     const HALO3: TranslateOptions<'static> = TranslateOptions {
         arguments: &[],
         integer_inputs: &[],
+        instance_vertices: None,
         lod_bias: false,
         constants: ConstantFamily::Halo3,
         scope: PassScope::Surface,
@@ -5090,6 +6107,18 @@ float4 main_ps(float2 uv : TEXCOORD0) : SV_Target {
         for (text, value) in [("7", Some(7)), ("(0) * 3 + 2", Some(2)), ("((1) + 2) * 2", Some(6)), ("i", None), ("(1", None), ("1 - 1", None), ("", None)] {
             assert_eq!(whole_number(text), value, "{text}");
         }
+    }
+
+    /// Reach's light volumes find their depth by the clip position they made.
+    /// Over the turned matrix the kit's own arithmetic comes to our rows.
+    #[test]
+    fn a_light_volumes_screen_place_keeps_the_kits_arithmetic() {
+        let source = "float4x4 View_Projection; void default_vs(float3 p : POSITION, out float4 o : SV_Position, out float2 s : TEXCOORD0) {\n\
+            o = mul(float4(p, 1), View_Projection); s = (o.xy / o.w) * float2(0.5, -0.5) + float2(0.5, 0.5); }\n";
+        let options = TranslateOptions { constants: ConstantFamily::Reach, screen: ScreenCoordinates::SourceRows, ..HALO3 };
+        let text = with(source, "default_vs", Stage::Vertex, &options).unwrap().source;
+        assert!(text.contains("    View_Projection[0] = hlsl_u_View_Projection[0] * vec4(1.0, -1.0, 1.0, 1.0);\n"), "{text}");
+        assert!(text.contains("-0.5") && !text.contains("gl_Position.y"), "{text}");
     }
 
     /// A vertex stage turns clip y at its end; one that hands clip

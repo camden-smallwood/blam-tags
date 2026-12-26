@@ -149,6 +149,7 @@ pub(crate) fn sprites(
             center: plus(input.position, scaled(axis, reflection.position)),
             extent: stretch.map(|side| side * radius),
             rotation,
+            world_axes: None,
             color: std::array::from_fn(|channel| {
                 own[channel] * tint[channel] * if reflection.flags.ignore_light_color { 1.0 } else { external[channel] }
             }),

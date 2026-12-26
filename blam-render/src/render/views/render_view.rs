@@ -53,6 +53,7 @@ use crate::render::render_visibility::VisibleLevel;
 use crate::render::render_world::{LevelAssets, WorldId, WorldKind};
 use crate::render::views::render_view_frame::{ExposureValue, FramePacket, OwnerId, ViewFeedback, ViewFrame, ViewId, ViewProblem, ViewReport};
 use crate::render::views::render_view_present::PresentGate;
+use crate::render_methods::dx9_material::CeCarryState;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use crate::cache::texture_cache::{TextureAllocation, TextureAllocationReport, TextureAllocationSource};
@@ -94,8 +95,8 @@ const EYE_RESTS: Duration = Duration::from_millis(50);
 /// skips some.
 const MEASUREMENTS: usize = 4;
 
-/// Still frames after which Reach's instance tests have said what they have to
-/// say: their answers take up to three.
+/// Still frames after which Reach's instance tests and the counts of Halo 2's
+/// suns have said what they have to say: their answers take up to three.
 const TESTED_FRAMES: u32 = 4;
 
 /// Frames a view goes on asking for because the answer about its labels is
@@ -701,12 +702,8 @@ impl ViewportResources {
         let mut encoders = Vec::new();
         let drawn = create(gpu, || catch_unwind(AssertUnwindSafe(|| view.record(&mut cx, blit, packet, size, &mut encoders))));
         match drawn {
-            Ok(Ok(Tried::Whole(mut stats))) => match view.store.submit(gpu, pool, encoders) {
-                Ok(true) => Tried::Whole(stats),
-                Ok(false) => {
-                    stats.picture_held = true;
-                    Tried::Waiting(stats)
-                }
+            Ok(Ok(Tried::Whole(stats))) => match view.store.submit(gpu, pool, encoders) {
+                Ok(()) => Tried::Whole(stats),
                 Err(CreateError::OutOfMemory) => Tried::NoMemory("the frame submission".to_owned()),
                 Err(CreateError::Invalid(why)) => Tried::Refused(why),
             },
@@ -750,7 +747,7 @@ impl ViewportResources {
             view.gate.note_shaders(held, pending);
             (pending, self.caches.textures.pending())
         };
-        let settled = packet.frame.exposure.settled;
+        let settled = packet.frame.exposure.settled && !packet.frame.waits_for_flares();
         view.last = LastFrame { frame: Arc::downgrade(&packet.frame), app_frame, whole: matches!(tried, Tried::Whole(_)) };
         match tried {
             Tried::Warming => {
@@ -987,6 +984,11 @@ impl ViewportResources {
     }
 
     /// What a snapshot draws with beside its own targets.
+    /// What the shown picture of `world` left on Halo CE's device.
+    pub(crate) fn ce_carry(&self, world: WorldId) -> CeCarryState {
+        self.views.iter().find(|view| view.world == Some(world)).map(|view| view.store.ce_carry()).unwrap_or_default()
+    }
+
     pub(crate) fn lend(&mut self) -> Lent<'_> {
         Lent {
             gpu: &self.gpu, caches: &mut self.caches, pool: &self.pool, app_frame: self.app_frame,
@@ -1475,7 +1477,7 @@ impl HostedView {
     /// Whether the view needs another frame though nothing in the world moves.
     fn is_restless(&self, frame: &ViewFrame) -> bool {
         let eye_moves = self.metered && (self.moved.elapsed() < EYE_RESTS || Arc::strong_count(&self.moving) > 1);
-        let tests_answer = frame.stages.occlusion.is_some() && self.still < TESTED_FRAMES;
+        let tests_answer = (frame.stages.occlusion.is_some() || !frame.flare_watches().is_empty()) && self.still < TESTED_FRAMES;
         !self.gate.shown() || !frame.exposure.settled || eye_moves || tests_answer || self.patience > 0
     }
 }

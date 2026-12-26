@@ -300,14 +300,13 @@ pub struct Base {
     /// Halo 3's `die on active`: gone once booted, as the boot-up's wipes
     /// are.
     pub die_on_active: bool,
-    /// Stretched over the 4:3 screen it was made for, in the screen's
-    /// middle, its left and right edges reaching on out to the sides:
-    /// Halo CE's scope masks.
+    /// Over the whole screen, its edges reaching on out past its sprite:
+    /// Halo CE's scope masks (`scope_mask_place`).
     pub fills_screen: bool,
     /// Halo 2's: the `shader` tag a widget draws with.
     pub h2_shader: Option<String>,
     pub h2_special: super::new_hud_definitions_halo2::SpecialHudType,
-    /// Halo CE's way of drawing it: a tinted sprite or a meter.
+    /// Halo CE's way of drawing it.
     pub ce: Option<super::hud_interfaces_halo1::CeLook>,
     /// Halo 2's `effect`: functions that scale, turn and move it.
     pub h2_effect: Option<Arc<super::new_hud_definitions_halo2::H2Effect>>,

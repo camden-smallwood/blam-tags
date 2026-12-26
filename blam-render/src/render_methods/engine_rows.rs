@@ -53,6 +53,7 @@ use crate::render::render_lights_screen::InlineLights;
 use crate::render::render_stages::TargetRef;
 use crate::render::render_view_features::view_exposures;
 use crate::render::render_world::{WorldKind, WorldRef};
+use crate::render::screen_postprocess_halo2::view_planes;
 use crate::render::views::game_views::{Halo3View, Halo4View, ReachView};
 use crate::render::views::render_view_frame::{GameView, ViewFrame};
 use crate::render_methods::material_pass_rules::Gen3Rules;
@@ -77,8 +78,6 @@ pub struct Wetness {
     /// - `k_ps_rain_ripple_coefficients`: scale of the ripple picture, its size
     ///   with the margin, how much a splash reflects, its speed.
     pub rows: [[f32; 4]; 3],
-    /// The picture of the ripples.
-    pub ripples: Option<MaterialTexture>,
     /// Baked shelter from the scenario's lightmap.
     pub surface: Option<Arc<SurfaceWetness>>,
     /// What the rain at the camera leaves of the light: 1 all of it (`dim of
@@ -102,7 +101,7 @@ impl Wetness {
 impl Default for Wetness {
     fn default() -> Self {
         Self {
-            amount: 0.0, rows: [Self::NO_VERTEX_TEXTURE, [0.0; 4], [0.0; 4]], ripples: None, surface: None,
+            amount: 0.0, rows: [Self::NO_VERTEX_TEXTURE, [0.0; 4], [0.0; 4]], surface: None,
             dim_point_light: 1.0, dim_imposters: 1.0, dim_decorators: 1.0,
         }
     }
@@ -111,18 +110,13 @@ impl Default for Wetness {
 impl PartialEq for Wetness {
     /// Two pictures are the same by what they name, not by their pixels.
     fn eq(&self, other: &Self) -> bool {
-        let same_ripples = match (&self.ripples, &other.ripples) {
-            (Some(own), Some(theirs)) => own.key == theirs.key && own.sampler == theirs.sampler,
-            (None, None) => true,
-            (Some(_), None) | (None, Some(_)) => false,
-        };
         let same_surface = match (&self.surface, &other.surface) {
             (Some(own), Some(theirs)) => Arc::ptr_eq(own, theirs),
             (None, None) => true,
             (Some(_), None) | (None, Some(_)) => false,
         };
         let dims = |wetness: &Self| [wetness.dim_point_light, wetness.dim_imposters, wetness.dim_decorators];
-        self.amount == other.amount && self.rows == other.rows && dims(self) == dims(other) && same_ripples && same_surface
+        self.amount == other.amount && self.rows == other.rows && dims(self) == dims(other) && same_surface
     }
 }
 
@@ -473,7 +467,6 @@ struct ViewValues {
     depth_forward: [f32; 4],
     /// Halo 4's form of the same.
     fade_depth: [f32; 4],
-    soft_depth_to_distance: [f32; 4],
     exposure: [f32; 4],
     alt_exposure: [f32; 4],
     /// Width, height and their inverses.
@@ -508,7 +501,6 @@ impl ViewValues {
         depth: [0.0; 4],
         depth_forward: [0.0; 4],
         fade_depth: [0.0; 4],
-        soft_depth_to_distance: [0.0; 4],
         exposure: [0.0; 4],
         alt_exposure: [0.0; 4],
         size: [0.0; 4],
@@ -557,6 +549,8 @@ struct ObjectValues {
     sphere: [f32; 4],
     shield: [f32; 4],
     camouflage: [f32; 4],
+    /// Halo 3's row of [`Gen3Rules::environment_blend`].
+    environment_blend: [f32; 4],
 }
 
 const LIGHT_ROWS: usize = SIMPLE_LIGHT_SLOTS * 5;
@@ -584,6 +578,7 @@ impl ObjectValues {
         sphere: [0.0, 0.0, 0.0, 1.0],
         shield: [0.0; 4],
         camouflage: [0.0; 4],
+        environment_blend: [1.0; 4],
     };
 }
 
@@ -609,7 +604,6 @@ fn given<'a>(constant: EngineConstant, from: &Sources<'a>) -> Given<'a> {
         C::GlobalDepthConstants => View(Vec4(view.depth)),
         C::GlobalCameraForward => View(Vec4(view.depth_forward)),
         C::DepthConstants => View(Vec4(view.fade_depth)),
-        C::SoftDepthToDistance => View(Vec4(view.soft_depth_to_distance)),
         C::FloatingShadowInverseFrustumTransform => View(Rows(&view.sun_frustum)),
 
         // The view.
@@ -723,8 +717,8 @@ fn given<'a>(constant: EngineConstant, from: &Sources<'a>) -> Given<'a> {
         // z the rows a light takes.
         C::SimpleLightCount => Object(Vec4([object.light_count, 0.0, 5.0, 0.0])),
         C::SimpleLights => Object(Rows(&object.lights)),
-        // Halo 3's alone: Reach's is the material's, by the room's cubemap.
-        C::DynamicEnvironmentBlend => Object(Vec4((Gen3Rules::HALO3.environment_blend)(None))),
+        // Halo 3's alone: Reach's is the material's, by the cubemaps.
+        C::DynamicEnvironmentBlend => Object(Vec4(object.environment_blend)),
 
         // Written after the row ([`write_nodes`]).
         C::Nodes
@@ -783,7 +777,13 @@ pub(super) fn whose(constant: EngineConstant) -> Given<'static> {
 fn view_values(family: ConstantFamily, variant: ViewVariant, view: &View, frame: &ViewFrame) -> ViewValues {
     let camera = camera_values(view, frame);
     match family {
-        ConstantFamily::Plain | ConstantFamily::Dx9 => camera,
+        ConstantFamily::Plain => camera,
+        ConstantFamily::Dx9 => {
+            // Halo 2's `zwriteout.z` (tag_test `0x69EF35`).
+            let [near, far] = view_planes(view);
+            let [_, width, height, time] = camera.params;
+            ViewValues { params: [far - near, width, height, time], ..camera }
+        }
         ConstantFamily::Halo3 => {
             let fog = halo3_fog(variant, frame.game.halo3());
             let mut atmosphere = [[0.0; 4]; 10];
@@ -805,7 +805,7 @@ fn camera_values(view: &View, frame: &ViewFrame) -> ViewValues {
     let ([fx, fy, fz], [rx, ry, rz], [ux, uy, uz], [x, y, z]) = (axes.forward, axes.right, axes.up, view.position);
     let [width, height] = view.size.map(|pixels| pixels.max(1) as f32);
     let exposures = view_exposures(frame);
-    let depth = depth_constants(&view.projection);
+    let depth = depth_constants(view);
     ViewValues {
         clip: flat(&clip),
         previous_clip: flat(&previous),
@@ -818,8 +818,7 @@ fn camera_values(view: &View, frame: &ViewFrame) -> ViewValues {
         up: [ux, uy, uz, 0.0],
         depth: depth.unwrap_or_default(),
         depth_forward: if depth.is_some() { [fx, fy, fz, 0.0] } else { [0.0; 4] },
-        fade_depth: fade_depth_constants(&view.projection),
-        soft_depth_to_distance: view.depth_to_distance(),
+        fade_depth: fade_depth_constants(view),
         exposure: exposures.exposure,
         alt_exposure: exposures.alt_exposure,
         size: [width, height, width.recip(), height.recip()],
@@ -833,25 +832,18 @@ fn flat(matrix: &Mat4) -> [f32; 16] {
 }
 
 /// `global_depth_constants`: `compute_depth_fade` takes `1 / (z - y x depth)` as
-/// the distance along the view and reads neither x nor w. `None` for a
-/// projection without perspective, where depth is no distance.
-fn depth_constants(projection: &Mat4) -> Option<[f32; 4]> {
-    let last = projection.map(|column| column[3]);
-    let near = projection[3][2];
-    if last != [0.0, 0.0, -1.0, 0.0] || near.abs() <= 1e-12 {
-        return None;
-    }
-    Some([0.0, -near.recip(), projection[2][2] / near, 0.0])
+/// the distance along the view and reads neither x nor w. `None` for a view
+/// without an eye, where depth is no such distance.
+fn depth_constants(view: &View) -> Option<[f32; 4]> {
+    view.inverse_distance().map(|[constant, slope]| [0.0, -slope, constant, 0.0])
 }
 
 /// `psDepthConstants`: `ComputeDepthFade` takes `1 / (x + y x (1 - depth))` as
-/// the distance; z scales the pixel's place to the depth picture's.
-fn fade_depth_constants(projection: &Mat4) -> [f32; 4] {
-    let (scale, near) = (projection[2][2], projection[3][2]);
-    if near.abs() < 1e-12 {
-        return [0.0, 0.0, 1.0, 0.0];
-    }
-    [(scale + 1.0) / near, -near.recip(), 1.0, 0.0]
+/// the distance; z scales the pixel's place to the depth picture's. The view's
+/// real planes, the finite far one too (Sapien `0x140BE8F40`).
+pub(crate) fn fade_depth_constants(view: &View) -> [f32; 4] {
+    let [constant, slope] = view.inverse_distance().unwrap_or_default();
+    [constant + slope, -slope, 1.0, 0.0]
 }
 
 /// The atmosphere of a view of Halo 3 or ODST by [`ViewVariant`].
@@ -1069,6 +1061,7 @@ fn halo3_object(thing: &Thing<'_>, frame: &ViewFrame, view: &Halo3View) -> Objec
         sphere,
         shield: shield_quantities(thing, frame.time),
         camouflage: camouflage(thing, frame, Gen3Rules::HALO3.camo_factor),
+        environment_blend: (Gen3Rules::HALO3.environment_blend)([None; 2], thing.object.map_or(1.0, |object| object.cubemaps.blend)),
         ..ObjectValues::NOTHING
     }
 }
@@ -1498,6 +1491,10 @@ pub fn view_texture(which: ExternTexture, frame: &ViewFrame) -> Option<MaterialT
         // last whole picture where the frame keeps it.
         ExternTexture::SceneCopy => target(TargetId::PreviousPicture, smooth).or_else(|| target(TargetId::Behind, smooth)),
         ExternTexture::Depth => Some(MaterialTexture::frame(TargetRef::Depth, SamplerState::point_clamp())),
+        // A level is drawn with the planes the shader has compiled in. An object
+        // page has planes of its own, and turns its depth into theirs.
+        ExternTexture::SoftFadeDepth => target(TargetId::SoftFadeDepth, SamplerState::point_clamp())
+            .or_else(|| Some(MaterialTexture::frame(TargetRef::Depth, SamplerState::point_clamp()))),
         ExternTexture::Albedo => target(TargetId::Albedo, SamplerState::point_clamp()),
         ExternTexture::Normal => target(TargetId::Normal, SamplerState::point_clamp()),
         ExternTexture::ShadowMask => target(TargetId::ShadowMask, SamplerState::point_clamp()),
@@ -1509,7 +1506,6 @@ pub fn view_texture(which: ExternTexture, frame: &ViewFrame) -> Option<MaterialT
         ExternTexture::ScopeCamera => target(TargetId::ScopeScreen, smooth),
         // The grass has the first sky's clouds, whatever lights it.
         ExternTexture::CloudTexture => frame.game.reach()?.gel.as_ref()?.image(0).cloned(),
-        ExternTexture::WetnessRipples => frame.game.reach()?.wetness.ripples.clone(),
         ExternTexture::SunGel
         | ExternTexture::AnalyticGobo
         | ExternTexture::LightmapDirection
@@ -1549,6 +1545,7 @@ pub fn view_texture_targets(which: ExternTexture) -> &'static [TargetId] {
         ExternTexture::WaterReflection => &[TargetId::WaterReflection, TargetId::MirrorColor],
         ExternTexture::FogTable => &[TargetId::FogTable],
         ExternTexture::ScopeCamera => &[TargetId::ScopeScreen],
+        ExternTexture::SoftFadeDepth => &[TargetId::SoftFadeDepth],
         _ => &[],
     }
 }

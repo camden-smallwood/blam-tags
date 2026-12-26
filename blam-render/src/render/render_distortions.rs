@@ -1,27 +1,34 @@
 //! Distortion accumulation and resolve for Halo 3 and later.
+//!
+//! The resolve is the kit's `displacement`, explicit shader 37 (Reach Sapien
+//! `0x140B713A0`, `0x140BAB090`; Halo 4 `0x140C87BD0`).
 
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use blam_tags::game::GameId;
-use crate::effects::effect_feed::{DrawSlot, EffectLayer, EffectStage, stage_with_effects, warm_effect_batch};
+use crate::effects::effect_feed::{EffectStage, stage_with_effects};
 use crate::effects::particle_emitter::screen_constants;
-use crate::effects::particle_emitter_material::ParticleMaterial;
+use crate::effects::particle_render_method::MethodParticles;
 use crate::effects::tracers_halo4::H4Trails;
 use crate::gpu_particle::particle_block_halo4::H4Particles;
-use crate::gpu_particle::trail_material::TrailLayer;
-use crate::main::preview_load::{LayerOutput, SceneBase};
+use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
 use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_frame_slots::{Halo3Slot, Halo4Slot, ReachSlot};
 use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList};
-use crate::render::render_instance::DrawableTags;
-use crate::render::render_stages::{Content, DrawOverrides, DrawStage, FullScreenShader, FullScreenStage, OverrideValue, Read, TargetSize};
+use crate::render::render_layer_filter::Layer;
+use crate::render::render_scene_sink::SceneSink;
+use crate::render::render_stages::{Content, DrawOverrides, DrawStage, OverrideValue, Read, TargetSize};
 use crate::render::render_view_features::FeatureGame;
 use crate::render::views::game_views::{Halo3Game, Halo4Game, ReachGame};
 
-use blam_shade::stage::ShaderStage;
-use crate::rasterizer::rasterizer_states::{BlendKey, CompareKey, CullKey, PassState};
-use crate::render::render_stages::{ClearValues, StageDesc, StageView, TargetDesc, TargetRef, TargetSet};
-use crate::render_methods::render_method_submit::EntryName;
+use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
+use crate::render::render_stages::{ClearValues, StageDesc, TargetDesc, TargetRef, TargetSet};
+use crate::render::screen_postprocess::{ScreenQuad, corner_mesh, kit_pass};
+use crate::render_methods::render_method_submit::{DrawContext, EntryName, MaterialTexture};
+use crate::render_methods::shader_pass::{DrawSlots, ShaderPass};
+use crate::sky_atm::atmosphere_fog_halo4::engine_texture;
+use blam_shade::shader_library::engine_shaders::{EngineShaderId, HALO3_DISPLACEMENT, HALO4_DISTORTION_APPLY, REACH_DISPLACEMENT};
+use blam_shade::uniform_writer::UniformValue;
 
 /// The entry point distortion particles answer.
 pub const DISTORTION_ENTRY: EntryName = EntryName("fx_distortion");
@@ -31,29 +38,41 @@ pub struct DistortionRules {
     pub size: TargetSize,
     pub format: wgpu::TextureFormat,
     pub signed: bool,
-    pub depth_test: bool,
 }
 
 impl DistortionRules {
     // Row 50 in Halo 4 (0x1427842E0) and H2A (0x142788740): view scale
     // (1, 1), DXGI format 24, the 10-bit UNORM buffer.
-    pub const HALO4: Self = Self { size: TargetSize::View, format: wgpu::TextureFormat::Rgb10a2Unorm, signed: false, depth_test: false };
+    pub const HALO4: Self = Self { size: TargetSize::View, format: wgpu::TextureFormat::Rgb10a2Unorm, signed: false };
 }
 
 pub struct Distortion {
     pub rules: DistortionRules,
-    particles: Option<EffectLayer>,
-    trails: Option<TrailLayer>,
+    particles: Option<MethodParticles>,
     native_particles: Option<H4Particles>,
     native_trails: Option<H4Trails>,
+    apply: ScreenQuad,
 }
 
 const MAP: TargetRef = TargetRef::Frame(TargetId::Distortion);
 const SNAPSHOT: TargetRef = TargetRef::Frame(TargetId::DistortionSource);
 
 impl Distortion {
-    pub fn of_layers(rules: DistortionRules, particles: Option<EffectLayer>, trails: Option<TrailLayer>) -> Self {
-        Self { rules, particles, trails, native_particles: None, native_trails: None }
+    /// `None`, with a note, if the kit lacks the shader that applies the map.
+    pub fn load(
+        cx: &LoadCx<'_>, sink: &mut SceneSink, rules: DistortionRules, particles: Option<MethodParticles>,
+    ) -> Result<Option<Self>, LoadError> {
+        let game = cx.known_game()?;
+        match apply_pass(cx, game) {
+            Ok(pass) => {
+                let apply = ScreenQuad::in_layer(sink, APPLY, Layer::Particles, pass, corner_mesh);
+                Ok(Some(Self { rules, particles, native_particles: None, native_trails: None, apply }))
+            }
+            Err(why) => {
+                cx.note(format!("effects do not distort the picture: {why}"));
+                Ok(None)
+            }
+        }
     }
 
     pub fn with_native(mut self, particles: Option<H4Particles>, trails: Option<H4Trails>) -> Self {
@@ -61,11 +80,6 @@ impl Distortion {
         self.native_particles = particles;
         self.native_trails = trails;
         self
-    }
-
-    /// Read by the frame's shader registration at load.
-    pub fn shader(&self) -> Arc<ShaderStage> {
-        distortion_apply_shader()
     }
 
     fn targets(&self, cx: &FrameContext<'_>, out: &mut Vec<TargetDesc>) {
@@ -80,25 +94,14 @@ impl Distortion {
 
     fn stages<G: FeatureGame>(&self, cx: &FrameContext<'_>, out: &mut StageList<G>, map: G::Slot, apply: G::Slot) {
         let particles = self.particles.as_ref().and_then(|particles| particles.distortion::<G>(cx));
-        let trails = self.trails.as_ref().and_then(|trails| trails.distortion::<G>(cx));
         let native_particles = self.native_particles.as_ref().and_then(|particles| particles.distortion(cx));
         let native_trails = self.native_trails.as_ref().and_then(|trails| trails.distortion(cx));
-        self.push_stages(cx, out, map, apply, [particles, trails, native_particles, native_trails].into_iter().flatten());
+        self.push_stages(cx, out, map, apply, [particles, native_particles, native_trails].into_iter().flatten());
     }
 
     fn warm<G: FeatureGame>(&self, cx: &FrameContext<'_>, out: &mut StageList<G>, map: G::Slot, apply: G::Slot) {
-        // Particles and trails share the map. Both register their materials
-        // on effect instances at load, even when no emitter lives yet.
-        let instances = cx.world.instances.iter().filter_map(|(slot, instance)| {
-            if !instance.tags.intersects(DrawableTags::PARTICLES) {
-                return None;
-            }
-            let material = cx.world.mesh(instance.mesh).desc.parts.first()?.material;
-            let passes = cx.world.material(material).passes.as_ref();
-            let particle = (passes as &dyn std::any::Any).downcast_ref::<ParticleMaterial>()?;
-            (particle.slot() == DrawSlot::Distortion).then_some(slot)
-        });
-        let effects = warm_effect_batch(&cx.input.view, Arc::new(G::effect_terms(cx)), instances);
+        // Particles and trails share the map.
+        let effects = self.particles.as_ref().and_then(|particles| particles.warm_distortion::<G>(cx));
         let particles = self.native_particles.as_ref().and_then(|particles| particles.warm_distortion(cx));
         let trails = self.native_trails.as_ref().and_then(|trails| trails.warm_distortion(cx));
         self.push_stages(cx, out, map, apply, [effects, particles, trails].into_iter().flatten());
@@ -129,21 +132,24 @@ impl Distortion {
         });
         let draw = DrawStage { entry: DISTORTION_ENTRY, overrides, ..DrawStage::default() };
         // 0x140C73400 clears row 50 to 0.5. Its 10-bit value is the
-        // 511/1023 that explicit pass 37 subtracts (0x14277FA98).
-        let rest = if native { 511.0 / 1023.0 } else if self.rules.signed { 0.0 } else { 0.5 };
-        let mut stage_view = cx.input.view;
-        stage_view.size = self.rules.size.at(stage_view.size);
+        // 511/1023 that explicit pass 37 subtracts (0x14277FA98). Halo 3's and
+        // ODST's shader has its own rest compiled in, 0x80 / 0xff.
+        let rest = if native { 511.0 / 1023.0 } else if self.rules.signed { 128.0 / 255.0 } else { 0.5 };
         let mut stage = StageDesc {
             targets: TargetSet { color: vec![MAP], depth: None, inputs: Vec::new() },
             clear: Some(ClearValues { color: Some([rest, rest, 0.0, 0.0]), ..ClearValues::default() }),
-            view: Some(Arc::new(StageView { view: stage_view, visible: None, viewport: None })),
+            // The games' viewport constant stays the whole window's over a
+            // smaller map (Reach's `ps_global_viewport_res`).
             reads: vec![(TargetRef::Depth, Read::Material)],
             ..StageDesc::draw(StageId::DistortionAccumulate, draw)
         };
-        for mut records in records {
-            // A full-size depth buffer cannot be attached to a half-size
-            // target. The particle shader tests the corresponding texel.
-            Arc::make_mut(&mut records).distortion_depth_test = self.rules.depth_test;
+        for records in records {
+            if self.particles.as_ref().is_some_and(|particles| particles.reads_fog_table(&records)) {
+                let fog = TargetRef::Frame(TargetId::FogTable);
+                if !stage.reads.iter().any(|(read, _)| *read == fog) {
+                    stage.reads.push((fog, Read::Material));
+                }
+            }
             stage = stage_with_effects(stage, records);
         }
         out.push(map, stage);
@@ -154,29 +160,91 @@ impl Distortion {
         } else {
             rest as f32
         };
-        let unfiltered = u8::from(cx.world.assets.game == Some(GameId::HaloReach)) as f32;
-        let draw = FullScreenStage {
-            shader: FullScreenShader::Pass(self.shader()),
-            // H4 explicit 37 converts offsets to pixels at 1/4 of the
-            // window's size (0x140C87BD0), then samples in pixel coordinates.
-            constants: Some(Arc::from([[stored_rest, unfiltered, if native { 0.25 } else { 1.0 }, 0.0]])),
-        };
-        out.push(apply, StageDesc {
-            targets: TargetSet { color: vec![TargetRef::Hdr], depth: None, inputs: vec![MAP, SNAPSHOT] },
-            // A zero offset discards the fragment.
-            content: Content::Keep,
-            ..StageDesc::full_screen(StageId::DistortionApply, draw)
-        });
+        let numbers = DrawOverrides { values: vec![(None, REST, OverrideValue::Float(stored_rest))], ..DrawOverrides::default() };
+        let targets = TargetSet { color: vec![TargetRef::Hdr], ..TargetSet::default() };
+        // The coverage of an object's page is in the alpha, and moves too.
+        // Halo 3 leaves out a pixel without an offset.
+        let applied = self.apply.draw(StageId::DistortionApply, &cx.input.view, targets, &[MAP, SNAPSHOT], numbers);
+        out.push(apply, StageDesc { content: Content::Keep, ..applied });
     }
+}
+
+const APPLY: EntryName = EntryName("distortion apply");
+
+/// The offset at rest as the map stores it. No shader has a member of this
+/// name: Reach's and Halo 4's constants are worked out of it.
+const REST: &str = "distortion rest";
+
+const REACH_NAMES: [&str; 2] = ["vs_resolution_constants", "distort_constants"];
+const HALO4_NAMES: [&str; 4] = ["vs_resolution_constants", "ps_screen_constants", "ps_distort_constants", "ps_window_bounds"];
+
+fn apply_shader(game: GameId) -> Result<EngineShaderId, String> {
+    match game {
+        GameId::Halo3 | GameId::Halo3Odst => Ok(HALO3_DISPLACEMENT),
+        GameId::HaloReach => Ok(REACH_DISPLACEMENT),
+        GameId::Halo4 | GameId::Halo2Amp => Ok(HALO4_DISTORTION_APPLY),
+        GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => Err(format!("{game:?} has no distortion")),
+    }
+}
+
+fn apply_pass(cx: &LoadCx<'_>, game: GameId) -> Result<Arc<ShaderPass>, String> {
+    let materials = cx.materials().map_err(|why| why.to_string())?;
+    let row = apply_shader(game)?;
+    let named = |names: &[&'static str]| engine_texture(materials, row, 0, names).map_err(|why| why.to_string());
+    let map = named(&["displacement_sampler", "ps_displacement_sampler", "ps_displacement_sampler_texture", "ps_displacement_samplerTexture"])?;
+    let picture = named(&["ldr_buffer", "ps_ldr_buffer", "ps_ldr_buffer_texture", "ps_ldr_bufferTexture"])?;
+    let pass = kit_pass(materials, APPLY, row)?
+        .texture(map, MaterialTexture::frame(MAP, SamplerState::bilinear_clamp()))
+        .texture(picture, MaterialTexture::frame(SNAPSHOT, SamplerState::bilinear_clamp()));
+    // The games' offsets run down the picture, the stored rows up.
+    let pass = match game {
+        GameId::Halo3 => pass.value("ps_displacement_screen_constants", UniformValue::Vec4([0.0, 0.0, 1.0, -1.0])),
+        GameId::Halo3Odst => pass.value("screen_constants", UniformValue::Vec4([0.0, 0.0, 1.0, -1.0])),
+        GameId::HaloReach => pass.draw_values(&REACH_NAMES, Arc::new(write_reach)),
+        GameId::Halo4 | GameId::Halo2Amp => pass.draw_values(&HALO4_NAMES, Arc::new(write_halo4)),
+        GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => pass,
+    };
+    pass.build()
+}
+
+fn stored_rest(draw: &DrawContext<'_>) -> f32 {
+    let given = draw.overrides.and_then(|overrides| overrides.values.iter().find(|(_, name, _)| *name == REST));
+    if let Some((_, _, OverrideValue::Float(rest))) = given { *rest } else { 0.5 }
+}
+
+/// The shader's factor from the map to pixels and what it adds, for `share` of
+/// the picture at an offset of 1.
+fn to_pixels([width, height]: [f32; 2], share: f32, rest: f32) -> [f32; 4] {
+    let [x, y] = [width * share, -height * share];
+    [x, y, -x * rest, -y * rest]
+}
+
+/// `0x140BAB090`. The vertex stage is half a pixel past the middle of a pixel,
+/// from where a read of a whole texel would fall to either side: the half goes
+/// off again.
+fn write_reach(draw: &DrawContext<'_>, slots: &mut DrawSlots<'_>) {
+    let size = draw.view.size.map(|side| side.max(1) as f32);
+    let [width, height] = size;
+    let [x, y, add_x, add_y] = to_pixels(size, 1.0, stored_rest(draw));
+    slots.set(0, UniformValue::Vec4([width, height, width.recip(), height.recip()]));
+    slots.set(1, UniformValue::Vec4([x, y, add_x - 0.5, add_y - 0.5]));
+}
+
+/// `0x140C87BD0`: a quarter of the window's size.
+fn write_halo4(draw: &DrawContext<'_>, slots: &mut DrawSlots<'_>) {
+    let size = draw.view.size.map(|side| side.max(1) as f32);
+    let [width, height] = size;
+    slots.set(0, UniformValue::Vec4([width, height, width.recip(), height.recip()]));
+    slots.set(1, UniformValue::Vec4([width.recip(), height.recip(), 1.0, 1.0]));
+    slots.set(2, UniformValue::Vec4(to_pixels(size, 0.25, stored_rest(draw))));
+    slots.set(3, UniformValue::Vec4([0.5, 0.5, width - 0.5, height - 0.5]));
 }
 
 impl LayerOutput for Distortion {
     fn rebase(&mut self, at: SceneBase) {
+        self.apply.rebase(at);
         if let Some(particles) = &mut self.particles {
             particles.rebase(at);
-        }
-        if let Some(trails) = &mut self.trails {
-            trails.rebase(at);
         }
         if let Some(particles) = &mut self.native_particles {
             particles.rebase(at);
@@ -209,68 +277,29 @@ distortion_feature!(Halo3Game, Halo3Slot::DistortionMap, Halo3Slot::DistortionAp
 distortion_feature!(ReachGame, ReachSlot::DistortionMap, ReachSlot::DistortionApply);
 distortion_feature!(Halo4Game, Halo4Slot::DistortionMap, Halo4Slot::DistortionApply);
 
-pub fn distortion_apply_shader() -> Arc<ShaderStage> {
-    static APPLY: LazyLock<Arc<ShaderStage>> = LazyLock::new(|| {
-        ShaderStage::wgsl("distortion apply", APPLY_WGSL, "fs_distortion_apply")
-    });
-    APPLY.clone()
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::screen_postprocess::assert_kit_pass;
 
-/// A distortion particle's draw state: added into the target, no depth test
-/// or write (`setup_targets_distortion(.., false)`), both faces.
-pub(crate) fn distortion_state() -> PassState {
-    let add = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
-    PassState {
-        blend: [BlendKey::new(Some(wgpu::BlendState { color: add, alpha: add })); 4],
-        depth_write: false,
-        depth_compare: CompareKey::new(wgpu::CompareFunction::Always),
-        cull: CullKey::NONE,
-        write_mask: [wgpu::ColorWrites::ALL.bits() as u8; 4],
-        ..PassState::default()
+    #[test]
+    fn the_kits_name_what_the_resolve_sets() {
+        let textures = ["displacement_sampler", "ldr_buffer"];
+        assert_kit_pass(GameId::Halo3, HALO3_DISPLACEMENT, &["ps_displacement_screen_constants"], &textures);
+        assert_kit_pass(GameId::Halo3Odst, HALO3_DISPLACEMENT, &["screen_constants"], &textures);
+        assert_kit_pass(GameId::HaloReach, REACH_DISPLACEMENT, &REACH_NAMES, &textures);
+        for game in [GameId::Halo4, GameId::Halo2Amp] {
+            assert_kit_pass(game, HALO4_DISTORTION_APPLY, &HALO4_NAMES, &["ps_displacement_sampler", "ps_ldr_buffer"]);
+        }
+    }
+
+    /// What the map holds at rest moves nothing.
+    #[test]
+    fn a_map_at_rest_moves_nothing() {
+        for rest in [0.5, 32768.0 / 65535.0, 511.0 / 1023.0] {
+            let [x, y, add_x, add_y] = to_pixels([1920.0, 1080.0], 0.25, rest);
+            assert_eq!([rest * x + add_x, rest * y + add_y], [0.0; 2]);
+            assert_eq!([x, y], [480.0, -270.0]);
+        }
     }
 }
-
-const APPLY_WGSL: &str = r#"
-@group(0) @binding(0) var displacement_map: texture_2d<f32>;
-@group(0) @binding(1) var scene_copy: texture_2d<f32>;
-// Rest offset as stored by the attachment, and point sampling for Reach.
-@group(0) @binding(2) var<uniform> rules: vec4<f32>;
-
-// One texel of `map`'s top-left `extent`, clamped inside it, less `rest`.
-fn texel(map: texture_2d<f32>, at: vec2<i32>, extent: vec2<i32>, rest: vec4<f32>) -> vec4<f32> {
-    return textureLoad(map, clamp(at, vec2<i32>(0), extent - vec2<i32>(1)), 0) - rest;
-}
-
-// A bilinear, clamped read of `map`'s top-left `extent` texels at `uv`
-// (0..1 across them), each texel less `rest` first, so a field at rest
-// reads exactly zero.
-fn bilinear(map: texture_2d<f32>, uv: vec2<f32>, extent: vec2<i32>, rest: vec4<f32>) -> vec4<f32> {
-    let p = uv * vec2<f32>(extent) - vec2<f32>(0.5);
-    let base = floor(p);
-    let f = p - base;
-    let i = vec2<i32>(base);
-    let a = texel(map, i, extent, rest);
-    let b = texel(map, i + vec2<i32>(1, 0), extent, rest);
-    let c = texel(map, i + vec2<i32>(0, 1), extent, rest);
-    let d = texel(map, i + vec2<i32>(1, 1), extent, rest);
-    return mix(mix(a, b, vec4<f32>(f.x)), mix(c, d, vec4<f32>(f.x)), vec4<f32>(f.y));
-}
-
-@fragment
-fn fs_distortion_apply(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
-    let full = vec2<i32>(textureDimensions(scene_copy));
-    let uv = frag.xy / vec2<f32>(full);
-    let drawn = vec2<i32>(textureDimensions(displacement_map));
-    let rest = vec4<f32>(rules.xx, 0.0, 0.0);
-    let displacement = bilinear(displacement_map, uv, drawn, rest).xy;
-    if (dot(displacement, displacement) <= 0.0) {
-        discard;
-    }
-    // The game's v runs down the frame, these rows up.
-    let moved = uv + vec2<f32>(displacement.x, -displacement.y) * rules.z;
-    if (rules.y > 0.5) {
-        return texel(scene_copy, vec2<i32>(moved * vec2<f32>(full)), full, vec4<f32>(0.0));
-    }
-    return bilinear(scene_copy, moved, full, vec4<f32>(0.0));
-}
-"#;

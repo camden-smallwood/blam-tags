@@ -11,16 +11,17 @@ serde_json = "1"
 flate2 = "1"
 # The constant blocks handed to a shader are plain bytes.
 bytemuck = { version = "1", features = ["derive"] }
-# `test-support`: the naga check, for the tests of crates that build passes
-# from these translations (Baboon's, blam-render's).
-naga = { version = "=30.0.2", features = ["glsl-in", "wgsl-in", "msl-out", "spv-out", "hlsl-out", "wgsl-out"], optional = true }
+# A compute stage with atomics or barriers, which naga does not read from GLSL,
+# is finished on naga's module and written as WGSL.
+naga = { version = "=30.0.2", features = ["glsl-in", "wgsl-in", "wgsl-out"] }
 
 [features]
 # What a host's own tests reach across the crate line: the naga check and the
 # translation cache's test switches. Enable from `[dev-dependencies]` only.
-test-support = ["naga"]
-# The naga check of a translated shader.
-naga = ["dep:naga"]
+test-support = ["naga-check"]
+# The naga check of a translated shader, for the tests of crates that build
+# passes from these translations (Baboon's, blam-render's).
+naga-check = ["naga/msl-out", "naga/spv-out", "naga/hlsl-out"]
 
 [dev-dependencies]
 # Kit gating and scratch folders for the kit tests.

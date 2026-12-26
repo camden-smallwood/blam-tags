@@ -14,7 +14,7 @@ use super::ClothDefinition;
 use crate::effects::effect_world::{PartKey, RunningPart, WorldStep};
 use crate::effects::surroundings::WindUse;
 use crate::game::world_clock::Discontinuity;
-use crate::objects::antennas::{ClassicSleep, PosedWidget, in_view};
+use crate::objects::antennas::{ClassicSleep, PosedWidget, carrier_in_view};
 use crate::objects::flags_halo1::{self, RunningFlag};
 use crate::objects::object_attachments::{Carried, CarriedSource};
 use crate::objects::object_markers::{MarkerAt, MarkerFallback, MarkerRule};
@@ -125,7 +125,7 @@ impl ClothWorld {
                 let radius = (f32::from(flag.width) * flag.cell[0]).abs() + (f32::from(flag.height) * flag.cell[1]).abs();
                 run.posed.bounds = BoundingSphere { center: origin, radius };
                 let planes = frustums.get_or_insert_with(|| cx.moment.eyes.iter().map(View::frustum).collect::<Vec<_>>());
-                let visible = run.posed.shown && in_view(planes, &run.posed.bounds);
+                let visible = run.posed.shown && carrier_in_view(planes, cx.states, object);
                 run.attachments.clear();
                 run.attachments.extend(run.markers.flag.iter().map(|marker| position_of(cx.states.marker(marker))));
                 if run.attachments.is_empty() {
@@ -174,7 +174,7 @@ impl ClothWorld {
                     if definition.rules.settles_new_sheet {
                         running.pin(definition, &run.pins);
                         for _ in 0..NEW_SHEET_RELAXATIONS {
-                            running.relax(definition, &run.pins);
+                            running.relax_once(definition, &run.pins);
                         }
                     } else {
                         // The first picture pays the same pre-roll as a still preview.
@@ -309,13 +309,14 @@ impl PinMarkers {
     }
 }
 
-/// Halo 3 0x1409E3BE0 and ODST 0x140A8A490: distance changes which ticks
-/// run, but it does not accrue more time for a subsequent step.
+/// Halo 3 0x1409E3BE0, ODST 0x140A8A490 and Halo 4 0x1412F63C0: distance, by
+/// the observer's own scale, changes which ticks run, but it does not accrue
+/// more time for a subsequent step.
 fn cloth_cadence(distance_lod: bool, moving: bool, center: [f32; 3], eyes: &[View]) -> u64 {
     if !distance_lod || moving {
         return 1;
     }
-    let distance = eyes.iter().map(|eye| length(minus(center, eye.position)) * eye.fov_scale).reduce(f32::min).unwrap_or(f32::INFINITY);
+    let distance = eyes.iter().map(|eye| length(minus(center, eye.position)) * eye.observer_scale).reduce(f32::min).unwrap_or(f32::INFINITY);
     if distance > 20.0 { 8 } else if distance > 15.0 { 4 } else if distance > 10.0 { 2 } else { 1 }
 }
 
@@ -343,19 +344,24 @@ struct RunningCloth {
 
 impl RunningCloth {
     fn tick(&mut self, cloth: &ClothDefinition, pins: &[(usize, [f32; 3])], spheres: &[([f32; 3], f32)], wind: [f32; 3]) {
-        if cloth.rules.relaxes_by_pull {
-            self.relax_pulling(cloth, pins);
-        } else {
-            self.relax(cloth, pins);
-        }
+        self.relax_once(cloth, pins);
         self.collide(spheres);
         self.integrate(cloth, wind, pins);
         self.calculate_normals(cloth);
     }
 
-    /// `cloth_reset_flag_to_default_positions`. Halo 2 and 3 move the sheet up
-    /// to its first pin; Reach's (the 360's 0x82C90BF8) leaves it at the
-    /// world's origin, for `pin` to carry to the object.
+    /// The game's own relaxation.
+    fn relax_once(&mut self, cloth: &ClothDefinition, pins: &[(usize, [f32; 3])]) {
+        if cloth.rules.relaxes_by_pull {
+            self.relax_pulling(cloth, pins);
+        } else {
+            self.relax(cloth, pins);
+        }
+    }
+
+    /// `cloth_reset_flag_to_default_positions`. Halo 3 moves the sheet up to
+    /// its first pin; Halo 2's (0xA53150) and Reach's (the 360's 0x82C90BF8)
+    /// leave it at the world's origin, for `pin` to carry to the object.
     pub fn at_rest(cloth: &ClothDefinition, pins: &[(usize, [f32; 3])], center: [f32; 3]) -> Self {
         let shift = if cloth.rules.rests_at_first_pin {
             pins.first().map(|pin| pin.1).unwrap_or([0.0; 3])
@@ -396,7 +402,7 @@ impl RunningCloth {
         held
     }
 
-    /// `cloth_enforce_attachments`. Reach's first carries the whole sheet
+    /// `cloth_enforce_attachments`. Halo 2's and Reach's first carries the whole sheet
     /// with the object's bounding sphere, where that has jumped.
     pub fn pin(&mut self, cloth: &ClothDefinition, pins: &[(usize, [f32; 3])]) {
         if cloth.rules.follows_center {
@@ -594,9 +600,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn halo3_cloth_uses_the_nearest_scaled_eye_and_never_defers_a_moving_sheet() {
-        let near = View { position: [22.0, 0.0, 0.0], fov_scale: 0.5, ..View::default() };
-        let far = View { position: [21.0, 0.0, 0.0], ..View::default() };
+    fn a_cloth_uses_the_nearest_eye_by_the_observers_scale_and_never_defers_a_moving_sheet() {
+        let near = View { position: [22.0, 0.0, 0.0], fov_scale: 0.785, observer_scale: 0.5, ..View::default() };
+        let far = View { position: [21.0, 0.0, 0.0], fov_scale: 0.785, ..View::default() };
+        const { assert!(ClothRules::HALO4.distance_cadence && ClothRules::H2A.distance_cadence) };
         assert_eq!(cloth_cadence(true, false, [0.0; 3], &[far]), 8);
         assert_eq!(cloth_cadence(true, false, [0.0; 3], &[far, near]), 2);
         assert_eq!(cloth_cadence(true, true, [0.0; 3], &[far]), 1);
@@ -747,7 +754,7 @@ mod tests {
     fn halo_2_links_pull_a_stretched_sheet_back_with_the_pin_held() {
         let (cloth, _, pins) = hung(&ClothRules::HALO2);
         let pins = &pins[..1];
-        let mut running = RunningCloth::at_rest(&cloth, pins, [0.0; 3]);
+        let mut running = RunningCloth::at_rest(&cloth, pins, pins[0].1);
         running.places[15][1] += 0.3;
         for _ in 0..200 {
             running.relax_pulling(&cloth, pins);
@@ -807,6 +814,22 @@ mod tests {
         assert_eq!(moved.places[15], far.places[15]);
     }
 
+    /// Halo 2 carries a sheet too when its object's sphere has jumped by more
+    /// than 0.4 (0xA53BA0), as Reach does, so a flag that a teleport or a skipped
+    /// stretch of time took far off is not dragged there through the level.
+    #[test]
+    fn a_halo_2_sheet_jumps_with_its_object() {
+        let (cloth, mut running, _) = hung(&ClothRules::HALO2);
+        running.center = [50.0, 0.0, 0.0];
+        running.pin(&cloth, &[]);
+        assert_eq!(running.places[15], [cloth.places[15][0] + 50.0, cloth.places[15][1], cloth.places[15][2]]);
+        assert_eq!(running.last[15], running.places[15], "without a speed of its own");
+        let there = running.places.clone();
+        running.center = [50.3, 0.0, 0.0];
+        running.pin(&cloth, &[]);
+        assert_eq!(running.places, there, "less than that pulls at the pins alone");
+    }
+
     use crate::tag_files::test_kits;
     use blam_tags::game::GameId;
 
@@ -844,8 +867,8 @@ mod tests {
         fn light(&self, at: [f32; 3]) -> crate::effects::surroundings::SurroundingLight {
             self.0.light(at)
         }
-        fn sheltered(&self, at: [f32; 3]) -> bool {
-            self.0.sheltered(at)
+        fn sheltered(&self, at: [f32; 3], top: f32) -> bool {
+            self.0.sheltered(at, top)
         }
         fn light_listing(&self, search: &crate::objects::light_locations::LightSearch) -> Option<crate::objects::light_locations::LightListing> {
             self.0.light_listing(search)

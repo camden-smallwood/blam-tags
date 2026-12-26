@@ -19,6 +19,7 @@ use blam_tags::math::real_math::{dot, unit_or_unchanged as normalize};
 use blam_tags::math::real_math::{BoundingSphere, distance};
 
 use crate::objects::light_priority::LightPriority;
+use crate::objects::light_rules::LightRules;
 use crate::render::rasterizer_performance_throttles::{BudgetRules, StepGate};
 use crate::render::render_view::View;
 
@@ -34,6 +35,9 @@ pub struct LightChoiceRules {
     /// Halo 4 and Halo 2 Anniversary: a light the level places is off past its
     /// own `fade out distance`; this one where its tag names none.
     pub cut: Option<f32>,
+    /// Halo 4 and Halo 2 Anniversary: the level's throttle times both distances
+    /// of each light's camera fade; 1 elsewhere.
+    pub fade_scale: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +57,15 @@ pub fn halo3_light_priority(priority: LightPriority, sphere: &BoundingSphere, vi
     let share = (sphere.radius / (2.0 * distance * view.fov_scale.max(1e-6))).clamp(0.0, 1.0).powf(priority.power);
     let priority = (1.0 - share) * priority.far + share * priority.near;
     (priority, ((priority - 0.3) * 5.0).clamp(0.0, 1.0))
+}
+
+/// Whether a view collects a light, for its light and for its flare
+/// (`light_theoretically_produces_light`, Halo 3 Sapien `0x140968210`, ODST
+/// Sapien `0x140A04ED0`): one too dark or faded out by distance leaves its place
+/// to another, `never priority cull` or not. The flares are submitted from the
+/// collected lights alone (Halo 3 Sapien `0x140840B70`).
+pub fn halo3_gives_light(color: [f32; 3], distance_fade: f32) -> bool {
+    distance_fade > 0.0 && LightRules::HALO3.dark.lets(color)
 }
 
 /// `add_simple_light_to_draw_list`'s fallbacks (the object viewer's): a range of 5 and a cone of 0.5 for none.
@@ -272,6 +285,13 @@ impl Default for SimpleLightRows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dark_or_distant_light_is_not_collected() {
+        assert!(halo3_gives_light([0.0, 0.09, 0.0], 0.1));
+        assert!(!halo3_gives_light([0.08; 3], 1.0));
+        assert!(!halo3_gives_light([1.0; 3], 0.0));
+    }
 
     /// Frames with the clock at 0, which take a step each. What each light
     /// draws at, by its number; 0 for one that is not drawn.

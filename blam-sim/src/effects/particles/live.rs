@@ -1,12 +1,11 @@
 //! The live particles of a system, each as the card's update shader leaves it:
 //! what a renderer packs and expands into sprites itself.
 
+use crate::effects::effect_lightprobe::lightmap_tint;
 use crate::effects::particles::property::ParticleProperty;
-use crate::effects::particles::look::h2_system_color;
 use crate::effects::particles::shader::below_one;
 use crate::effects::particles::sim::EmitterNow;
 use crate::effects::particles::system::ParticleSystemDefinition;
-use crate::effects::particles::vertices::lightmap_tint;
 use crate::render::render_exposure::probe_of_lighting;
 use crate::render::render_view::View;
 
@@ -22,9 +21,6 @@ pub struct LiveParticle {
     pub aspect: f32,
     pub random: [f32; 4],
     pub random2: [f32; 4],
-    /// The non-material sprite path selects its registration and mirrors by these.
-    pub sequence: usize,
-    pub flips: [bool; 3],
     pub physical_rotation: f32,
     pub manual_rotation: f32,
     pub animated_frame: f32,
@@ -84,9 +80,6 @@ impl ParticleSystemDefinition {
         let EmitterNow { emitter, particles, state: base, frame: (place, [forward, left, up]), surroundings, .. } = *now;
         let white = emitter.update_terms.as_ref().and_then(|terms| terms.white_point());
         let initial = surroundings.map_or([1.0; 3], |light| {
-            if self.rules.halo2_layout {
-                return h2_system_color(look.h2_lighting, light.ambient, light.diffuse).map(|value| (2.0 * value).min(1.0));
-            }
             let tint = match (look.tint_from_lightmap, look.later_look) {
                 (false, _) => [1.0; 3],
                 (true, false) => lightmap_tint(&light.probe),
@@ -117,8 +110,6 @@ impl ParticleSystemDefinition {
                 aspect: look.aspect.scalar(&state) * aspect_factor,
                 random: [mirror(particle.flip[0]), mirror(particle.flip[1]), first, second],
                 random2: [third, fourth, fifth, sixth],
-                sequence: particle.sequence,
-                flips: particle.flip,
                 physical_rotation: if emitter.rotation_given { 0.0 } else { particle.rotation.rem_euclid(1.0) },
                 manual_rotation: emitter.rotation.scalar(&state).rem_euclid(1.0),
                 animated_frame: particle.frame.rem_euclid(1.0),
@@ -154,17 +145,82 @@ impl ParticleSystemDefinition {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use blam_tags::math::real_math::IDENTITY3;
+
+    use super::*;
     use crate::effects::effect_world::PartKey;
     use crate::effects::particles::emitter::Emitter;
-    use crate::effects::particles::property::ParticleProperty;
+    use crate::effects::particles::look::ParticleLook;
+    use crate::effects::particles::property::ParticleState;
     use crate::effects::particles::rules::{ParticlePool, ParticleRules};
-    use crate::effects::particles::sim::ParticleWorld;
-    use crate::effects::particles::system::ParticleSystemDefinition;
-    use crate::render::render_view::View;
+    use crate::effects::particles::sim::{Particle, ParticleWorld};
+    use crate::effects::surroundings::SurroundingLight;
+
+    /// What is live of `count` white particles along x, one a unit, oldest first,
+    /// of a Halo 3 system with `look`.
+    fn live(look: ParticleLook, newest_first: bool, count: usize, surroundings: Option<SurroundingLight>) -> Vec<LiveParticle> {
+        let white = || ParticleProperty::fixed_color(0xFFFF_FFFF).expect("a constant color");
+        let emitter = Emitter { tint: white(), ..Emitter::for_test() };
+        let system = ParticleSystemDefinition {
+            look: Arc::new(ParticleLook { color: white(), ..look }),
+            newest_first,
+            ..ParticleSystemDefinition::for_test(&ParticleRules::HALO3, vec![emitter])
+        };
+        let particles: Vec<Particle> = (0..count)
+            .map(|at| Particle { id: at as u64, position: [at as f32, 0.0, 0.0], inverse_lifespan: 0.5, ..Particle::default() })
+            .collect();
+        let now = EmitterNow {
+            emitter: &system.emitters[0],
+            particles: &particles,
+            state: ParticleState::default(),
+            frame: ([0.0; 3], IDENTITY3),
+            center: [0.0; 3],
+            time: 0.5,
+            surroundings,
+        };
+        system.live_emitter(&now, &View::default()).particles
+    }
+
+    /// Reach's particles draw newest first (its card rows,
+    /// `c_particle_emitter_gpu::render`), unless `render in spawn order`: the
+    /// spawn order reversed. Control: the spawn-order draw.
+    #[test]
+    fn a_newest_first_system_draws_its_particles_in_reverse_spawn_order() {
+        let drawn = |newest_first: bool| live(ParticleLook::for_test(), newest_first, 5, None).iter().map(|particle| particle.position[0]).collect::<Vec<_>>();
+        assert_eq!(drawn(true), [4.0, 3.0, 2.0, 1.0, 0.0]);
+        assert_eq!(drawn(false), [0.0, 1.0, 2.0, 3.0, 4.0], "control: the spawn order");
+        const { assert!(ParticleRules::REACH.draws_newest_first && !ParticleRules::HALO3.draws_newest_first) };
+    }
+
+    /// With `BLAM_TEST_H3EK`: brute_mist sets `tint from diffuse texture`
+    /// (its appearance flags in the kit), brute_fluid_spray does not, and a
+    /// tinted particle's color is multiplied by the lighting sample's diffuse
+    /// (`initialize_particle`, Ares `particle_definitions.cpp:230`).
+    #[test]
+    fn kit_halo3_brute_mist_is_tinted_by_the_diffuse_sample() {
+        let Some(kit) = crate::tag_files::test_kits::kit(blam_tags::game::GameId::Halo3) else { return };
+        let tags = kit.tags();
+        let look = |path: &str| tags.runtime::<ParticleLook>((b"prt3", path), &()).unwrap_or_else(|error| panic!("{path}: {error}"));
+        assert!(look(r"fx\particles\material\blood\brute_mist").tint_from_diffuse, "brute_mist is tinted from the diffuse texture");
+        assert!(!look(r"fx\particles\material\blood\brute_fluid_spray").tint_from_diffuse, "control: brute_fluid_spray is not");
+
+        let colors = |tinted: bool, diffuse: [f32; 3]| -> Vec<[f32; 4]> {
+            let light = SurroundingLight { diffuse, ambient: [0.25; 3], probe: [[0.0; 4]; 10], intensity: None, color: None };
+            let look = ParticleLook { tint_from_diffuse: tinted, ..ParticleLook::for_test() };
+            live(look, false, 3, Some(light)).iter().map(|particle| particle.color).collect()
+        };
+        let all = |drawn: Vec<[f32; 4]>, wanted: [f32; 4]| {
+            drawn.len() == 3 && drawn.iter().flat_map(|color| color.iter().zip(&wanted)).all(|(a, b)| (a - b).abs() < 1e-5)
+        };
+        assert!(all(colors(true, [1.0; 3]), [1.0; 4]));
+        assert!(all(colors(true, [0.5, 0.25, 1.0]), [0.5, 0.25, 1.0, 1.0]));
+        assert!(all(colors(false, [0.5, 0.25, 1.0]), [1.0; 4]), "control: no flag, no tint");
+    }
 
     /// A system's live particles are handed over every one, in one emitter at
-    /// its location, with their alpha whole. Whether a system draws them or its
-    /// own quads is the renderer's choice (blam-render's `expands_on_gpu`).
+    /// its location, with their alpha whole.
     #[test]
     fn a_material_system_hands_over_every_live_particle() {
         let constant = |value: f32| ParticleProperty::fixed(value).expect("a constant");

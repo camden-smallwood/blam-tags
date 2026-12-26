@@ -259,6 +259,14 @@ pub struct Dx9Pass {
     pub switches: H2ShaderSwitches,
 }
 impl Dx9Pass {
+    /// Whether a surface draws it: one that names no vertex shader is passed
+    /// over (`rasterizer_visible_section_build_rendered_geometry`, M
+    /// `0x9493D0`). `lightmap_tex_env_no_bump` keeps a plain white stub for
+    /// objects that way. A HUD widget brings its own vertices and draws it.
+    pub fn draws_geometry(&self) -> bool {
+        !self.vertex_shader.is_empty()
+    }
+
     /// How often the map of the bitmap parameter `name` repeats along u and v
     /// before anything animates it.
     pub fn scale(&self, name: &str) -> [f32; 2] {

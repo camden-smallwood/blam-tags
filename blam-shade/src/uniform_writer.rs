@@ -59,6 +59,12 @@ impl<'a> UniformWriter<'a> {
     pub fn new(block: &'a UniformBlock, out: &'a mut [u8]) -> Self {
         debug_assert!(out.len() >= block.size as usize, "{} bytes for a block of {}", out.len(), block.size);
         out.fill(0);
+        Self::over(block, out)
+    }
+
+    /// Over bytes that already hold the block: a member nobody writes keeps its
+    /// value.
+    pub fn over(block: &'a UniformBlock, out: &'a mut [u8]) -> Self {
         Self { members: &block.members, bytes: out }
     }
 

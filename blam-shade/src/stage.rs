@@ -19,12 +19,14 @@ pub enum StageSource {
     Wgsl(Arc<str>),
     /// GLSL 450, entry `main` (what the HLSL emitter writes).
     Glsl { source: Arc<str>, fragment: bool },
+    /// The same for a compute stage.
+    Compute(Arc<str>),
 }
 
 impl StageSource {
     pub fn text(&self) -> &Arc<str> {
         match self {
-            Self::Wgsl(source) | Self::Glsl { source, .. } => source,
+            Self::Wgsl(source) | Self::Glsl { source, .. } | Self::Compute(source) => source,
         }
     }
 }
@@ -51,6 +53,7 @@ impl ShaderStage {
             StageSource::Wgsl(text) => (0_u8, &**text).hash(&mut hasher),
             StageSource::Glsl { source, fragment: false } => (1_u8, &**source).hash(&mut hasher),
             StageSource::Glsl { source, fragment: true } => (2_u8, &**source).hash(&mut hasher),
+            StageSource::Compute(source) => (3_u8, &**source).hash(&mut hasher),
         }
         entry.hash(&mut hasher);
         #[cfg(debug_assertions)]
@@ -58,7 +61,7 @@ impl ShaderStage {
             StageSource::Glsl { source, fragment: true } => {
                 crate::hlsl::emit::texels_read_by_position(source).into_iter().map(Box::from).collect()
             }
-            StageSource::Glsl { fragment: false, .. } | StageSource::Wgsl(_) => Box::default(),
+            StageSource::Glsl { fragment: false, .. } | StageSource::Compute(_) | StageSource::Wgsl(_) => Box::default(),
         };
         Arc::new(Self {
             id: ShaderId(hasher.finish()),
@@ -113,6 +116,8 @@ mod tests {
         let glsl = |fragment| ShaderStage::new("one", StageSource::Glsl { source: "fn a() {}".into(), fragment }, "a").id();
         assert_ne!(stage.id(), glsl(false));
         assert_ne!(glsl(false), glsl(true));
+        let compute = ShaderStage::new("one", StageSource::Compute("fn a() {}".into()), "a").id();
+        assert!(![stage.id(), glsl(false), glsl(true)].contains(&compute));
     }
 
     #[test]

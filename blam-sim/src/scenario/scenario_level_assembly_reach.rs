@@ -136,7 +136,7 @@ fn direction_lut(tags: &Tags) -> Vec<[f32; 3]> {
 }
 
 /// Reach's own part.
-pub(super) fn reach_level_assembly(job: &mut AssemblyJob<'_>, cubemaps: &[Option<ClusterCubemaps>]) -> Result<ReachLevelAssembly, LevelError> {
+pub(super) fn reach_level_assembly(job: &mut AssemblyJob<'_>, cubemaps: &[Option<ClusterCubemaps>], patchy: bool) -> Result<ReachLevelAssembly, LevelError> {
     let (level, tags) = (job.level, job.tags);
     let inputs: Vec<_> = level.bsps.iter().enumerate().collect();
     let mut bsps = par_map(&inputs, job.threads, |&(index, bsp)| {
@@ -152,7 +152,7 @@ pub(super) fn reach_level_assembly(job: &mut AssemblyJob<'_>, cubemaps: &[Option
     job.done("water")?;
 
     let atmosphere = Arc::new(reach_atmosphere_load(tags, level));
-    let patchy = PatchyFogGlobals::read(tags, level.scenario.settings.atmosphere_globals.as_ref());
+    let patchy = patchy.then(|| PatchyFogGlobals::read(tags, level.scenario.settings.atmosphere_globals.as_ref())).flatten();
     let planar_fogs = planar_fogs(level, tags);
     job.done("atmosphere")?;
 

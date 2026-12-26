@@ -3,6 +3,7 @@
 use super::cheap_particles_reach::CheapParticleWorld;
 use super::classic_effects::ClassicEffectWorld;
 use super::decals_halo2::request_decals_halo2;
+use super::decals_reach::request_decals_reach;
 use super::effects::definition::{EffectPartKind, RunnableDefinitions};
 use super::effects::projectiles::ProjectileWorld;
 use super::effect_lightprobe::{EffectLight, effect_light};
@@ -15,6 +16,7 @@ use super::particle_systems_halo1::CeParticleSystemDefinition;
 use super::particles::{ParticleSystemDefinition, ParticleWorld, collision_heap::ParticleHeap};
 use super::ripples::RippleWorld;
 use super::screen_effect::{ScreenEffectDefinition, ScreenEffectWorld};
+use super::effect_globals::EffectPriority;
 use super::surroundings::Surroundings;
 use super::tracers_halo4::TracerWorld;
 use super::trail_world::{TrailDefinition, TrailWorld};
@@ -131,6 +133,10 @@ pub struct DecalRequest {
     /// The object of the effect that made it: a view that hides its type
     /// leaves it out.
     pub owner: Option<ObjectIndex>,
+    /// Reach: what the budgets of `effect_globals` leave it.
+    pub priority: EffectPriority,
+    /// Reach: how far along its cast an object stands in the way.
+    pub object_ahead: Option<f32>,
 }
 
 pub(crate) struct WorldStep<'a> {
@@ -237,6 +243,9 @@ fn camo_adds(states: &ObjectStates, started: &StartedEffects, out: &mut Vec<Camo
         let EffectPartKind::Camo(definition) = &part.part.kind else { continue };
         let Some(age) = part.age(time) else { continue };
         let EffectHost::Object(at) = &part.run.host else { continue };
+        if started.hides(part.run, states) {
+            continue;
+        }
         let (active, shadow) = definition.evaluate(age, time as f32, states.functions(at.object));
         if active == 0 && shadow == 0 {
             continue;
@@ -302,6 +311,8 @@ impl EffectWorld {
         }
         self.follow_permutations(states);
         let Some(around) = self.around.as_deref() else { return };
+        // What nobody took: an object of its own has nothing to lay decals on.
+        self.decals.clear();
         self.started.step(states, moment);
         camo_adds(states, &self.started, &mut self.camo);
         self.projectiles.step(&mut self.started, states, around, moment);
@@ -322,6 +333,7 @@ impl EffectWorld {
         self.antennas.step(&cx);
         self.cloths.step(&cx);
         request_decals_halo2(&cx, &mut self.decals);
+        request_decals_reach(&cx, &mut self.decals);
         self.decals.extend(self.classic.take_decals());
         self.classic.start_effects(&mut self.started);
     }
@@ -567,7 +579,7 @@ fn runnable(carried: &CarriedThings, started: &StartedEffects, global_screen: Op
         };
         Arc::clone(look)
     };
-    out.ce_looks.extend(carried.widgets.iter().map(|widget| widget_look(&widget.definition)));
+    out.ce_widgets.extend(carried.widgets.iter().map(|widget| widget_look(&widget.definition)));
     // What hangs on a marker that the permutations drawn now lack can hang
     // once another is picked.
     let hangable = carried.hung.hangable();
@@ -585,7 +597,7 @@ fn runnable(carried: &CarriedThings, started: &StartedEffects, global_screen: Op
     for system in &hangable.particle_systems {
         ce_system(&mut out, system);
     }
-    out.ce_looks.extend(hangable.widgets.iter().map(|widget| widget_look(widget)));
+    out.ce_widgets.extend(hangable.widgets.iter().map(|widget| widget_look(widget)));
     for effect in started.opened() {
         for event in &effect.events {
             out.ce_looks.extend(event.ce_particles.iter().map(|part| Arc::clone(&part.particle.look)));
@@ -623,7 +635,7 @@ fn runnable(carried: &CarriedThings, started: &StartedEffects, global_screen: Op
             out.$field.retain(|definition| seen.insert(Arc::as_ptr(definition)));
         )+};
     }
-    unique!(particles, trails, volumes, tracers, liquids, leaves, cheap_emitters, antennas, flares, lights, cheap_lights, screens, shields, ripples, ce_looks);
+    unique!(particles, trails, volumes, tracers, liquids, leaves, cheap_emitters, antennas, flares, lights, cheap_lights, screens, shields, ripples, ce_looks, ce_widgets);
     let mut decals = BTreeSet::new();
     out.decals.retain(|decal| decals.insert((decal.group, decal.path.clone())));
     out
@@ -662,6 +674,53 @@ mod tests {
     use crate::tag_files::object_load::{ObjectLoadSettings, load_object};
     use crate::tag_files::test_kits;
     use blam_tags::game::GameId;
+
+    /// Halo CE draws a widget once, with the object that wears it (0x5E72C0):
+    /// its look isn't among those the particles are drawn with.
+    #[test]
+    fn a_widget_is_not_listed_with_the_particles() {
+        use crate::effects::classic_effects::CeSpriteLook;
+        use crate::effects::sort_bias::SortBias;
+        use crate::objects::object_attachments::{CarriedSource, Scales};
+        use crate::objects::object_definitions::AttachmentPolicy;
+        use crate::objects::object_functions::names::FunctionName;
+        use crate::objects::object_markers::{Follow, MarkerAt};
+        use crate::objects::widgets_halo1::CeLightningDefinition;
+        use crate::render::render_blend_halo1::FramebufferBlend;
+        use crate::tag_files::tag_options_halo1::FadeMode;
+        let look = Arc::new(CeSpriteLook {
+            bitmap: TagReference::default(),
+            blend: FramebufferBlend::Add,
+            nonlinear_tint: false,
+            clamp: false,
+            point_sampled: false,
+            fades: FadeMode::None,
+            sort: SortBias::default(),
+            secondary: None,
+        });
+        let bolt = CeLightningDefinition {
+            markers: Vec::new(),
+            count: 1,
+            jitter_source: None,
+            thickness_source: None,
+            tint_source: None,
+            brightness_source: None,
+            look: Arc::clone(&look),
+            image: 0,
+        };
+        let worn = Carried {
+            definition: Arc::new(WidgetDefinition::Lightning(bolt)),
+            at: MarkerAt { object: ObjectIndex(0), marker: None, node: 0, local: blam_tags::math::matrix_math::IDENTITY_TRANSFORM, follow: Follow::Node },
+            scales: Scales { primary: FunctionName::NONE, secondary: FunctionName::NONE },
+            change_color: None,
+            source: CarriedSource::Attachment { index: 0 },
+            policy: AttachmentPolicy::default(),
+        };
+        let carried = CarriedThings { widgets: vec![worn], ..CarriedThings::default() };
+        let listed = runnable(&carried, &StartedEffects::default(), None);
+        assert!(listed.ce_looks.is_empty());
+        assert!(matches!(&listed.ce_widgets[..], [only] if Arc::ptr_eq(only, &look)));
+    }
 
     /// With `BLAM_TEST_H3EK`: the outskirts hog light carries a light and
     /// nothing else, and that light runs in the world of its effects.

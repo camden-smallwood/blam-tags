@@ -6,14 +6,14 @@
 //! sixteen techniques, `MAKE_SS_LIGHT_TECHNIQUE`: 1 with a gobo, 2 with a
 //! shadow, 4 a spot, 8 with a highlight (`0x140C5F260`). Whether a light is a
 //! spot goes by its type (`0x140C5EDF0`), not by its cone; a point light takes
-//! neither gobo nor shadow (`0x140C5F02D`).
+//! neither gobo nor shadow (`0x140C5F02D`). Every technique draws the light's
+//! volume with its own `tiny_position` vertex shader.
 
 use std::sync::Arc;
 
-use blam_shade::engine_constants::DRAW_WGSL;
-use blam_shade::interface::{BlockLifetime, TextureKind, UniformMember, ValueType};
+use blam_shade::interface::TextureKind;
 use blam_shade::shader_library::engine_shaders::{EngineShaderId, HALO4_SCREEN_LIGHT, HALO4_SCREEN_LIGHT_PHYSICAL};
-use blam_shade::stage::ShaderStage;
+use blam_shade::uniform_writer::UniformValue;
 use blam_sim::objects::object_lights_halo4::{H4LitLight, SMALLEST};
 
 use crate::rasterizer::rasterizer_dynamic_buffer::BindingWriter;
@@ -24,7 +24,7 @@ use crate::render::render_lights_screen::screen_light_state;
 use crate::render::render_stages::TargetRef;
 use crate::render_methods::material_build::MaterialBuild;
 use crate::render_methods::render_method_submit::{
-    DrawContext, EntryFacts, EntryName, MaterialPasses, MaterialTexture, Pass, PassRef, Sharing, VertexKind, next_revision,
+    DrawContext, EntryFacts, EntryName, MaterialPasses, MaterialTexture, PassRef, Sharing, VertexKind, next_revision,
 };
 use crate::render_methods::shader_pass::ShaderPass;
 
@@ -39,7 +39,12 @@ const NORMAL: &str = "normal_samplerTexture";
 pub(super) const SHADOW_MAP: &str = "ps_shadow_depth_map_texture";
 pub(super) const SHADOW_TAPS: &str = "ps_midgraph_poisson_shadow_taps";
 pub(super) const SHADOW_INFO: &str = "ps_midgraph_poisson_shadow_info";
-pub(super) const TRANSFORM: &str = "lamp_volume_transform";
+/// The volume's place: the vertex shader's `vs_model_world_matrix` is the first
+/// three rows of it.
+pub(super) const TRANSFORM: &str = "vs_model_skinning_matrices";
+/// The meshes of the volumes are not packed.
+const MESH_SCALE: &str = "vs_mesh_position_compression_scale";
+const MESH_OFFSET: &str = "vs_mesh_position_compression_offset";
 
 const WITH_GOBO: u8 = 1;
 const WITH_SHADOW: u8 = 2;
@@ -105,8 +110,7 @@ impl LightProgram {
     }
 }
 
-/// All the techniques the game can draw, with a volume vertex stage in place
-/// of the triangle provided by the engine shader recipe.
+/// All the techniques the game can draw.
 pub(super) fn light_material(cx: &MaterialBuild<'_>, shadows: bool) -> Result<Arc<dyn MaterialPasses>, String> {
     let mut passes = Vec::new();
     for physical in [false, true] {
@@ -125,63 +129,29 @@ pub(super) fn light_material(cx: &MaterialBuild<'_>, shadows: bool) -> Result<Ar
                 .state(screen_light_state(false))
                 .texture(DEPTH, MaterialTexture::frame(TargetRef::Depth, point))
                 .texture(ALBEDO, MaterialTexture::frame(TargetRef::Frame(TargetId::Albedo), point))
-                .texture(NORMAL, MaterialTexture::frame(TargetRef::Frame(TargetId::Normal), point));
+                .texture(NORMAL, MaterialTexture::frame(TargetRef::Frame(TargetId::Normal), point))
+                .value(MESH_SCALE, UniformValue::Vec4([1.0; 4]))
+                .value(MESH_OFFSET, UniformValue::Vec4([0.0; 4]));
             if program.has_shadow() {
                 base = base.texture(SHADOW_MAP, MaterialTexture::frame(TargetRef::Frame(TargetId::LightShadowMap), point));
             }
-            let base = base.build()?;
-            let original = base.pass(program.entry(), VertexKind::World).ok_or("no screen-light pass")?;
-            let mut interface = (**base.interface().ok_or("no screen-light interface")?).clone();
-            let draw = interface.blocks[BlockLifetime::Draw as usize].get_or_insert_with(Default::default);
-            let offset = draw.size.div_ceil(16) * 16;
-            draw.members.push(UniformMember {
-                name: TRANSFORM.to_owned(),
-                ty: ValueType::Vec4,
-                offset,
-                stride: 16,
-                count: 3,
-            });
-            draw.size = offset + 48;
-            let vertex = volume_vertex(offset);
-            let pass = Arc::new(Pass {
-                vertex,
-                fragment: original.fragment.clone(),
-                layout: original.layout,
-                interface: Some(Arc::new(interface)),
-                state: original.state.clone(),
-                rows: original.rows,
-            });
-            passes.push((program.entry(), base, pass, offset + 48));
+            passes.push((program.entry(), base.build()?));
         }
     }
-    let material = Arc::new(LightPass { revision: next_revision(), passes });
-    crate::render_methods::material_build::request_ahead(cx.sink, material.as_ref());
-    Ok(material)
-}
-
-fn volume_vertex(offset: u32) -> Arc<ShaderStage> {
-    let padding = if offset == 0 {
-        String::new()
-    } else {
-        format!("prefix: array<vec4<f32>, {}>,", offset / 16)
-    };
-    ShaderStage::wgsl("halo4 light volume", format!("{DRAW_WGSL}
-struct LampVolume {{ {padding} world: array<vec4<f32>, 3>, }}
-@group(3) @binding(3) var<uniform> lamp: LampVolume;
-@vertex fn vs_lamp(@location(0) p: vec3<f32>) -> @builtin(position) vec4<f32> {{
-    let q = vec4<f32>(p, 1.0);
-    let world = vec3<f32>(dot(lamp.world[0], q), dot(lamp.world[1], q), dot(lamp.world[2], q));
-    let clip = view.view_projection * vec4<f32>(world, 1.0);
-    return vec4<f32>(clip.x, -clip.y, max(clip.z, 0.0), clip.w);
-}}
-"), "vs_lamp")
+    Ok(Arc::new(LightPass { revision: next_revision(), passes }))
 }
 
 /// A light's pass, held to the pixels the light can reach: another rectangle
 /// for every draw.
 struct LightPass {
     revision: u64,
-    passes: Vec<(EntryName, Arc<ShaderPass>, PassRef, u32)>,
+    passes: Vec<(EntryName, Arc<ShaderPass>)>,
+}
+
+impl LightPass {
+    fn of(&self, entry: EntryName) -> Option<&ShaderPass> {
+        self.passes.iter().find(|(own, _)| *own == entry).map(|(_, pass)| &**pass)
+    }
 }
 
 impl MaterialPasses for LightPass {
@@ -190,7 +160,7 @@ impl MaterialPasses for LightPass {
     }
 
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
-        (vertex == VertexKind::World).then(|| self.passes.iter().find(|p| p.0 == entry).map(|p| p.2.clone())).flatten()
+        self.of(entry).filter(|_| vertex == VertexKind::World)?.pass(entry, vertex)
     }
 
     /// The stage lays other rows and another gobo over every light.
@@ -200,8 +170,8 @@ impl MaterialPasses for LightPass {
     }
 
     fn bind(&self, entry: EntryName, draw: &DrawContext<'_>, out: &mut BindingWriter<'_>) {
-        if let Some((_, base, _, _)) = self.passes.iter().find(|p| p.0 == entry) {
-            base.bind(entry, draw, out);
+        if let Some(pass) = self.of(entry) {
+            pass.bind(entry, draw, out);
         }
     }
 
@@ -209,29 +179,57 @@ impl MaterialPasses for LightPass {
         if let Some(light) = draw.frame.game.halo4().and_then(|view| view.lights.screen.iter().find(|light| light.instance == draw.instance)) {
             out.scissor(light.bounds.scissor);
         }
-        if let Some((_, _, _, size)) = self.passes.iter().find(|p| p.0 == entry) {
-            // The stage supplies both the vertex transform and the fragment's
-            // per-lamp rows through its overrides.
-            out.block(BlockLifetime::Draw, *size, &mut |_| {});
+        // The stage lays the volume's place and the light's rows over this.
+        if let Some(pass) = self.of(entry) {
+            pass.bind_draw(entry, draw, out);
         }
     }
 
     fn images(&self, visit: &mut dyn FnMut(&MaterialTexture, TextureKind)) {
-        for (_, base, _, _) in &self.passes {
-            base.images(visit);
+        for (_, pass) in &self.passes {
+            pass.images(visit);
         }
     }
 
     fn passes(&self, visit: &mut dyn FnMut(EntryName, VertexKind, &PassRef)) {
-        for (entry, _, pass, _) in &self.passes {
-            visit(*entry, VertexKind::World, pass);
+        for (_, pass) in &self.passes {
+            pass.passes(visit);
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use blam_shade::shader_library::{PassRequest, ShaderLibrary, ShaderLibraryConfig};
+    use blam_sim::render_methods::shader_files::TagShaderFiles;
+    use blam_sim::tag_files::test_kits;
+    use blam_tags::game::GameId;
+
     use super::*;
+    use crate::render_methods::shader_pass::named_texture;
+
+    /// Both kits' techniques hold every name that a light sets.
+    #[test]
+    fn the_kits_light_shaders_name_what_a_light_sets() {
+        let shaders = ShaderLibrary::new(ShaderLibraryConfig::default());
+        for game in [GameId::Halo4, GameId::Halo2Amp] {
+            let Some(kit) = test_kits::kit(game) else { continue };
+            let tags = kit.tags();
+            let session = shaders.session(TagShaderFiles::new(&tags));
+            for physical in [false, true] {
+                for technique in [0, SPOT, SPOT | WITH_GOBO | WITH_HIGHLIGHT] {
+                    let (shader, case) = LightProgram { physical, technique }.shader();
+                    let pass = session.pass(&PassRequest::Engine { shader, case }).unwrap_or_else(|fault| panic!("{game:?} {physical} {technique}: {fault:?}"));
+                    for name in [LIGHT_ROWS, TRANSFORM, MESH_SCALE, MESH_OFFSET] {
+                        assert!(pass.interface.members().any(|(_, member)| member.name == name), "{game:?} {physical} {technique}: {name}");
+                    }
+                    for name in [DEPTH, ALBEDO, NORMAL] {
+                        assert!(named_texture(&pass.interface, name).is_some(), "{game:?} {physical} {technique}: {name}");
+                    }
+                }
+            }
+        }
+    }
 
     fn lit(spot: bool, physical: bool, specular: f32) -> H4LitLight {
         H4LitLight {

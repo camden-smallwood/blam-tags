@@ -9,7 +9,7 @@ use blam_tags::render_method::AlphaBlendMode;
 
 use crate::rasterizer::rasterizer_states::{PassState, VertexLayoutId};
 use crate::render_methods::dx9_material::Dx9Rules;
-use crate::render_methods::gen3_entries::{ChangeColorRule, CubeChoice, ExposureForm, FogRule, LodBiasRule, SamplerSlots, StateRule};
+use crate::render_methods::gen3_entries::{ChangeColorRule, CubeChoice, ExposureForm, FogRule, LodBiasRule, StateRule};
 
 #[derive(Clone, Copy, Debug)]
 pub enum MaterialPassRules {
@@ -44,16 +44,14 @@ pub struct Gen3Rules {
     /// The names of the change colors and what they read without an object.
     pub change_colors: ChangeColorRule,
     pub lod_bias: LodBiasRule,
-    /// One sampler a texture, or shared by state where a stage has more than
-    /// 16 textures.
-    pub samplers: SamplerSlots,
     /// What an object without camouflage gives the shader.
     pub camo_factor: [f32; 4],
     /// The row that moves trees, by the clock in seconds.
     pub tree_timer: fn(time: f32) -> [f32; 4],
-    /// The dynamic cubemaps' blend. The rows mean different things: Halo 3
-    /// (1, 0, 0, 0); Reach (0, 0, 0, 1) with the cubemap's size and offset.
-    pub environment_blend: fn(cube: Option<CubeChoice>) -> [f32; 4],
+    /// The row of the dynamic cubemaps (the current one, the last one) and the
+    /// current one's weight. Halo 3 has the weight in all four numbers
+    /// (`set_shader_constant_single`), Reach in w after the sharpness of both.
+    pub environment_blend: fn(cubes: [Option<CubeChoice>; 2], blend: f32) -> [f32; 4],
     pub skinned_layout: VertexLayoutId,
     pub rigid_layout: VertexLayoutId,
     pub world_layout: VertexLayoutId,

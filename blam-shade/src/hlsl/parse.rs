@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use super::pre::{DefinesRead, Include, Preprocessor, Token, TokenKind};
+use super::pre::{DefinesRead, Include, Preprocessor, Token, TokenKind, number_value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Scalar {
@@ -20,7 +20,10 @@ pub enum TextureKind {
     FlatArray,
     Volume,
     Cube,
-    /// `ByteAddressBuffer`: words read by byte address.
+    /// `texture2D<uint2>`: the games' view of a stencil
+    /// (`X24_TYPELESS_G8_UINT`), whose value Direct3D gives in green.
+    Stencil,
+    /// `ByteAddressBuffer` and `RWByteAddressBuffer`: words by byte address.
     Bytes,
 }
 
@@ -121,6 +124,8 @@ pub struct Function {
     pub parameters: Vec<Parameter>,
     pub semantic: Option<Arc<str>>,
     pub body: Vec<Statement>,
+    /// A compute function's `[numthreads(x, y, z)]`.
+    pub threads: Option<[Expression; 3]>,
 }
 
 #[derive(Debug, Clone)]
@@ -200,6 +205,50 @@ impl Program {
     }
 }
 
+/// An array length or other value known at compile time; `named` gives that of
+/// a name.
+pub(super) fn whole_constant(expression: &Expression, named: &dyn Fn(&str) -> Result<i64, String>) -> Result<i64, String> {
+    match expression {
+        Expression::Number(text) => number_value(text).ok_or_else(|| format!("{text} is not a whole number")),
+        Expression::Name(name) => named(name),
+        Expression::Cast(_, value) => whole_constant(value, named),
+        Expression::Unary(mark, value) if &**mark == "-" => {
+            whole_constant(value, named)?.checked_neg().ok_or_else(|| "a constant overflows".to_owned())
+        }
+        Expression::Binary(mark, left, right) => {
+            let (left, right) = (whole_constant(left, named)?, whole_constant(right, named)?);
+            // Kit source can hold any constant: an overflow is an error, never
+            // a panic or a silently wrapped length.
+            let overflow = || "a constant overflows".to_owned();
+            match &**mark {
+                "+" => left.checked_add(right).ok_or_else(overflow),
+                "-" => left.checked_sub(right).ok_or_else(overflow),
+                "*" => left.checked_mul(right).ok_or_else(overflow),
+                "/" => left.checked_div(right).ok_or_else(|| "divides by zero".to_owned()),
+                "<<" => u32::try_from(right).ok().and_then(|shift| left.checked_shl(shift)).ok_or_else(overflow),
+                _ => Err(format!("{mark} in a constant")),
+            }
+        }
+        _ => Err("not a constant".to_owned()),
+    }
+}
+
+/// The value of the constant `name` among `globals`.
+pub(super) fn global_constant(globals: &[Variable], name: &str) -> Result<i64, String> {
+    let init = globals.iter().rev().find(|global| &*global.name == name).and_then(|global| global.init.as_ref());
+    whole_constant(init.ok_or_else(|| format!("{name} is not constant"))?, &|name| global_constant(globals, name))
+}
+
+/// `ty` with the `dimensions` written after a name, the outermost first.
+pub(super) fn array_of(mut ty: Type, dimensions: &[Option<Expression>], named: &dyn Fn(&str) -> Result<i64, String>) -> Result<Type, String> {
+    for dimension in dimensions.iter().rev() {
+        let length = dimension.as_ref().map(|dimension| whole_constant(dimension, named)).transpose()?;
+        let length = length.map(|length| usize::try_from(length).map_err(|_| format!("array length {length} is negative"))).transpose()?;
+        ty = Type::Array(Box::new(ty), length);
+    }
+    Ok(ty)
+}
+
 const MODIFIERS: [&str; 13] = [
     "static", "const", "uniform", "extern", "shared", "volatile", "row_major", "column_major",
     "linear", "centroid", "nointerpolation", "noperspective", "precise",
@@ -268,7 +317,7 @@ fn texture_type(name: &str) -> Option<Type> {
         "texture2darray" => TextureKind::FlatArray,
         "texture3d" => TextureKind::Volume,
         "texturecube" => TextureKind::Cube,
-        "byteaddressbuffer" => TextureKind::Bytes,
+        "byteaddressbuffer" | "rwbyteaddressbuffer" => TextureKind::Bytes,
         _ => return None,
     };
     Some(Type::Texture(kind))
@@ -338,22 +387,49 @@ impl Parser<'_> {
     /// `[attribute]`s, which only steer D3D's compiler.
     fn skip_attributes(&mut self) {
         while self.at_mark("[") {
-            let mut depth = 0;
-            while let Some(token) = self.peek() {
-                depth += i32::from(token.is("[")) - i32::from(token.is("]"));
-                self.at += 1;
-                if depth == 0 {
-                    break;
-                }
+            self.skip_attribute();
+        }
+    }
+
+    fn skip_attribute(&mut self) {
+        let mut depth = 0;
+        while let Some(token) = self.peek() {
+            depth += i32::from(token.is("[")) - i32::from(token.is("]"));
+            self.at += 1;
+            if depth == 0 {
+                break;
             }
         }
+    }
+
+    /// The attributes before a declaration, of which one says something: a
+    /// compute function's thread counts.
+    fn thread_counts(&mut self) -> Result<Option<[Expression; 3]>, String> {
+        let mut threads = None;
+        while self.at_mark("[") {
+            if !self.peek_at(1).is_some_and(|token| token.is("numthreads")) {
+                self.skip_attribute();
+                continue;
+            }
+            self.at += 2;
+            self.expect("(")?;
+            let x = self.assignment()?;
+            self.expect(",")?;
+            let y = self.assignment()?;
+            self.expect(",")?;
+            let z = self.assignment()?;
+            self.expect(")")?;
+            self.expect("]")?;
+            threads = Some([x, y, z]);
+        }
+        Ok(threads)
     }
 
     fn top_level(&mut self) -> Result<(), String> {
         if self.eat(";") {
             return Ok(());
         }
-        self.skip_attributes();
+        let threads = self.thread_counts()?;
         if self.at_mark("technique") || self.at_mark("technique10") || self.at_mark("technique11") {
             return self.technique();
         }
@@ -391,7 +467,10 @@ impl Parser<'_> {
             };
             loop {
                 let name = self.identifier()?;
-                self.program.typedefs.push((name, ty.clone()));
+                // `typedef float Values[4];`: the name stands for the array.
+                let dimensions = self.dimensions()?;
+                let ty = array_of(ty.clone(), &dimensions, &|name| global_constant(&self.program.globals, name))?;
+                self.program.typedefs.push((name, ty));
                 if !self.eat(",") {
                     break;
                 }
@@ -421,7 +500,7 @@ impl Parser<'_> {
         let after_type = self.at;
         let name = self.identifier()?;
         if self.eat("(") {
-            return self.function(ty, name);
+            return self.function(ty, name, threads);
         }
         self.at = after_type;
         let mut declared = self.declarators(&ty)?;
@@ -466,9 +545,14 @@ impl Parser<'_> {
         self.eat("struct");
         let name = self.identifier()?;
         let ty = self.named_type(&name)?;
-        // A texture's element type, which the shaders never lean on.
+        // A texture's element type, which the shaders lean on for a stencil
+        // alone.
         if matches!(ty, Type::Texture(_)) && self.at_mark("<") {
+            let is_stencil = ty == Type::Texture(TextureKind::Flat) && self.peek_at(1).is_some_and(|token| token.is("uint2"));
             self.skip_template()?;
+            if is_stencil {
+                return Ok(Type::Texture(TextureKind::Stencil));
+            }
         }
         Ok(ty)
     }
@@ -820,7 +904,7 @@ impl Parser<'_> {
         Ok(Expression::List(items))
     }
 
-    fn function(&mut self, returns: Type, name: Arc<str>) -> Result<(), String> {
+    fn function(&mut self, returns: Type, name: Arc<str>, threads: Option<[Expression; 3]>) -> Result<(), String> {
         let mut parameters = Vec::new();
         if !self.eat(")") {
             if self.at_mark("void") && self.peek_at(1).is_some_and(|token| token.is(")")) {
@@ -841,7 +925,7 @@ impl Parser<'_> {
         }
         self.expect("{")?;
         let body = self.block()?;
-        self.program.functions.push(Function { returns, name, parameters, semantic, body });
+        self.program.functions.push(Function { returns, name, parameters, semantic, body, threads });
         Ok(())
     }
 
@@ -1376,5 +1460,24 @@ mod tests {
         let program = parsed("typedef float3 color;\nTexture2D<float4> t;\ncolor f() { color c = 0; return c; }\n");
         assert_eq!(program.functions[0].returns, Type::Vector(Scalar::Float, 3));
         assert_eq!(program.globals[0].ty, Type::Texture(TextureKind::Flat));
+    }
+
+    /// Halo 4's tracers: `typedef GpuProperty GpuProperties[eTP_count];`.
+    #[test]
+    fn a_typedef_can_name_an_array() {
+        let program = parsed("static const int count = 2 * 4; typedef float one, values[count], rows[2][3];\nvalues f(rows r) { values v; return v; }\n");
+        let array = |ty: Type, length: usize| Type::Array(Box::new(ty), Some(length));
+        let single = Type::Scalar(Scalar::Float);
+        assert_eq!(program.typedefs[0].1, single);
+        assert_eq!(program.functions[0].returns, array(single.clone(), 8));
+        assert_eq!(program.functions[0].parameters[0].variable.ty, array(array(single, 3), 2));
+        assert!(parse(&super::super::pre::tokenize("float4 count; typedef float values[count];")).is_err(), "a length is a constant");
+    }
+
+    #[test]
+    fn a_flat_texture_of_two_uints_is_a_stencil() {
+        let program = parsed("texture2D<uint2> stencil_texture : register(t1);\nTexture2D<float2> t;\n");
+        assert_eq!(program.globals[0].ty, Type::Texture(TextureKind::Stencil));
+        assert_eq!(program.globals[1].ty, Type::Texture(TextureKind::Flat));
     }
 }

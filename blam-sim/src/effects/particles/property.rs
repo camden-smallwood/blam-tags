@@ -35,6 +35,10 @@ pub enum ParticleInput {
     /// `length(m_velocity) * 0.1`, the speed in the particle's own frame. It
     /// is an evolving state only, so what is read at a spawn reads 0.
     Velocity,
+    /// From Reach on `particle simulation a`, 18, and `b`, 19: what a jetwash
+    /// gave the particle as it was made, 0 for any other shape.
+    SimulationA,
+    SimulationB,
     /// What reads 0: an unknown name, the invalid state (21: Reach MCC
     /// tag_test's state lists, built on the stack at 0x1402A1B10 and
     /// 0x1402A4630, zero its slot, +0x54, and `update_states_internal`
@@ -69,13 +73,15 @@ impl ParticleInput {
             "particle rotation" | "physics rotation" => Self::Rotation,
             "location random" => Self::LocationSeed,
             "particle velocity" => Self::Velocity,
-            // Among the rest: `distance from emitter`, `particle simulation a`
-            // and `b`. Reach's `update_states_internal` (the 360's
-            // 0x82ED14A0, MCC sub_1405CD4D0) never writes 17, and 18 and 19
-            // only for a boat hull or jetwash emitter, which the preview does
-            // not run; the card's upload mask 0xFC217B02 leaves all three
-            // out, so the game reads whatever the slot held. 0 is the
-            // preview's choice.
+            // Reach's `update_states_internal` (the 360's 0x82ED14A0, MCC
+            // sub_1405CD4D0; Halo 4 0x1409B60E0, Halo 2 Anniversary
+            // 0x1409B46C0) writes them only for a boat hull or jetwash
+            // emitter; for others the game reads whatever the slot held, and
+            // 0 is the preview's choice.
+            "particle simulation a" => Self::SimulationA,
+            "particle simulation b" => Self::SimulationB,
+            // Among the rest: `distance from emitter`, 17, which no game
+            // writes. The card's upload mask 0xFC217B02 leaves it out.
             _ => Self::Other,
         }
     }
@@ -94,6 +100,8 @@ impl ParticleInput {
             Self::Rotation => state.rotation,
             Self::LocationSeed => state.location_seed,
             Self::Velocity => state.velocity,
+            Self::SimulationA => state.simulation[0],
+            Self::SimulationB => state.simulation[1],
             Self::Random | Self::SystemRandom | Self::Other => 0.0,
         }
     }
@@ -119,6 +127,8 @@ impl ParticleInput {
             Self::EffectB => 14,
             Self::Rotation => 15,
             Self::LocationSeed => 16,
+            Self::SimulationA => 18,
+            Self::SimulationB => 19,
             Self::Velocity => 20,
             Self::Other => return 0,
         };
@@ -142,6 +152,8 @@ pub struct ParticleState {
     pub lod: f32,
     /// Reach's `particle velocity`.
     pub velocity: f32,
+    /// Reach's `particle simulation a` and `b`.
+    pub simulation: [f32; 2],
 }
 
 /// `c_particle_system_definition::calc_lod_amount`: distances in, out, and how
@@ -809,18 +821,27 @@ mod tests {
     }
 
     /// `particle_state_list.hlsl`'s state 20 is a tenth of the speed, read by
-    /// name only in Reach's schema; 17 to 19 have no writer.
+    /// name only in Reach's schema; 17 has no writer.
     #[test]
     fn reach_reads_a_tenth_of_the_speed_as_particle_velocity() {
         use crate::effects::particles::sim::Particle;
         assert_eq!(ParticleInput::named("particle velocity"), ParticleInput::Velocity);
-        for unwritten in ["distance from emitter", "particle simulation a", "particle simulation b"] {
-            assert_eq!(ParticleInput::named(unwritten), ParticleInput::Other, "{unwritten}");
-        }
+        assert_eq!(ParticleInput::named("distance from emitter"), ParticleInput::Other);
         let particle = Particle { velocity: [3.0, 0.0, 4.0], ..Particle::default() };
         let state = particle.state(ParticleState::default());
         assert_eq!(ParticleInput::Velocity.of(&state), 0.5);
         assert_eq!(ParticleInput::Velocity.of(&ParticleState::default()), 0.0, "nothing at a spawn");
+    }
+
+    /// `particle simulation a` and `b` are the particle's own for as long as it
+    /// lives (states 18 and 19).
+    #[test]
+    fn a_particle_keeps_what_its_simulation_gave_it() {
+        use crate::effects::particles::sim::Particle;
+        let inputs = ["particle simulation a", "particle simulation b"].map(ParticleInput::named);
+        let state = Particle { simulation: [0.25, 0.75], ..Particle::default() }.state(ParticleState::default());
+        assert_eq!(inputs.map(|input| input.of(&state)), [0.25, 0.75]);
+        assert_eq!(inputs.map(ParticleInput::state_bit), [1 << 18, 1 << 19]);
     }
 
     /// With `BLAM_TEST_H3EK`: s3d_turf's vent steam pushes itself between

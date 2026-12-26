@@ -148,9 +148,13 @@ pub enum LightSourceStep {
 /// The share of the way that [`ObjectLighter::blend`] goes in one step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LightBlend {
-    /// Halo CE and Halo 2: the sample counts at once. Halo 2 blends an object
-    /// that moves faster than 0.15 units a second, and an edit gives no speed.
+    /// Halo 2: the sample counts at once, as for an object that comes back into
+    /// view (0x819A58). Its step for one that moves by itself goes by a speed,
+    /// which an edit does not give.
     AtOnce,
+    /// Halo CE: at most 0.03 a component in one step, whatever the speed
+    /// (Sapien 0x5E7960).
+    Halo1,
     /// Halo 3 (Ares `render_objects_static_lighting.cpp:1108`) and ODST.
     Halo3,
     /// Reach (0x140B77C30).
@@ -169,7 +173,7 @@ impl LightBlend {
         // From a walk to a fast vehicle.
         let hurry = ((speed - 0.15) / 29.85).clamp(0.0, 1.0) / radius;
         match self {
-            Self::AtOnce => 1.0,
+            Self::AtOnce | Self::Halo1 => 1.0,
             Self::Halo3 => (0.2 * hurry.min(1.0)).max(0.08),
             Self::Reach => {
                 let v = (speed / radius).clamp(0.1, 5.0);
@@ -182,14 +186,35 @@ impl LightBlend {
             Self::Halo2A => 0.35,
         }
     }
-}
 
-/// When an object that is dragged shows the light of its new place.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MovedLight {
-    /// Once, where the drag ends.
-    AtEnd,
-    WhileMoving,
+    /// [`ObjectLighter::cubemap_step`].
+    fn cubemap_step(self, reached: bool, speed: f32, radius: f32) -> f32 {
+        match self {
+            // Halo 3 Sapien 0x140815588 and, with the light there, 0x140815692;
+            // ODST 0x1408B1568 and 0x1408B1672.
+            Self::Halo3 if reached => 1.0,
+            // Reach's fade stops with the light's (0x140B77C30).
+            Self::Reach if reached => 0.0,
+            Self::Halo3 | Self::Reach => self.share(speed, radius) * 0.5,
+            // They fade no cubemap.
+            Self::AtOnce | Self::Halo1 | Self::Halo4 | Self::Halo2A => 1.0,
+        }
+    }
+
+    /// [`ObjectLighter::sample_due`].
+    fn sample_due(self, moved: f32, frames: u32, radius: f32) -> bool {
+        match self {
+            // A large object in view is sampled in every frame (0x5E7960).
+            Self::Halo1 => moved > 0.0,
+            // Halo 2 has a distance alone (0x8196F0); its six frames between
+            // samples are for its blend to hide.
+            Self::AtOnce => moved > 0.05,
+            // Halo 4 S 0x140BD6120, SA 0x140BD5630.
+            Self::Halo3 | Self::Reach | Self::Halo4 | Self::Halo2A => {
+                frames >= 6 && moved > 0.05f32.max(0.05f32.max(0.2 / frames as f32) * radius)
+            }
+        }
+    }
 }
 
 /// The kinds of object a light ray meets. Halo 3, ODST and Reach OR objects,
@@ -342,21 +367,30 @@ impl ObjectLighter {
         LightingScene { level: &self.level, rules: &self.rules, time, objects, stands, definitions, targets, lights: &[], refused: &[] }
     }
 
-    /// When a dragged object of `game` is lit again. Halo CE to Halo 4 sample
-    /// an object in view only while it has a speed, which an edit never gives,
-    /// so a dragged one keeps its light and has the new one after the next
-    /// load. Halo 2 Anniversary samples it while it moves.
-    pub fn moved_light(game: GameId) -> MovedLight {
-        match game {
-            GameId::Halo2Amp => MovedLight::WhileMoving,
-            GameId::HaloCe
-            | GameId::Halo2
-            | GameId::Halo3
-            | GameId::Halo3Odst
-            | GameId::HaloReach
-            | GameId::Halo4
-            | GameId::CampaignEvolved
-            | GameId::Halo5 => MovedLight::AtEnd,
+    /// Whether an object that is being moved is sampled again: its center is
+    /// `moved` from the last sampled point, `frames` drawn frames ago. The
+    /// games' longer intervals for small and far objects only save time.
+    pub fn sample_due(&self, moved: f32, frames: u32, radius: f32) -> bool {
+        self.rules.blend.sample_due(moved, frames, radius)
+    }
+
+    /// What one drawn frame adds to the weight of the cubemap an object fades
+    /// to. `reached`: before the frame the shown light was near its sample.
+    pub fn cubemap_step(&self, reached: bool, speed: f32, radius: f32) -> f32 {
+        self.rules.blend.cubemap_step(reached, speed, radius)
+    }
+
+    /// `root`'s light on an object that hangs on it and shows `own`: what is
+    /// its own by its kind and definition stays (`GameLighting::child`).
+    pub fn inherited(own: &ObjectLight, root: &ObjectLight) -> ObjectLight {
+        match (own, root) {
+            (ObjectLight::Halo1(own), ObjectLight::Halo1(root)) => {
+                ObjectLight::Halo1(Arc::new(Halo1ObjectLight { casts_shadow: own.casts_shadow, ..**root }))
+            }
+            (ObjectLight::Halo3(own), ObjectLight::Halo3(root)) if own.mountain_min_luminance != root.mountain_min_luminance => {
+                ObjectLight::Halo3(Arc::new(Halo3ObjectLight { mountain_min_luminance: own.mountain_min_luminance, source: LightingSource::Parent, ..**root }))
+            }
+            _ => root.clone(),
         }
     }
 
@@ -370,6 +404,7 @@ impl ObjectLighter {
             return (sampled.clone(), true);
         }
         let step = match (shown, sampled) {
+            (ObjectLight::Halo1(shown), ObjectLight::Halo1(sampled)) => shown.toward(sampled).map(|light| ObjectLight::Halo1(Arc::new(light))),
             (ObjectLight::Halo3(shown), ObjectLight::Halo3(sampled)) => shown.toward(sampled, share).map(|light| ObjectLight::Halo3(Arc::new(light))),
             (ObjectLight::Reach(shown), ObjectLight::Reach(sampled)) => shown.toward(sampled, share).map(|light| ObjectLight::Reach(Arc::new(light))),
             (ObjectLight::Halo4(shown), ObjectLight::Halo4(sampled)) => shown.toward(sampled, share).map(|light| ObjectLight::Halo4(Arc::new(light))),
@@ -420,7 +455,6 @@ pub fn studio_light(game: GameId, angle: f32) -> ObjectLight {
             lighting: DEFAULT_OBJECT_LIGHTING,
             source: Halo1LightingSource::NoBsp,
             casts_shadow: false,
-            sphere: ([0.0; 3], 0.0),
         })),
         GameId::Halo2 => ObjectLight::Halo2(Arc::new(halo2::studio_light())),
         GameId::Halo3 | GameId::Halo3Odst => {
@@ -1155,8 +1189,7 @@ impl GameLighting for Halo1ObjectLighter {
         Ok(transform.map_or(ObjectLight::None, |transform| ObjectLight::Halo1(Arc::new(self.light(scene.objects, object, &transform)))))
     }
 
-    /// The root's lighting; whether it casts a shadow, and from where, is its
-    /// own.
+    /// The root's lighting; whether it casts a shadow is its own.
     fn child(&self, scene: &LightingScene<'_>, object: ObjectIndex, root_light: &ObjectLight) -> ObjectLight {
         let (ObjectLight::Halo1(root), Some(subject)) = (root_light, scene.subject(object)) else { return root_light.clone() };
         let own = self.light(scene.objects, object, &subject.transform);
@@ -1812,6 +1845,18 @@ mod tests {
         assert!((share(LightBlend::Halo3, 40.0) - 0.2).abs() < 1e-6);
         assert!((share(LightBlend::Halo4, 0.0) - 1.0).abs() < 1e-6 && (share(LightBlend::Halo4, 40.0) - 0.1).abs() < 1e-6);
         assert!((share(LightBlend::Reach, 0.0) - 0.5).abs() < 1e-6 && (share(LightBlend::Reach, 5.0) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_moved_object_is_sampled_again_by_its_games_rule() {
+        assert!(!LightBlend::Halo1.sample_due(0.0, 9, 1.1) && LightBlend::Halo1.sample_due(0.01, 1, 1.1));
+        assert!(!LightBlend::AtOnce.sample_due(0.05, 9, 1.1) && LightBlend::AtOnce.sample_due(0.06, 1, 1.1));
+        for blend in [LightBlend::Halo3, LightBlend::Reach, LightBlend::Halo4, LightBlend::Halo2A] {
+            assert!(!blend.sample_due(9.0, 5, 0.5));
+            assert!(!blend.sample_due(0.05, 6, 0.5) && blend.sample_due(0.06, 6, 0.5));
+            // A large object has to move a share of its size.
+            assert!(!blend.sample_due(0.33, 6, 10.0) && blend.sample_due(0.51, 6, 10.0));
+        }
     }
 
     #[test]

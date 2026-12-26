@@ -89,11 +89,8 @@ pub fn point_overrides(cx: &FrameContext<'_>, classic: &ClassicLights) -> Arc<Dr
     for &(slot, _) in &cx.visible.set.instances {
         let row = cx.world.instance(slot);
         let Some(object) = row.object.filter(|_| row.tags.intersects(DrawableTags::OBJECT)) else { continue };
-        let (center, radius, cluster) = {
-            let state = cx.world.objects.row(object);
-            let ObjectLight::Halo1(light) = &state.light else { continue };
-            (light.sphere.0, light.sphere.1, state.cluster)
-        };
+        let state = cx.world.objects.row(object);
+        let (ObjectLight::Halo1(_), Some(sphere), cluster) = (&state.light, cx.world.objects.lighting_sphere(object), state.cluster) else { continue };
         let rows = rows.entry(object).or_insert_with(|| {
             let listed = lights.iter().filter_map(|(chosen, running, light)| {
                 if let Some(clusters) = &chosen.clusters && cluster.is_none_or(|cluster| !clusters.contains(&cluster)) {
@@ -106,7 +103,7 @@ pub fn point_overrides(cx: &FrameContext<'_>, classic: &ClassicLights) -> Arc<Dr
                 }
                 Some(*light)
             });
-            Arc::<[[f32; 4]]>::from(point_light_rows(listed, center, radius))
+            Arc::<[[f32; 4]]>::from(point_light_rows(listed, sphere.center, sphere.radius))
         });
         overrides.values.push((Some(slot), CE_POINT_ROWS, OverrideValue::Rows(Arc::clone(rows))));
     }

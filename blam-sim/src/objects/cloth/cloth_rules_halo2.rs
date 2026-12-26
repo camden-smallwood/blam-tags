@@ -15,8 +15,8 @@ pub const CLOTH: ClothRules = ClothRules {
     clamps_properties: false,
     sheet_basis: ClothSheetBasis::TurnsOver,
     region_keeps_extension: false,
-    rests_at_first_pin: true,
-    follows_center: false,
+    rests_at_first_pin: false, // 0xA541B0, 0xA53150
+    follows_center: true, // 0xA53BA0
     most_iterations: MOST_ITERATIONS,
     most_passes: MOST_PASSES,
     settles_new_sheet: false,

@@ -6,6 +6,7 @@ use blam_tags::material::BakedTexture;
 use blam_tags::render_method::{AlphaBlendMode, BitmapAddressMode, BitmapFilterMode};
 
 use crate::bitmaps::bitmap_images::Sampler;
+use crate::render_methods::render_method_forms::ExternTexture;
 use crate::tag_files::Tags;
 
 /// Entry points (`entry_point_enum`) the passes are taken from.
@@ -99,6 +100,52 @@ pub fn h4_sampler(texture: &BakedTexture) -> Sampler {
     }
 }
 
+/// A material parameter's `bitmap extern mode`, which its tag stores as a
+/// bare number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MaterialExternMode {
+    /// 1: the picture as it was before the material's draw.
+    Screen,
+    /// 2: the scene's normals.
+    Normals,
+    /// 3: the camera of a remote weapon.
+    RemoteCamera,
+    /// 4: the depth that a first person weapon's scope shows.
+    DepthCamera,
+}
+
+impl MaterialExternMode {
+    fn from_index(index: u8) -> Option<Self> {
+        match index {
+            1 => Some(Self::Screen),
+            2 => Some(Self::Normals),
+            3 => Some(Self::RemoteCamera),
+            4 => Some(Self::DepthCamera),
+            _ => None,
+        }
+    }
+}
+
+/// The engine's picture that a baked texture shows in place of its bitmap,
+/// under the texture's own sampler (Halo 4 Sapien `0x140C279A0`, Halo 2
+/// Anniversary `0x140C269C0` with `0x140C26270`): surface 15,
+/// `fullscreen_warp`, which the screen shaders' pass fills before each draw
+/// (`0x140B459B0`), or surface 14, `normal`. A vertex texture has none.
+///
+/// The other two bind the bitmap while their camera is off, and nothing here
+/// turns one on: only first person draws ask for the depth camera
+/// (`0x140C7D150`, from `0x140C45DB0`), only a remote weapon has the other (`0x140C27760`).
+pub fn h4_extern_texture(texture: &BakedTexture) -> Option<ExternTexture> {
+    if texture.vertex {
+        return None;
+    }
+    match MaterialExternMode::from_index(texture.extern_mode)? {
+        MaterialExternMode::Screen => Some(ExternTexture::SceneCopy),
+        MaterialExternMode::Normals => Some(ExternTexture::Normal),
+        MaterialExternMode::RemoteCamera | MaterialExternMode::DepthCamera => None,
+    }
+}
+
 /// `rasterizer_globals`' explicit shader `index`: the path its `field`
 /// (`explicit vertex shader` or `explicit pixel shader`) names, or why there
 /// is none.
@@ -138,6 +185,33 @@ mod tests {
         );
         assert_eq!(h4_blend(Mode::AddSrcTimesSrcAlpha), AlphaBlendMode::AddSrcTimesSrcAlpha);
         assert_eq!(h4_blend(Mode::InvAlphaBlend), AlphaBlendMode::InvAlphaBlend);
+    }
+
+    fn texture(extern_mode: u8, vertex: bool) -> BakedTexture {
+        BakedTexture {
+            parameter: "color_map".to_owned(),
+            bitmap: String::new(),
+            sampler: 0,
+            vertex,
+            extern_mode,
+            address_u: 0,
+            address_v: 0,
+            filter: 0,
+            mip_bias_mode: 8,
+            frame_index_function: None,
+            min_mip: -1,
+            max_mip: -1,
+            phase_mask: 0,
+        }
+    }
+
+    #[test]
+    fn the_screen_and_the_normals_stand_in_for_a_bitmap_and_an_idle_camera_does_not() {
+        let shown = |mode| h4_extern_texture(&texture(mode, false));
+        assert_eq!(shown(1), Some(ExternTexture::SceneCopy));
+        assert_eq!(shown(2), Some(ExternTexture::Normal));
+        assert_eq!([0, 3, 4, 5].map(shown), [None; 4]);
+        assert_eq!(h4_extern_texture(&texture(1, true)), None, "a vertex texture");
     }
 
     /// `ca_zan_water_foam_01`'s color maps set `bitmap min mipmap` 3 (flag

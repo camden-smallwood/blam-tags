@@ -209,31 +209,6 @@ fn nearest_reference(lists: &ReachClusterCubemaps, center: RealPoint3d, cluster:
     best
 }
 
-/// A Halo 4/H2AMP object's sample at its world bounding-sphere center
-/// (H4 MCC `0x1408A95B0` → `0x1408A9620`; H2AMP `0x1408A63B0` → `0x1408A6420`).
-/// The caller locates the cluster and passes a previous sample only from this
-/// BSP. `None` for an empty search binds image 0 of that BSP. A rejected
-/// switch also binds image 0, retaining the prior reference ordinals.
-pub fn halo4_object_cubemap_sample(
-    lists: &ReachClusterCubemaps,
-    center: RealPoint3d,
-    cluster: u16,
-    previous: Option<ReachCubemapSample>,
-) -> Option<ReachCubemapSample> {
-    let (distance, best) = nearest_reference(lists, center, cluster)?;
-    if let Some(previous) = previous.filter(|sample| sample.cluster == cluster)
-        && let Some(point) = lists.clusters[usize::from(cluster)]
-            .get(usize::from(previous.cluster_cubemap))
-            .and_then(|element| element.reference_points.get(usize::from(previous.reference_point)))
-    {
-        // Both the ordinary and first-person object-lighting callers pass 0.1f.
-        let margin = 1.0_f32 - 0.1;
-        let threshold = distance_squared(center, point.point) * (margin * margin);
-        return Some(if distance < threshold { best } else { ReachCubemapSample { bitmap_index: 0, ..previous } });
-    }
-    Some(best)
-}
-
 /// A Reach level's cubemaps by checksum ([`ReachClusterCubemaps`]), as a draw
 /// chooses among them: per BSP its cubemap bitmap and each cluster's image. A
 /// draw's image is its instance's own (`cubemap sample 0` of a placed instance,
@@ -429,42 +404,7 @@ mod tests {
         };
         let lists = place(0, &[source], Some(&[(0, 0)]), &bounds, &at, true);
         assert_eq!(lists.clusters[1][0].reference_points, [ReachReferencePoint { point: p(8.0, 0.0, 0.0), point_index: 4 }]);
-        assert_eq!(halo4_object_cubemap_sample(&lists, p(f32::NAN, 0.0, 0.0), 0, None), None);
-        assert_eq!(halo4_object_cubemap_sample(&lists, p(f32::MAX, 0.0, 0.0), 0, None), None);
         assert_eq!(instance_cubemap_sample(&lists, p(f32::INFINITY, 0.0, 0.0), Some(0), None), None);
-    }
-
-    #[test]
-    fn halo4_object_repeats_zero_the_image_until_a_closer_reference_passes_the_margin() {
-        let first = ReachClusterCubemap {
-            scenario_cubemap_index: 3,
-            cubemap_bitmap_index: 4,
-            reference_points: vec![ReachReferencePoint { point: p(1.0, 0.0, 0.0), point_index: 7 }],
-        };
-        let mut lists = ReachClusterCubemaps { clusters: vec![vec![first], Vec::new()], ..ReachClusterCubemaps::default() };
-        let origin = p(0.0, 0.0, 0.0);
-        let old_point = p(1.0, 0.0, 0.0);
-        let old = halo4_object_cubemap_sample(&lists, old_point, 0, None).unwrap();
-        assert_eq!(old, ReachCubemapSample { cluster: 0, cluster_cubemap: 0, reference_point: 0, bitmap_index: 4 });
-        let rejected = ReachCubemapSample { bitmap_index: 0, ..old };
-        assert_eq!(halo4_object_cubemap_sample(&lists, old_point, 0, Some(old)), Some(rejected), "zero distance does not beat zero");
-        assert_eq!(halo4_object_cubemap_sample(&lists, origin, 0, Some(old)), Some(rejected), "the same point still wins but cannot pass the margin");
-        assert_eq!(halo4_object_cubemap_sample(&lists, origin, 1, Some(old)), None, "empty cluster");
-
-        lists.clusters[0].push(ReachClusterCubemap {
-            scenario_cubemap_index: 2,
-            cubemap_bitmap_index: 6,
-            reference_points: vec![ReachReferencePoint { point: p(0.9, 0.0, 0.0), point_index: 8 }],
-        });
-        let new = ReachCubemapSample { cluster: 0, cluster_cubemap: 1, reference_point: 0, bitmap_index: 6 };
-        assert_eq!(halo4_object_cubemap_sample(&lists, origin, 0, None), Some(new));
-        assert_eq!(halo4_object_cubemap_sample(&lists, origin, 0, Some(old)), Some(rejected), "exactly 90% of the distance is rejected");
-        assert_eq!(halo4_object_cubemap_sample(&lists, origin, 0, Some(rejected)), Some(rejected), "image zero still carries a usable previous reference");
-        assert_eq!(halo4_object_cubemap_sample(&lists, origin, 0, Some(ReachCubemapSample { cluster: 1, ..old })), Some(new));
-        assert_eq!(halo4_object_cubemap_sample(&lists, origin, 0, Some(ReachCubemapSample { reference_point: 1, ..old })), Some(new));
-
-        lists.clusters[0][1].reference_points[0].point.x = 0.89;
-        assert_eq!(halo4_object_cubemap_sample(&lists, origin, 0, Some(rejected)), Some(new), "use the retained ordinal, even when the previous bitmap index is zero");
     }
 
     #[test]
@@ -486,7 +426,6 @@ mod tests {
         let lists = ReachClusterCubemaps { clusters: vec![vec![first, second]], ..ReachClusterCubemaps::default() };
         let center = p(0.0, 0.0, 0.0);
         let expected = ReachCubemapSample { cluster: 0, cluster_cubemap: 0, reference_point: 3, bitmap_index: 2 };
-        assert_eq!(halo4_object_cubemap_sample(&lists, center, 0, None), Some(expected));
         assert_eq!(instance_cubemap_sample(&lists, center, Some(0), None), Some(expected));
     }
 

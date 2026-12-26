@@ -7,9 +7,9 @@ use blam_tags::render_method::AlphaBlendMode;
 
 use super::{
     ALBEDO, CAMO, ChangeColorRule, DECAL, DECAL_ALBEDO_ENTRY, DECAL_BUMP_ENTRY, DECAL_LIT_ENTRY, DYNAMIC_LIGHT, EntryCase, EntrySpec, ExposureForm,
-    FogRule, GameMeshes, LIT, LIT_WITHOUT_TRANSFER, LodBiasRule, MeshLayout, RGBA, SamplerSlots, ShaderEntry, StateRule, after_lighting, always, blend_state, camouflage,
+    FogRule, GameMeshes, LIT, LIT_WITHOUT_TRANSFER, LodBiasRule, MeshLayout, RGBA, ShaderEntry, StateRule, after_lighting, always, blend_state, camouflage,
     clusters_and_instances, decal_bias, early_decal, for_a_light, is_blended, is_opaque, is_painted, is_probe_lit, joined, late_decal, lit,
-    modulates_bump, modulates_specular, over, part_decal, point, scenario_decal_state, see_through, solid, solid_with_holes, surface, whole_point,
+    modulates_bump, modulates_specular, over, part_decal, point, scenario_decal_state, see_through, solid, surface, whole_point,
 };
 use crate::rasterizer::rasterizer_states::{BlendKey, CullKey, PassState, StencilKey};
 use crate::rasterizer::rasterizer_stencil_modes::{OdstStencilMode, StencilMode, stipple_state};
@@ -42,9 +42,8 @@ const fn object(entry: EntryName, shader: ShaderEntry, when: fn(&EntryCase<'_>) 
 /// 0x14082DCC0 and its table 0x141047CD8; ODST 0x14087FAF0, 0x1408BA930,
 /// 0x1410F87B8).
 ///
-/// A part with holes casts them through its own `shadow_generate`
-/// (`render_shadows_generate`, halo3.dll 0x180280054; ODST 0x140940AA0). One
-/// without lays the same depth as the shared caster and has no row.
+/// Every caster draws its own `shadow_generate`, solid or not
+/// (`render_shadows_generate`, halo3.dll 0x180280054; ODST Sapien 0x1408D3A30).
 const STRUCTURE: &[EntrySpec] = &[
     level(ALBEDO, point("albedo"), is_opaque, StateRule::Opaque),
     level(LIT, point("static_per_pixel"), opaque_per_pixel, StateRule::Lit),
@@ -59,7 +58,7 @@ const STRUCTURE: &[EntrySpec] = &[
     level(TRANSPARENT_ENTRY, whole_point("static_prt_linear"), blended_linear, StateRule::StructureBlend),
     level(TRANSPARENT_ENTRY, whole_point("static_prt_quadratic"), blended_quadratic, StateRule::StructureBlend),
     level(TRANSPARENT_ENTRY, whole_point("static_sh"), blended_probe, StateRule::StructureBlend),
-    level(SHADOW_GENERATE, point("shadow_generate"), solid_with_holes, StateRule::Shadow),
+    level(SHADOW_GENERATE, point("shadow_generate"), solid, StateRule::Shadow),
     for_a_light(level(DYNAMIC_LIGHT, point("dynamic_light"), is_opaque, StateRule::LightAdd)),
 ];
 
@@ -147,7 +146,7 @@ const OBJECT: &[EntrySpec] = &[
     object(DECAL, whole_point("default"), early_decal, StateRule::Decal { object: true }),
     object(LIT, point("default"), opaque_late_decal, StateRule::DecalLit { object: true }),
     object(TRANSPARENT_ENTRY, whole_point("default"), blended_late_decal, StateRule::DecalLit { object: true }),
-    object(SHADOW_GENERATE, point("shadow_generate"), solid_with_holes, StateRule::Shadow),
+    object(SHADOW_GENERATE, point("shadow_generate"), solid, StateRule::Shadow),
     for_a_light(object(DYNAMIC_LIGHT, point("dynamic_light"), solid, StateRule::LightAdd)),
     object(CAMO, point("active_camo"), always, StateRule::Camouflage),
 ];
@@ -354,10 +353,9 @@ impl Gen3Rules {
         exposure: ExposureForm::Halo3,
         change_colors: CHANGE_COLORS,
         lod_bias: LodBiasRule::None,
-        samplers: SamplerSlots::PerTexture,
         camo_factor: NO_CAMOUFLAGE,
         tree_timer,
-        environment_blend: |_| [1.0, 0.0, 0.0, 0.0],
+        environment_blend: |_, blend| [blend; 4],
         skinned_layout: MESHES.of(VertexKind::Skinned),
         rigid_layout: MESHES.of(VertexKind::Rigid),
         world_layout: MESHES.of(VertexKind::World),

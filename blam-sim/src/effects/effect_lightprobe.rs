@@ -19,7 +19,6 @@
 use blam_tags::game::GameId;
 
 use crate::effects::effects::started::{EffectHost, StartedEffect};
-use crate::effects::particles::vertices::lightmap_tint;
 use crate::effects::surroundings::Surroundings;
 use crate::geometry::geometry_sampling_halo4::Halo4Sample;
 use crate::objects::object_placement::ObjectIndex;
@@ -124,6 +123,16 @@ pub fn effect_light(states: &ObjectStates, around: &dyn Surroundings, run: Optio
     }))
 }
 
+/// `effect_lightprobe_get_lightmap_tint`, as `initial_color.rgb * exp2(a)`
+/// comes out: the probe's constant term, with a brightness of at most 2.
+pub fn lightmap_tint(lighting: &[[f32; 4]; 10]) -> [f32; 3] {
+    let scale = (4.0 * std::f32::consts::PI).sqrt().recip();
+    let tint: [f32; 3] = std::array::from_fn(|channel| lighting[0][channel] * scale);
+    let brightest = tint[0].max(tint[1]).max(tint[2]).max(f32::EPSILON);
+    let exponent = brightest.log2().clamp(0.0, 1.0);
+    tint.map(|channel| (channel * 2f32.powf(-exponent)).clamp(0.0, 1.0) * 2f32.powf(exponent))
+}
+
 /// Halo 3 and ODST: the lightmap tint of the lightprobe of the effect a
 /// contrail belongs to (`effect_lightprobe_get_lightmap_tint`, Halo 3 Sapien
 /// 0x1404F7A20, ODST 0x14055F510), `at` where it is now.
@@ -197,12 +206,26 @@ mod tests {
         fn light(&self, _: [f32; 3]) -> SurroundingLight {
             self.0
         }
-        fn sheltered(&self, _: [f32; 3]) -> bool {
+        fn sheltered(&self, _: [f32; 3], _: f32) -> bool {
             false
         }
         fn light_listing(&self, _: &LightSearch) -> Option<LightListing> {
             None
         }
+    }
+
+    /// The probe's constant term over `sqrt(4π)`, brought down to a brightness
+    /// of at most 2.
+    #[test]
+    fn a_lightmap_tint_is_the_probes_constant_and_keeps_only_two_stops() {
+        let scale = (4.0 * std::f32::consts::PI).sqrt();
+        let mut lighting = [[0.0; 4]; 10];
+        lighting[0] = [0.5 * scale, 0.25 * scale, 0.0, 0.0];
+        let tint = lightmap_tint(&lighting);
+        assert!((tint[0] - 0.5).abs() < 1e-5 && (tint[1] - 0.25).abs() < 1e-5, "{tint:?}");
+        lighting[0] = [16.0 * scale, 8.0 * scale, 0.0, 0.0];
+        let tint = lightmap_tint(&lighting);
+        assert!((tint[0] - 2.0).abs() < 1e-5, "{tint:?}");
     }
 
     /// Reach's default sample with its colors a quarter: a dim place.
@@ -365,7 +388,7 @@ mod tests {
         fn air_light(&self, _: [f32; 3]) -> SurroundingLight {
             self.air
         }
-        fn sheltered(&self, _: [f32; 3]) -> bool {
+        fn sheltered(&self, _: [f32; 3], _: f32) -> bool {
             false
         }
         fn light_listing(&self, _: &LightSearch) -> Option<LightListing> {

@@ -1,6 +1,9 @@
 //! Tests of Halo CE's contrails: when points are let go, and how they are
 //! thrown.
 
+use std::sync::Arc;
+
+use crate::effects::classic_effects::CeSpriteLook;
 use crate::effects::contrails_common::{
     ClassicTrail, ClassicTrailDefinition, ContrailBlend, ContrailRules, ContrailScales, ContrailShape, ContrailState,
     ContrailStep, LineMarker, StateScales,
@@ -45,7 +48,16 @@ fn contrail(rate: f32, states: Vec<ContrailState>) -> ClassicTrailDefinition {
         sequences: Vec::new(),
         first_sequence: 0,
         sequence_count: 0,
-        blend: ContrailBlend::Halo1 { blend: FramebufferBlend::default(), nonlinear_tint: false },
+        blend: ContrailBlend::Halo1(Arc::new(CeSpriteLook {
+            bitmap: Default::default(),
+            blend: FramebufferBlend::default(),
+            nonlinear_tint: false,
+            clamp: false,
+            point_sampled: false,
+            fades: FadeMode::None,
+            sort: SortBias::default(),
+            secondary: None,
+        })),
         fade_mode: FadeMode::None,
         sort: SortBias::default(),
         states,

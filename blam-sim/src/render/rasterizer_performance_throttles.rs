@@ -22,6 +22,11 @@ pub struct ThrottleSet {
     pub max_forward_lights: Option<u16>,
     /// Halo 4/H2A's signed effect-light admission threshold; nonpositive disables it.
     pub max_effect_lights: Option<i32>,
+    /// Halo 4/H2A: both camera fade distances of a `light` tag's light times
+    /// this, 1 where it is not above 0 (`ApplyThrottles`, Halo 4 Sapien
+    /// 0x140C5BC52 to 0x140C5BCDA).
+    pub screen_light_fade_scale: Option<f32>,
+    pub forward_light_fade_scale: Option<f32>,
     pub effect_lod_scale: Option<f32>,
     pub object_lod_scale: Option<f32>,
     pub instance_lod_scale: Option<f32>,
@@ -31,7 +36,6 @@ pub struct ThrottleSet {
     pub object_imposter_cutoff_offset: Option<f32>,
     pub object_detail_fade_modifier: Option<f32>,
     pub max_ragdolls: Option<u16>,
-    pub water_tessellation: Option<f32>,
     pub anisotropy_level: Option<f32>,
 }
 
@@ -41,6 +45,8 @@ pub struct ThrottleFlags {
     pub disable_fxaa: bool,
     pub disable_light_shafts: bool,
     pub disable_patchy_fog: bool,
+    pub disable_cheap_particles: bool,
+    pub disable_rain: bool,
     pub disable_dynamic_lights: bool,
     pub disable_dynamic_light_shadows: bool,
     pub disable_ssao: bool,
@@ -50,6 +56,7 @@ pub struct ThrottleFlags {
     pub disable_decorator_type_instances: bool,
     pub disable_object_attachment_lights: bool,
     pub disable_particles_continue_offscreen: bool,
+    pub disable_water_interaction: bool,
 }
 
 impl ThrottleSet {
@@ -63,6 +70,8 @@ impl ThrottleSet {
                 disable_fxaa: flag("disable anti aliasing") || flag("disable fxaa"),
                 disable_light_shafts: flag("disable light shafts"),
                 disable_patchy_fog: flag("disable patchy fog"),
+                disable_cheap_particles: flag("disable cheap particles"),
+                disable_rain: flag("disable rain"),
                 disable_dynamic_lights: flag("disable dynamic lights"),
                 disable_dynamic_light_shadows: flag("disable dynamic lights shadow"),
                 disable_ssao: flag("disable ssao"),
@@ -72,6 +81,8 @@ impl ThrottleSet {
                 disable_decorator_type_instances: flag("disable decorator type instances"),
                 disable_object_attachment_lights: flag("disable object attachment lights"),
                 disable_particles_continue_offscreen: flag("disable particles continue offscreen"),
+                // The tag's own spelling.
+                disable_water_interaction: flag("disable water interraction"),
             },
             max_shadow_casters: count("max shadow casting objects"),
             shadow_quality_lod: real("shadow quality lod"),
@@ -80,6 +91,8 @@ impl ThrottleSet {
             max_gpu_lights: count("max gpu dynamic lights"),
             max_forward_lights: count("max forward dynamic lights"),
             max_effect_lights: row.read_int_any("max effect lights (screenspace)").and_then(|n| i32::try_from(n).ok()),
+            screen_light_fade_scale: real("screenspace light fade distance scale"),
+            forward_light_fade_scale: real("forward dynamic light fade distance scale"),
             effect_lod_scale: real("effect lod distance scale"),
             object_lod_scale: real("object lod threshold modifier").or_else(|| real("object fade modifier")),
             instance_lod_scale: real("structure instance lod modifier").or_else(|| real("IO fade modifier")),
@@ -88,7 +101,6 @@ impl ThrottleSet {
             object_imposter_cutoff_offset: real("object imposter cutoff offset"),
             object_detail_fade_modifier: real("object detail fade modifier"),
             max_ragdolls: count("max ragdolls"),
-            water_tessellation: real("water tessellation scale").or_else(|| real("water lod")),
             anisotropy_level: real("anisotropy level"),
         }
     }
@@ -141,17 +153,13 @@ pub struct LevelThrottles {
 }
 
 impl LevelThrottles {
-    fn from_set(game: Option<GameId>, mut set: ThrottleSet) -> Self {
+    fn from_set(game: Option<GameId>, set: ThrottleSet) -> Self {
         let (shadows, quality, screen, rerender, inline, forward) = match game {
             Some(GameId::Halo3 | GameId::Halo3Odst) => (5, 0.7, 0, 2, 6, 0),
             Some(GameId::HaloReach) => (5, 1.0, 32, 2, 6, 0),
             Some(GameId::Halo4 | GameId::Halo2Amp) => (4, 1.0, 20, 0, 0, 20),
             Some(GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5) | None => (0, 1.0, 0, 0, 0, 0),
         };
-        // Reach's fog passes do not consult this bit (Sapien 0x140B718A0).
-        if game == Some(GameId::HaloReach) {
-            set.flags.disable_patchy_fog = false;
-        }
         Self {
             shadow_casters: usize::from(set.max_shadow_casters.unwrap_or(shadows)),
             shadow_quality: set.shadow_quality_lod.unwrap_or(quality),
@@ -280,7 +288,59 @@ impl DistanceRange {
 
 #[cfg(test)]
 mod tests {
+    use blam_tags::{TagFieldData, TagFile};
+
     use super::*;
+
+    /// Reach asks bit 3 for its patchy fog (Sapien 0x140B71A30), 4 for cheap
+    /// particles (0x1405BAD10) and 8 for rain (0x140BA9E60); Halo 4 bit 2 for
+    /// cheap particles (0x1406A7350) and 4 for patchy fog (0x140C9A630), Halo 2
+    /// Anniversary the same (0x1406A49A0, 0x140C9D8B0), with 6 for light shafts
+    /// (0x140C477D0), 8 for motion blur (0x140C86DA0), 9 for particles out of
+    /// view (0x1409BF690) and 15 for antialiasing (0x140C4A940). Halo 4 asks bit
+    /// 11 for the ripples (0x140C40CE0).
+    #[test]
+    fn the_flags_are_the_bits_that_the_game_tests() {
+        let read = |game, folder: &str, bits| {
+            let schema = blam_tags::test_kits::definitions_root().join(folder).join("performance_throttles.json");
+            let mut tag = TagFile::new(schema).unwrap();
+            tag.root_mut().field_path_mut("Performance Throttles").unwrap().as_block_mut().unwrap().add_element();
+            tag.root_mut().field_path_mut("Performance Throttles[0]/flags").unwrap()
+                .set(TagFieldData::LongFlags { value: bits, names: Vec::new() }).unwrap();
+            let set = ThrottleSet::read(tag.root().elements("Performance Throttles")[0]);
+            LevelThrottles::from_set(Some(game), set).set.flags
+        };
+        let none = ThrottleFlags::default();
+        let reach = |bits| read(GameId::HaloReach, "haloreach_mcc", bits);
+        assert_eq!(reach(1 << 3), ThrottleFlags { disable_patchy_fog: true, ..none });
+        assert_eq!(reach(1 << 4), ThrottleFlags { disable_cheap_particles: true, ..none });
+        assert_eq!(reach(1 << 8), ThrottleFlags { disable_rain: true, ..none });
+        let halo4 = |bits| read(GameId::Halo4, "halo4_mcc", bits);
+        assert_eq!(halo4(1 << 2), ThrottleFlags { disable_cheap_particles: true, ..none });
+        assert_eq!(halo4(1 << 4), ThrottleFlags { disable_patchy_fog: true, ..none });
+        assert_eq!(halo4(1 << 11), ThrottleFlags { disable_water_interaction: true, ..none });
+        let anniversary = |bits| read(GameId::Halo2Amp, "halo2amp_mcc", bits);
+        assert_eq!(anniversary(1 << 2), ThrottleFlags { disable_cheap_particles: true, ..none });
+        assert_eq!(anniversary(1 << 4), ThrottleFlags { disable_patchy_fog: true, ..none });
+        assert_eq!(anniversary(1 << 6), ThrottleFlags { disable_light_shafts: true, ..none });
+        assert_eq!(anniversary(1 << 8), ThrottleFlags { disable_motion_blur: true, ..none });
+        assert_eq!(anniversary(1 << 9), ThrottleFlags { disable_particles_continue_offscreen: true, ..none });
+        assert_eq!(anniversary(1 << 15), ThrottleFlags { disable_fxaa: true, ..none });
+    }
+
+    /// Halo 4's +0x28 and +0x30, by their names in both kits.
+    #[test]
+    fn the_light_fade_scales_are_read() {
+        for folder in ["halo4_mcc", "halo2amp_mcc"] {
+            let mut tag = TagFile::new(blam_tags::test_kits::definitions_root().join(folder).join("performance_throttles.json")).unwrap();
+            tag.root_mut().field_path_mut("Performance Throttles").unwrap().as_block_mut().unwrap().add_element();
+            for (field, value) in [("forward dynamic light fade distance scale", 0.5), ("screenspace light fade distance scale", 2.0)] {
+                tag.root_mut().field_path_mut(&format!("Performance Throttles[0]/{field}")).unwrap().set(TagFieldData::Real(value)).unwrap();
+            }
+            let set = ThrottleSet::read(tag.root().elements("Performance Throttles")[0]);
+            assert_eq!((set.forward_light_fade_scale, set.screen_light_fade_scale), (Some(0.5), Some(2.0)), "{folder}");
+        }
+    }
 
     #[test]
     fn half_rate_frames_are_gated_and_late_frames_do_not_catch_up() {

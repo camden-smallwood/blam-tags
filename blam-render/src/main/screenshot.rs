@@ -32,8 +32,10 @@ use crate::render::render_studio::Backdrop;
 use crate::render::render_target_pool::TargetPool;
 use crate::render::render_view_features::ScreenEffectView;
 use crate::render::render_world::{RenderWorld, WorldRef};
+use crate::render::vision_mode_odst::{VISR, VISR_STILL};
 use crate::render::views::render_view::{Lent, ViewportResources, graph_errors};
 use crate::render::views::render_view_frame::{FramePacket, GameView, ViewInput, ViewState};
+use crate::render_methods::dx9_material::CeCarryState;
 
 
 /// The largest tile a snapshot draws, as GL's `TILE_LIMIT`.
@@ -274,6 +276,9 @@ struct Capture {
     app_frame: Option<u64>,
     accounted: Option<u64>,
     device: u64,
+    /// What the shown picture had left on Halo CE's device when the snapshot
+    /// began: every tile starts from it, or one would differ from the next.
+    ce_carry: Option<CeCarryState>,
 }
 
 struct TilePlan {
@@ -332,12 +337,13 @@ impl Snapshot {
         Self { result }
     }
 
-    pub fn advance(&mut self, _world: &RenderWorld, viewport: &mut ViewportResources) -> SnapshotProgress {
+    pub fn advance(&mut self, world: &RenderWorld, viewport: &mut ViewportResources) -> SnapshotProgress {
         let result = catch_unwind(AssertUnwindSafe(|| {
             let capture = self.result.as_mut().map_err(|error| error.clone())?;
+            let carry = *capture.ce_carry.get_or_insert_with(|| viewport.ce_carry(world.id));
             let mut lent = viewport.lend();
             lent.caches.textures.upload_finished(lent.gpu);
-            let progress = capture.advance(&mut lent)?;
+            let progress = capture.advance(&mut lent, carry)?;
             if matches!(progress, SnapshotProgress::Drawing { .. }) && capture.accounted != Some(lent.app_frame) {
                 capture.accounted = Some(lent.app_frame);
                 *lent.snapshot_targets += capture.bloom.iter()
@@ -379,12 +385,12 @@ impl Capture {
         }
         Ok(Self {
             size, tiles, frames, whole, bloom: Vec::new(), matte: None, rgba, notes: Vec::new(),
-            readback: None, idle_readback: None, reuse_readback_bytes,
+            readback: None, idle_readback: None, reuse_readback_bytes, ce_carry: None,
             done: 0, app_frame: None, accounted: None, device: caps.device,
         })
     }
 
-    fn advance(&mut self, lent: &mut Lent<'_>) -> Result<SnapshotProgress, String> {
+    fn advance(&mut self, lent: &mut Lent<'_>, carry: CeCarryState) -> Result<SnapshotProgress, String> {
         if self.device != lent.gpu.id {
             return Err("the graphics device changed while drawing the snapshot".into());
         }
@@ -413,14 +419,14 @@ impl Capture {
             let [width, height] = whole[0].packet.frame.view.size.map(|side| side as i32);
             let rect = [0, 0, width, height];
             let small = SnapshotTile { drawn: rect, kept: rect };
-            if render_layers(lent, whole, [width, height], &small, &[], true, &mut self.notes)?.is_some() {
+            if render_layers(lent, whole, [width, height], &small, (&[], true), carry, &mut self.notes)?.is_some() {
                 self.bloom = whole[0].captured();
                 self.whole = None;
             }
             return Ok(self.progress());
         }
         let frames = self.frames.get_mut(&drawn_size(&tile)).ok_or("no frame for the snapshot tile")?;
-        if let Some(layers) = render_layers(lent, frames, self.size, &tile, &self.bloom, false, &mut self.notes)? {
+        if let Some(layers) = render_layers(lent, frames, self.size, &tile, (&self.bloom, false), carry, &mut self.notes)? {
             self.readback = Some(TileReadback::record(
                 lent.gpu, &layers, &tile, &mut self.matte, self.idle_readback.take(), self.reuse_readback_bytes,
             )?);
@@ -619,6 +625,7 @@ fn recipes(
     backgrounds.iter().map(|&background| {
         let mut still = ViewState::new(state.id, state.owner, world);
         still.exposure = state.exposure.held();
+        still.hold_suns_of(state);
         still.grain_frame = state.grain_frame;
         still.cluster.last = state.cluster.last;
         let mut view = input.view;
@@ -786,7 +793,7 @@ enum Bloom<'a> {
 /// `notes`, once each.
 fn render_layers(
     lent: &mut Lent<'_>, frames: &mut [Recipe], whole: [i32; 2], tile: &SnapshotTile,
-    bloom: &[(BloomChain, GpuTexture)], capture: bool, notes: &mut Vec<String>,
+    (bloom, capture): (&[(BloomChain, GpuTexture)], bool), carry: CeCarryState, notes: &mut Vec<String>,
 ) -> Result<Option<[Option<GpuTexture>; 2]>, String> {
     let owner = frames[0].packet.owner;
     lent.caches.set_owner(Some(owner));
@@ -806,7 +813,7 @@ fn render_layers(
                 Bloom::Own
             };
             let from_this = from_black && layer == 0;
-            let Some(output) = render_tile(lent, recipe, whole, tile, mode, notes)? else {
+            let Some(output) = render_tile(lent, recipe, whole, tile, mode, carry, notes)? else {
                 return Ok(None);
             };
             if from_this {
@@ -821,7 +828,8 @@ fn render_layers(
 }
 
 fn render_tile(
-    lent: &mut Lent<'_>, recipe: &mut Recipe, whole: [i32; 2], tile: &SnapshotTile, bloom: Bloom<'_>, notes: &mut Vec<String>,
+    lent: &mut Lent<'_>, recipe: &mut Recipe, whole: [i32; 2], tile: &SnapshotTile, bloom: Bloom<'_>, carry: CeCarryState,
+    notes: &mut Vec<String>,
 ) -> Result<Option<GpuTexture>, String> {
     let size = drawn_size(tile);
     let packet = &mut recipe.packet;
@@ -849,17 +857,17 @@ fn render_tile(
     // The stages as the recipe has them, put back after the draw.
     let kept = frame.stages.stages.clone();
     hold_bloom(&mut frame.stages.stages, &recipe.held, bloom, window);
-    place_in_picture(&mut frame.stages.stages, window);
+    place_in_picture(&mut frame.stages.stages, whole, window);
     place_in_tile(&mut frame.stages.stages, whole.map(|side| side.max(0) as u32), tile.drawn);
     let gpu = lent.gpu;
-    let drawn = create(gpu, || catch_unwind(AssertUnwindSafe(|| record_tile(lent, packet, size))));
+    let drawn = create(gpu, || catch_unwind(AssertUnwindSafe(|| record_tile(lent, packet, size, carry))));
     let frame = Arc::get_mut(&mut packet.frame).ok_or("the recorded tile's frame is shared")?;
     frame.stages.stages = kept;
     let recorded = drawn.map_err(|err| err.to_string())?
         .unwrap_or_else(|panic| Err(format!("recording a tile crashed: {}", panic_detail(&*panic))))?;
     let Some((mut store, encoders, ldr, errors)) = recorded else { return Ok(None) };
     note(notes, errors);
-    store.submit(lent.gpu, lent.pool, encoders).map(|sent| sent.then_some(ldr)).map_err(|err| err.to_string())
+    store.submit(lent.gpu, lent.pool, encoders).map(|()| Some(ldr)).map_err(|err| err.to_string())
 }
 
 /// `stages` with their bloom chains captured after their last stage, or that
@@ -891,17 +899,21 @@ fn hold_bloom(stages: &mut Vec<StageDesc>, sites: &[HeldSite], bloom: Bloom<'_>,
 
 /// The name of the value that tells a stage drawn over the picture which part
 /// of the whole picture it draws (`[x, y, width, height]`, fractions from the
-/// bottom left): a still's tile is a window of it. ODST's VISR places its mask
-/// by it, and the motion blur of Halo 3 and ODST its clear middle. A
-/// full-screen pass of these stages (Halo 4's and H2A's suck) takes it as its
-/// last row of constants instead.
+/// bottom left): a still's tile is a window of it. The motion
+/// blur of Halo 3 and ODST places its clear middle by it, and Halo 4's and H2A's
+/// suck the point it pulls toward.
 pub(crate) const PICTURE_WINDOW: &str = "picture window";
 
 /// The whole picture, as a window of itself.
 pub(crate) const WHOLE_PICTURE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 
-/// The stages that read [`PICTURE_WINDOW`].
-const WINDOWED: [StageId; 2] = [StageId::Visr, StageId::MotionBlur];
+/// The same for a shader of the kit that asks: from a place in the tile to one
+/// in the whole picture, both in stored rows. ODST's VISR lays its mask by it.
+const SCREENSPACE_XFORM: &str = "screenspace_xform";
+
+/// A still wider than this has the VISR of screenshots (ODST Sapien
+/// `0x14067E9D0`).
+const WIDEST_PLAIN_VISR: i32 = 2000;
 
 /// The window a draw's stage gives ([`PICTURE_WINDOW`]); the whole picture
 /// when it gives none.
@@ -913,29 +925,22 @@ pub(crate) fn picture_window(overrides: Option<&DrawOverrides>) -> [f32; 4] {
     given.unwrap_or(WHOLE_PICTURE)
 }
 
-/// Tells the stages that read it the tile's `window` of the whole picture.
-fn place_in_picture(stages: &mut [StageDesc], window: [f32; 4]) {
-    if window == WHOLE_PICTURE {
-        return;
-    }
-    for stage in stages.iter_mut().filter(|stage| WINDOWED.contains(&stage.id)) {
-        match &mut stage.kind {
-            StageKind::Draw(draw) => {
-                let mut overrides = draw.overrides.as_deref().cloned().unwrap_or_default();
-                overrides.values.retain(|(_, name, _)| *name != PICTURE_WINDOW);
-                overrides.values.push((None, PICTURE_WINDOW, OverrideValue::Vec4(window)));
-                draw.overrides = Some(Arc::new(overrides));
-            }
-            StageKind::FullScreen(pass) => {
-                if let Some(constants) = &mut pass.constants {
-                    let mut rows = constants.to_vec();
-                    if let Some(last) = rows.last_mut() {
-                        *last = window;
-                    }
-                    *constants = Arc::from(rows);
-                }
-            }
-            _ => {}
+/// Tells the stages that read it the tile's `window` of the picture of `whole`
+/// pixels. Only the VISR of screenshots can place its mask in a tile.
+fn place_in_picture(stages: &mut [StageDesc], whole: [i32; 2], window: [f32; 4]) {
+    let is_tile = window != WHOLE_PICTURE;
+    for stage in stages {
+        let StageKind::Draw(draw) = &mut stage.kind else { continue };
+        if draw.entry == VISR && (is_tile || whole[0] > WIDEST_PLAIN_VISR) {
+            draw.entry = VISR_STILL;
+        }
+        if is_tile && (draw.entry == VISR_STILL || stage.id == StageId::MotionBlur) {
+            let mut overrides = draw.overrides.as_deref().cloned().unwrap_or_default();
+            overrides.values.retain(|(_, name, _)| ![PICTURE_WINDOW, SCREENSPACE_XFORM].contains(name));
+            overrides.values.push((None, PICTURE_WINDOW, OverrideValue::Vec4(window)));
+            let [left, bottom, wide, high] = window;
+            overrides.values.push((None, SCREENSPACE_XFORM, OverrideValue::Vec4([wide, high, left, bottom])));
+            draw.overrides = Some(Arc::new(overrides));
         }
     }
 }
@@ -953,12 +958,13 @@ type DrawnTile = (FrameStore, Vec<wgpu::CommandEncoder>, GpuTexture, Vec<String>
 /// The tile drawn, and what went wrong drawing it: a stage that failed leaves
 /// its part out of the picture, which is copied all the same.
 fn record_tile(
-    lent: &mut Lent<'_>, packet: &FramePacket, size: [u32; 2],
+    lent: &mut Lent<'_>, packet: &FramePacket, size: [u32; 2], carry: CeCarryState,
 ) -> Result<Option<DrawnTile>, String> {
     let mut targets = TargetPool::new();
     targets.begin_app_frame(lent.app_frame);
     let mut store = FrameStore::new();
     store.begin_app_frame(lent.app_frame);
+    store.start_from(packet, carry);
     let ldr = make_target(lent.gpu, "snapshot tile", LDR_FORMAT, size, PICTURE_USAGE).map_err(|err| err.to_string())?;
     let mut cx = DrawCx { gpu: lent.gpu, caches: lent.caches, targets: &mut targets, pool: lent.pool };
     let mut encoders = Vec::new();
@@ -1456,52 +1462,43 @@ mod tests {
     }
 
     /// A tile tells ODST's VISR and the motion blur which part of the whole
-    /// picture it is, after the numbers they had; other stages, and a still
-    /// in one tile, are left as they are.
+    /// picture it is, after the numbers they had; other stages, and a small
+    /// still in one tile, are left as they are.
     #[test]
     fn a_tile_tells_the_picture_effects_its_window() {
         use crate::render::render_stages::DrawStage;
         let rows = || Arc::new(DrawOverrides { values: vec![(None, "rows", OverrideValue::Rows(Arc::from([[1.0; 4]])))], ..DrawOverrides::default() });
-        let draw = |id| StageDesc::draw(id, DrawStage { overrides: Some(rows()), ..DrawStage::default() });
+        let draw = |id| {
+            let entry = if id == StageId::Visr { VISR } else { DrawStage::default().entry };
+            StageDesc::draw(id, DrawStage { entry, overrides: Some(rows()), ..DrawStage::default() })
+        };
+        let entry = |stage: &StageDesc| match &stage.kind {
+            StageKind::Draw(draw) => Some(draw.entry),
+            _ => None,
+        };
         let overrides = |stage: &StageDesc| match &stage.kind {
             StageKind::Draw(draw) => draw.overrides.clone(),
             _ => None,
         };
         let window = [0.5, 0.25, 0.5, 0.25];
         let mut stages = vec![draw(StageId::Visr), draw(StageId::MotionBlur), draw(StageId::Composite)];
-        place_in_picture(&mut stages, WHOLE_PICTURE);
+        place_in_picture(&mut stages, [2000, 1000], WHOLE_PICTURE);
+        assert_eq!(entry(&stages[0]), Some(VISR));
         assert!(stages.iter().all(|stage| picture_window(overrides(stage).as_deref()) == WHOLE_PICTURE), "one tile: the whole picture");
-        place_in_picture(&mut stages, window);
-        place_in_picture(&mut stages, window);
+        let mut wide = [draw(StageId::Visr)];
+        place_in_picture(&mut wide, [2001, 1000], WHOLE_PICTURE);
+        assert_eq!(entry(&wide[0]), Some(VISR_STILL));
+        place_in_picture(&mut stages, [2000, 1000], window);
+        place_in_picture(&mut stages, [2000, 1000], window);
+        assert_eq!(entry(&stages[0]), Some(VISR_STILL), "only this one places its mask");
         for stage in &stages[..2] {
             let overrides = overrides(stage).expect("its numbers");
             assert_eq!(picture_window(Some(&*overrides)), window);
-            assert_eq!(overrides.values.len(), 2, "said once");
+            assert_eq!(overrides.values.len(), 3, "said once");
+            assert!(matches!(overrides.values[2], (None, SCREENSPACE_XFORM, OverrideValue::Vec4([0.5, 0.25, 0.5, 0.25]))));
             assert_eq!(overrides.values[0].1, "rows", "the numbers stay first");
         }
         assert_eq!(picture_window(overrides(&stages[2]).as_deref()), WHOLE_PICTURE);
-    }
-
-    /// A tile tells Halo 4's and H2A's suck, a full-screen pass, which part of
-    /// the whole picture it is in its last row; its numbers before stay, and a
-    /// full-screen stage of another kind is left as it is.
-    #[test]
-    fn a_tile_tells_the_suck_its_window() {
-        use crate::render::render_stages::{FullScreenShader, FullScreenStage};
-        use crate::render::screen_postprocess::ScreenPass;
-        let pass = ScreenPass::new("suck", 1, 2, "@fragment fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> { return rows[0]; }");
-        let numbers = [0.25, 0.75, 1.0, 2.0];
-        let suck = pass.draw(StageId::MotionBlur, &[], TargetRef::Hdr, &[numbers, WHOLE_PICTURE]);
-        let other = StageDesc::full_screen(StageId::Composite, FullScreenStage { shader: FullScreenShader::Pass(Arc::clone(pass.stage())), constants: Some(Arc::from([numbers, WHOLE_PICTURE])) });
-        let rows = |stage: &StageDesc| match &stage.kind {
-            StageKind::FullScreen(pass) => pass.constants.as_deref().map(<[_]>::to_vec),
-            _ => None,
-        };
-        let window = [0.5, 0.25, 0.5, 0.25];
-        let mut stages = vec![suck, other];
-        place_in_picture(&mut stages, window);
-        assert_eq!(rows(&stages[0]), Some(vec![numbers, window]));
-        assert_eq!(rows(&stages[1]), Some(vec![numbers, WHOLE_PICTURE]), "control: another stage keeps its rows");
     }
 
     /// What went wrong drawing a still is said once each, and the picture is

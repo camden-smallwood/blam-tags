@@ -47,6 +47,8 @@ pub(crate) struct StageRecipe {
     pub(crate) entry: StageEntry,
     /// Vertex inputs by semantic that arrive as integers.
     pub(crate) integer_inputs: &'static [&'static str],
+    /// `TranslateOptions` of the same name.
+    pub(crate) instance_vertices: Option<u32>,
 }
 
 /// Where a stage's text starts.
@@ -70,6 +72,8 @@ pub(crate) enum StageEntry {
     /// the pass the vertex stage is from, else, with no such pass (our
     /// triangle stands in for it), the only one there is.
     Pixel { technique: String, pass: Option<&'static str>, from: Option<String> },
+    /// The compute function of a technique, whatever pass has it.
+    Compute { technique: String },
 }
 
 /// What an entry comes to in the parsed text.
@@ -88,6 +92,7 @@ impl StageEntry {
             Self::Function(_) => Entry::Missing,
             Self::Vertex { technique, pass, from } => material_shader_halo4::vertex_entry(program, technique, pass, from.as_deref()),
             Self::Pixel { technique, pass, from } => material_shader_halo4::pixel_entry(program, technique, *pass, from.as_deref()),
+            Self::Compute { technique } => material_shader_halo4::compute_entry(program, technique),
         }
     }
 }

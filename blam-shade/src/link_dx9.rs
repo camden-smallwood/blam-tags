@@ -344,39 +344,80 @@ fn declares_view(text: &str) -> bool {
     text.contains(" uniform baboon_View {")
 }
 
-/// Shorten a CE kit vertex bank before linking, keeping each register at its
-/// original index. The kit translator emits the loose declaration on its own
-/// line. Everything other than the declaration is left as emitted.
-pub(crate) fn trim_static_vertex_bank(text: &str) -> Option<String> {
-    const DECLARATION: &str = "uniform vec4 c[";
-    let (start, _) = text.match_indices(DECLARATION)
-        .find(|&(at, _)| at == 0 || text.as_bytes()[at - 1] == b'\n')?;
-    let (declared, after) = text[start + DECLARATION.len()..].split_once("];\n")?;
+/// What the kit translator declares a vertex stage's registers with, on a line
+/// of its own.
+const LOOSE_BANK: &str = "uniform vec4 c[";
+
+/// A stage's text before that declaration, its rows, and the text after it.
+fn split_bank(text: &str) -> Option<(&str, u32, &str)> {
+    let (start, _) = text.match_indices(LOOSE_BANK).find(|&(at, _)| at == 0 || text.as_bytes()[at - 1] == b'\n')?;
+    let (declared, after) = text[start + LOOSE_BANK.len()..].split_once("];\n")?;
     let rows: u32 = declared.parse().ok()?;
-    if declared != rows.to_string() {
-        return None;
-    }
-    let before = &text[..start];
-    let mut used = 0;
-    for body in [before, after] {
-        let mut from = 0;
-        while let Some(at) = next_word(body, BANK, from) {
-            let rest = body[at + BANK.len()..].trim_ascii_start();
-            let close = closing_bracket(rest)?;
-            let row = static_vertex_row(&rest[1..close])?;
-            if row >= rows {
-                return None;
+    (declared == rows.to_string()).then_some((&text[..start], rows, after))
+}
+
+/// Shorten a CE kit vertex bank before linking, keeping each register at its
+/// original index. Everything other than the declaration is left as emitted.
+pub(crate) fn trim_static_vertex_bank(text: &str) -> Option<String> {
+    let (before, rows, after) = split_bank(text)?;
+    let mut read = rows_read(before).ok()?;
+    read.append(&mut rows_read(after).ok()?);
+    let used = read.last()? + 1;
+    (used < rows).then(|| format!("{before}{LOOSE_BANK}{used}];\n{after}"))
+}
+
+/// A stage's text with a bank that has a row for each of `registers`, in their
+/// order, and no others. An error if it reads one that is not among them.
+pub(crate) fn pack_vertex_bank(text: &str, registers: &[u32]) -> Result<String, String> {
+    let (before, _, after) = split_bank(text).ok_or("it has no bank of registers")?;
+    let packed = |part: &str| packed_reads(part, BANK, registers, &|_| None);
+    Ok(format!("{}{LOOSE_BANK}{}];\n{}", packed(before)?, registers.len(), packed(after)?))
+}
+
+/// The registers `c` that `text` reads. An error if it works one out.
+pub(crate) fn rows_read(text: &str) -> Result<BTreeSet<u32>, String> {
+    let mut rows = BTreeSet::new();
+    let mut computed = None;
+    replace_reads(text, BANK, true, &mut |at| {
+        let at = at.unwrap_or_default();
+        match static_vertex_row(at) {
+            Some(row) => {
+                rows.insert(row);
             }
-            used = used.max(row + 1);
-            from = body.len() - rest.len() + close + 1;
+            None => computed = Some(at.to_owned()),
         }
+        format!("{BANK}[{at}]")
+    })?;
+    match computed {
+        Some(row) => Err(format!("it reads a register whose number it works out: c[{row}]")),
+        None => Ok(rows),
     }
-    (used != 0 && used < rows).then(|| format!("{before}{DECLARATION}{used}];\n{after}"))
+}
+
+/// `text` with its registers read from the array `packed`, which has a row for
+/// each of `registers`, in their order. `own` gives those that have their value
+/// from elsewhere. An error if it reads any other.
+pub(crate) fn packed_reads(text: &str, packed: &str, registers: &[u32], own: &dyn Fn(u32) -> Option<String>) -> Result<String, String> {
+    let mut unknown = None;
+    let text = replace_reads(text, BANK, true, &mut |at| {
+        let at = at.unwrap_or_default();
+        let read = static_vertex_row(at).and_then(|row| {
+            own(row).or_else(|| registers.iter().position(|&known| known == row).map(|place| format!("{packed}[{place}]")))
+        });
+        read.unwrap_or_else(|| {
+            unknown = Some(format!("c[{at}] is no register the game fills for this shader"));
+            String::new()
+        })
+    })?;
+    match unknown {
+        Some(why) => Err(why),
+        None => Ok(text),
+    }
 }
 
 /// Recognize just the decimal literals and parenthesized sums emitted for
 /// CE's register-offset macros. Reject other syntax and signed overflow.
-fn static_vertex_row(row: &str) -> Option<u32> {
+pub(crate) fn static_vertex_row(row: &str) -> Option<u32> {
     fn term(rest: &mut &str, depth: u8) -> Option<i32> {
         *rest = rest.trim_ascii_start();
         if let Some(inner) = rest.strip_prefix('(') {
@@ -421,10 +462,11 @@ fn vertex_reads(vertex: &Parts<'_>, rules: &Dx9LinkRules, members: &mut Vec<Memb
             let of_view = bank && !rules.kit_clip;
             let mut computed = false;
             body = replace_reads(&body, uniform.name, uniform.rows.is_some(), &mut |at| match at {
-                Some(at) => match at.parse::<u32>() {
-                    Ok(row) if of_view && row < 4 => format!("baboon_view_row({row})"),
-                    Ok(_) => member.read(Some(at)),
-                    Err(_) => {
+                // The registers of Halo CE's headers are sums: `c[(18 + 0)]`.
+                Some(at) => match static_vertex_row(at).filter(|row| uniform.rows.is_some_and(|rows| *row < rows)) {
+                    Some(row) if of_view && row < 4 => format!("baboon_view_row({row})"),
+                    Some(row) => member.read(Some(&row.to_string())),
+                    None => {
                         computed = true;
                         format!("{}(int({at}))", member.row_reader())
                     }
@@ -795,6 +837,7 @@ void main() {
         let full = link_dx9(&source, &pixel, &KIT).unwrap();
         let linked = link_dx9(&trimmed, &pixel, &KIT).unwrap();
         let (vertex, pixel) = checked(&linked);
+        assert!(vertex.contains("draw_vertex_c[12]") && !vertex.contains("baboon_row_vertex_c"), "a sum is a known row: {vertex}");
         let restore = |text: &str| text.replace("vertex_c[17];", "vertex_c[208];");
         assert_eq!(restore(vertex), &*full.vertex);
         assert_eq!(restore(pixel), full.pixel.as_deref().unwrap());
@@ -814,6 +857,21 @@ void main() {
             assert_eq!(&bytes[256..272], &[1.0f32.to_ne_bytes(); 4].concat());
             assert_eq!(&bytes[288..304], &[2.0f32.to_ne_bytes(); 4].concat());
         }
+    }
+
+    /// A packed bank has the given registers alone, in their order.
+    #[test]
+    fn a_packed_bank_has_only_its_registers() {
+        let source = "uniform vec4 c[218];\nin vec4 a_POSITION0;\nvoid main() {\n    gl_Position = a_POSITION0 * c[(13 + 2)] + c[18] + c[13];\n}\n";
+        assert_eq!(rows_read("c[(13 + 2)] + c[18] + c[13]"), Ok([13, 15, 18].into()));
+        let packed = pack_vertex_bank(source, &[13, 14, 15, 18]).unwrap();
+        assert!(packed.starts_with("uniform vec4 c[4];\n") && packed.contains("a_POSITION0 * c[2] + c[3] + c[0];"), "{packed}");
+        // One that the game does not fill, and one with a number worked out.
+        assert!(pack_vertex_bank(source, &[13, 14, 15]).is_err());
+        assert!(pack_vertex_bank(&source.replace("c[18]", "c[int(c[13].x)]"), &[13, 15]).is_err());
+        assert!(rows_read("c[int(c[13].x)]").is_err());
+        let own = |row: u32| (row == 18).then(|| "feed_c18".to_owned());
+        assert_eq!(packed_reads("c[18] + c[15]", "kit_registers", &[15], &own), Ok("feed_c18 + kit_registers[0]".to_owned()));
     }
 
     #[test]

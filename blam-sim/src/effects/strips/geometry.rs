@@ -1,16 +1,15 @@
-//! A strip's geometry: its basis, profiles and vertices, and what a beam and a
-//! contrail draw at one moment.
+//! What a beam and a contrail draw at one moment: their profiles, as the games'
+//! update shaders leave them for the vertex shader, which makes the corners.
 
 use blam_tags::math::real_math::{Aabb, BoundingSphere, clamped_unit, cross, dot, length, minus, plus_scaled};
 
-use crate::effects::particles::shader::{ParticleCorner, ParticleDraw, particle_exposure};
-use crate::effects::particles::vertices::lightmap_tint;
+use crate::effects::effect_lightprobe::lightmap_tint;
 use crate::render::render_exposure::probe_of_lighting;
 use crate::effects::strips::contrail::RunningContrail;
 use crate::effects::strips::field::StripMoment;
 use crate::effects::strips::load::{
     BEAM_SCROLL_PERIOD, BeamDefinition, CONTRAIL_SCROLL_PERIOD, ContrailDefinition, FEWEST_PROFILES, H2BeamDefinition, MOST_PROFILES,
-    OWN_SEEDS, StripLook, StripProperty, StripShape, StripState, saturate,
+    OWN_SEEDS, StripLook, StripProperty, StripState,
 };
 use crate::render::render_view::View;
 use crate::effects::trail_world::TrailQuad;
@@ -59,28 +58,35 @@ impl H2BeamDefinition {
     }
 }
 
-#[cfg(test)]
-mod halo2_beam_tests {
-    use super::*;
-    use blam_tags::math::matrix_math::translation;
-    use blam_tags::tag_function::FunctionType;
-    use crate::effects::effect_world::CarriedNow;
-    use crate::math::function_definitions::clamped_function;
-    use crate::objects::object_functions::names::{FunctionValue, FunctionsAt};
-    use crate::render_methods::surface_shader::SurfaceShader;
-
-    #[test]
-    fn a_halo2_beam_turns_its_marker_and_uses_its_event_fraction() {
-        let constant = |value| clamped_function(FunctionType::Identity, value).unwrap();
-        let beam = H2BeamDefinition {
-            shader: SurfaceShader::Failed { shader: None, why: "geometry fixture".into() },
+#[cfg(any(test, feature = "test-support"))]
+impl H2BeamDefinition {
+    /// Three units long and two wide, a quarter turn off its marker.
+    pub fn for_test() -> Self {
+        let constant = |value| {
+            crate::math::function_definitions::clamped_function(blam_tags::tag_function::FunctionType::Identity, value).expect("a constant")
+        };
+        Self {
+            shader: crate::render_methods::surface_shader::SurfaceShader::Failed { shader: None, why: "geometry fixture".into() },
             color: constant(1.0),
             alpha: constant(1.0),
             width: constant(2.0),
             length: constant(3.0),
             yaw: constant(90.0),
             pitch: constant(0.0),
-        };
+        }
+    }
+}
+
+#[cfg(test)]
+mod halo2_beam_tests {
+    use super::*;
+    use blam_tags::math::matrix_math::translation;
+    use crate::effects::effect_world::CarriedNow;
+    use crate::objects::object_functions::names::{FunctionValue, FunctionsAt};
+
+    #[test]
+    fn a_halo2_beam_turns_its_marker_and_uses_its_event_fraction() {
+        let beam = H2BeamDefinition::for_test();
         let now = CarriedNow {
             object: None,
             frame: translation([2.0, 3.0, 4.0]),
@@ -101,9 +107,7 @@ mod halo2_beam_tests {
     }
 }
 
-/// `cross_section_world_basis`. Reach's has no guard for straight up, where
-/// `normalize(0)` takes every corner to NaN and the strip does not draw; the
-/// preview keeps Halo 3's basis for it.
+/// Two directions across `direction`, the first of them level.
 fn world_basis(direction: [f32; 3]) -> [[f32; 3]; 2] {
     let product = cross(direction, [0.0, 0.0, 1.0]);
     if product == [0.0; 3] {
@@ -113,148 +117,45 @@ fn world_basis(direction: [f32; 3]) -> [[f32; 3]; 2] {
     [first, clamped_unit(cross(first, direction))]
 }
 
-/// One profile, as both systems' vertex shaders read it.
-#[derive(Debug, Clone, Copy, Default)]
-struct Profile {
-    place: [f32; 3],
-    direction: [f32; 3],
-    offset: [f32; 2],
-    size: f32,
-    rotation: f32,
-    /// Lengthwise in world units, for the texture.
-    length: f32,
-    color: [f32; 4],
-    palette: f32,
-    black_point: f32,
+/// One profile's state, `s_profile_state` of both systems, before its packing.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct StripProfile {
+    pub place: [f32; 3],
+    /// A beam's `m_percentile`, a contrail's `m_age`.
+    pub along: f32,
+    /// A contrail's `m_length`, how far along it the profile lies. A beam's
+    /// shader works its own out.
+    pub length: f32,
+    pub offset: [f32; 2],
+    pub size: f32,
+    pub rotation: f32,
+    pub color: [f32; 4],
+    pub intensity: f32,
+    pub palette: f32,
+    pub black_point: f32,
+    /// A contrail's `m_initial_alpha` and `m_initial_color`, multiplied out.
+    pub initial_alpha: f32,
+    pub initial_color: [f32; 3],
 }
 
-/// `default_vs`, for a run of profiles. `scrolled` and `uv_offset`: how far the
-/// texture is moved, by time and by the strip's own numbers.
-#[allow(clippy::too_many_arguments, reason = "the two systems' vertex shaders differ in these")]
-fn strip_vertices(
-    look: &StripLook,
-    profiles: &[Profile],
-    view: &View,
-    scrolled: [f32; 2],
-    uv_offset: [f32; 2],
-    origin_fade: impl Fn(&Profile, [f32; 3]) -> f32,
-    edge_view: impl Fn([f32; 3]) -> [f32; 3],
-    out: &mut Vec<ParticleCorner>,
-) {
-    let shape = look.shape;
-    // Each profile's world basis and its turned cross-section basis, which
-    // every corner of it reads: worked out once, not once a corner.
-    let bases: Vec<[[[f32; 3]; 2]; 2]> = profiles
-        .iter()
-        .map(|profile| {
-            let world = world_basis(profile.direction);
-            let basis = if shape == StripShape::Ribbon {
-                let first = clamped_unit(cross(minus(profile.place, view.position), profile.direction));
-                [first, clamped_unit(cross(first, profile.direction))]
-            } else {
-                world
-            };
-            let (sin, cos) = (std::f32::consts::TAU * profile.rotation).sin_cos();
-            let basis: [[f32; 3]; 2] = [
-                std::array::from_fn(|axis| cos * basis[0][axis] + sin * basis[1][axis]),
-                std::array::from_fn(|axis| -sin * basis[0][axis] + cos * basis[1][axis]),
-            ];
-            [world, basis]
-        })
-        .collect();
-    let vertex = |at: usize, strip: usize, offset: usize| {
-        let profile = &profiles[at];
-        let [world, basis] = bases[at];
-        let [x, y] = shape.across(strip, offset).map(|side| side * profile.size);
-        let place: [f32; 3] = std::array::from_fn(|axis| {
-            profile.place[axis]
-                + basis[0][axis] * x
-                + basis[1][axis] * y
-                + world[0][axis] * profile.offset[0]
-                + world[1][axis] * profile.offset[1]
-        });
-        let shifted = [profile.length, shape.v_shift(strip, offset)];
-        let uv: [f32; 2] = std::array::from_fn(|axis| {
-            shifted[axis] * look.tiling[axis]
-                + [0.0, 0.5][axis]
-                + scrolled[axis]
-                + uv_offset[axis]
-        });
-        let mut color = profile.color;
-        color[3] *= origin_fade(profile, place);
-        if let Some([range, cutoff]) = look.edge_fade {
-            let normal = clamped_unit(cross(basis[0], basis[1]));
-            let angle = dot(edge_view(place), normal).abs().min(1.0).acos();
-            color[3] *= look.fade(range * (angle - cutoff));
-        }
-        if let Some([range, cutoff]) = look.angle_fade {
-            color[3] *= angle_fade(place, profile, view.position, range, cutoff);
-        }
-        ParticleCorner {
-            place,
-            sprite: uv,
-            next_sprite: uv,
-            billboard: uv,
-            color,
-            extra: [0.0, profile.palette, profile.black_point],
-            lean: [[0.0; 3]; 2],
-            normal: [0.0, 0.0, 1.0],
-            add: [0.0; 3],
-        }
-    };
-    out.reserve(profiles.len() * shape.strips() * 6);
-    for strip in 0..shape.strips() {
-        for (first, profile) in profiles.iter().enumerate().take(profiles.len().saturating_sub(1)) {
-            let second = first + 1;
-            // The n-gon's sides wind so the inward ones cull.
-            if let (StripShape::Ngon(_), false) = (shape, look.double_sided) {
-                let middle: [f32; 3] = {
-                    let side = vertex(first, strip, 0).place;
-                    let other = vertex(first, strip, 1).place;
-                    std::array::from_fn(|axis| (side[axis] + other[axis]) * 0.5)
-                };
-                if dot(minus(middle, profile.place), minus(view.position, middle)) < 0.0 {
-                    continue;
-                }
-            }
-            let quad = [
-                vertex(first, strip, 0),
-                vertex(first, strip, 1),
-                vertex(second, strip, 1),
-                vertex(second, strip, 0),
-            ];
-            out.extend([quad[0], quad[1], quad[2], quad[0], quad[2], quad[3]]);
-        }
-    }
-}
-
-/// Reach's beam angle fade (`effects__beam.hlsl` l.296–305), at a corner
-/// `place` of `profile`: by how far from face on the corner's side is seen,
-/// across the beam's direction. Angle 0 faces the camera.
-fn angle_fade(place: [f32; 3], profile: &Profile, eye: [f32; 3], range: f32, cutoff: f32) -> f32 {
-    let profile_normal = clamped_unit(minus(place, profile.place));
-    let camera_to_vertex = clamped_unit(minus(place, eye));
-    let profile_ortho = clamped_unit(cross(camera_to_vertex, profile.direction));
-    let profile_camera_ortho = clamped_unit(cross(profile_ortho, profile.direction));
-    let angle = dot(profile_camera_ortho, profile_normal)
-        .abs()
-        .min(1.0)
-        .acos();
-    // A range of 0 divides by nothing, as the game does: a step at the begin
-    // angle, and a NaN on it.
-    saturate(1.0 - (angle - cutoff) / range)
-}
-
-/// What `default_vs` exposes a strip's colors by: `particle_exposure`'s rule, at
-/// the exposure of the frame.
-fn exposure_of(look: &StripLook, draw: &ParticleDraw<'_>) -> f32 {
-    particle_exposure(look.shader.blend, true, look.own_terms, draw.exposure)
-}
-
-/// A profile's color as `default_vs` hands it on.
-fn exposed(exposure: f32, color: [f32; 3], alpha: f32, intensity: f32) -> [f32; 4] {
-    let [red, green, blue] = color.map(|channel| channel.clamp(0.0, 1.0) * intensity * exposure);
-    [red, green, blue, alpha.clamp(0.0, 1.0) * intensity]
+/// A beam or a contrail as its vertex shader reads it: the profiles, and the
+/// members of `s_overall_state` that change. The rest is the look's. The
+/// `m_inputs` are for the update shaders alone, whose work is done here.
+#[derive(Debug, Clone, Default)]
+pub struct StripFrame {
+    pub profiles: Vec<StripProfile>,
+    /// Beams: `m_offset`, `m_percentile_step`, `m_capped_length` and
+    /// `m_cap_percentage`.
+    pub offset: f32,
+    pub percentile_step: f32,
+    pub capped_length: f32,
+    pub cap_percentage: f32,
+    /// `m_game_time`, which only the scrolling reads.
+    pub game_time: f32,
+    /// Contrails: `m_uv_offset`.
+    pub uv_offset: [f32; 2],
+    pub origin: [f32; 3],
+    pub direction: [f32; 3],
 }
 
 /// `pulse`'s split of a beam: how many profiles it has.
@@ -312,16 +213,10 @@ pub(super) fn beam_bounds(beam: &BeamDefinition, moment: &StripMoment<'_>, seeds
     BoundingSphere { center: moment.place(), radius }
 }
 
-/// Nothing while its event isn't running: a beam goes with it.
-pub(super) fn beam_vertices(
-    beam: &BeamDefinition,
-    look: &StripLook,
-    moment: &StripMoment<'_>,
-    seeds: [f32; OWN_SEEDS],
-    draw: &ParticleDraw<'_>,
-    out: &mut Vec<ParticleCorner>,
-) {
-    let Some(mut state) = moment.state(seeds) else { return };
+/// Nothing while its event isn't running: a beam goes with it. The profiles are
+/// what `beam_update.hlsl` leaves; the packing saturates them.
+pub(super) fn beam_frame(beam: &BeamDefinition, look: &StripLook, moment: &StripMoment<'_>, seeds: [f32; OWN_SEEDS]) -> Option<StripFrame> {
+    let mut state = moment.state(seeds)?;
     let origin = moment.place();
     let BeamSpan { direction, uncapped, capped } = BeamSpan::of(beam, moment, &state);
     state.length = capped;
@@ -330,46 +225,44 @@ pub(super) fn beam_vertices(
     let step = (density * capped).max(1e-6).recip();
     let cap_percentage = if uncapped != 0.0 { capped / uncapped } else { 1.0 };
     let offset = beam.offset.scalar(&state);
-    let exposure = exposure_of(look, draw);
     let (alpha, intensity) = (Along::of(&beam.alpha, &state), Along::of(&beam.intensity, &state));
     let (thickness, rotation) = (Along::of(&beam.thickness, &state), Along::of(&beam.rotation, &state));
     let (palette, black_point) = (Along::of(&beam.palette, &state), Along::of(&beam.black_point, &state));
     let color = (!beam.color.varies_along()).then(|| beam.color.color(&state));
-    let profiles: Vec<Profile> = (0..count)
+    let profiles = (0..count)
         .map(|index| {
             let percentile = if index == count - 1 { 1.0 } else { index as f32 * step };
             state.position = percentile;
             state.uncapped_position = percentile * cap_percentage;
             let along = offset + capped * percentile;
-            let color = color.unwrap_or_else(|| beam.color.color(&state));
-            Profile {
+            let [red, green, blue] = color.unwrap_or_else(|| beam.color.color(&state));
+            StripProfile {
                 place: std::array::from_fn(|axis| origin[axis] + direction[axis] * along),
-                direction,
+                along: percentile,
+                length: (percentile * capped).abs(),
                 size: thickness.at(&state),
                 rotation: rotation.at(&state),
-                length: (percentile * capped).abs(),
-                color: exposed(exposure, color, alpha.at(&state), intensity.at(&state)),
-                palette: palette.at(&state).clamp(0.0, 0.9999),
-                black_point: black_point.at(&state).clamp(0.0, 0.9999),
-                ..Default::default()
+                color: [red, green, blue, alpha.at(&state)],
+                intensity: intensity.at(&state),
+                palette: palette.at(&state),
+                black_point: black_point.at(&state),
+                offset: [0.0; 2],
+                initial_alpha: 1.0,
+                initial_color: [1.0; 3],
             }
         })
         .collect();
-    strip_vertices(
-        look,
-        &profiles,
-        draw.view,
-        look.scrolled(BEAM_SCROLL_PERIOD, moment.now.time),
-        [0.0; 2],
-        |_, place| {
-            look.origin_fade.map_or(1.0, |[range, cutoff]| {
-                let from = minus(place, origin);
-                look.fade(range * (dot(from, from).sqrt() - cutoff))
-            })
-        },
-        |place| clamped_unit(minus(place, draw.view.position)),
-        out,
-    );
+    Some(StripFrame {
+        profiles,
+        offset,
+        percentile_step: step,
+        capped_length: capped,
+        cap_percentage,
+        game_time: look.scroll_time(BEAM_SCROLL_PERIOD, moment.now.time),
+        uv_offset: [0.0; 2],
+        origin,
+        direction,
+    })
 }
 
 /// The states each of a contrail's profiles is drawn with, but for the
@@ -399,72 +292,62 @@ pub(super) fn contrail_bounds(
     BoundingSphere { center, radius }
 }
 
-pub(super) fn contrail_vertices(
+/// What `contrail_update.hlsl` leaves of the profiles, which are at least two.
+/// `lighting`: the ten lighting constants of the effect's sample, for a
+/// contrail tinted from the lightmap whose profiles kept no tint.
+pub(super) fn contrail_frame(
     contrail: &ContrailDefinition,
     look: &StripLook,
     running: &RunningContrail,
     moment: &StripMoment<'_>,
     seeds: [f32; OWN_SEEDS],
-    draw: &ParticleDraw<'_>,
-    out: &mut Vec<ParticleCorner>,
-) {
+    lighting: &[[f32; 4]; 10],
+) -> Option<StripFrame> {
     let live = &running.profiles;
     if live.len() < 2 {
-        return;
+        return None;
     }
     let base = contrail_state(running, moment, seeds);
     // Reach's (`own_terms`) lighting is its effect lightprobe's
     // (`effect_lightprobe_get_lightmap_tint_rgbe`, Sapien 0x14092B0B0).
     let initial = match (contrail.tint_from_lightmap, look.own_terms) {
         (false, _) => [1.0; 3],
-        (true, false) => lightmap_tint(draw.lighting),
-        (true, true) => probe_of_lighting(draw.lighting).lightmap_tint(),
+        (true, false) => lightmap_tint(lighting),
+        (true, true) => probe_of_lighting(lighting).lightmap_tint(),
     };
-    let exposure = exposure_of(look, draw);
-    let profiles: Vec<Profile> = live
+    let profiles = live
         .iter()
-        .enumerate()
-        .map(|(index, profile)| {
+        .map(|profile| {
             let state = StripState { profile_age: profile.age, profile_seeds: profile.seeds, ..base };
-            let direction = match live.get(index + 1) {
-                Some(next) => minus(next.place, profile.place),
-                None => minus(profile.place, live[index - 1].place),
-            };
-            let alpha = contrail.alpha.scalar(&state).clamp(0.0, 1.0)
-                * contrail.secondary_alpha.scalar(&state).clamp(0.0, 1.0)
-                * profile.alpha;
+            let alpha = contrail.alpha.scalar(&state).clamp(0.0, 1.0) * contrail.secondary_alpha.scalar(&state).clamp(0.0, 1.0);
             let [x, y, _] = contrail.offset.vector(&state);
-            let intensity = contrail.intensity.scalar(&state);
-            let mut color = exposed(exposure, contrail.color.color(&state), alpha, intensity);
-            let tint = profile.tint.unwrap_or(initial);
-            (0..3).for_each(|channel| color[channel] *= tint[channel]);
-            Profile {
+            let [red, green, blue] = contrail.color.color(&state);
+            StripProfile {
                 place: profile.place,
-                direction,
+                along: profile.age,
+                length: profile.length,
                 offset: [x, y],
                 size: contrail.size.scalar(&state),
                 rotation: contrail.rotation.scalar(&state).rem_euclid(1.0),
-                length: profile.length,
-                color,
+                color: [red, green, blue, alpha],
+                intensity: contrail.intensity.scalar(&state),
                 palette: contrail.palette.scalar(&state).rem_euclid(1.0),
                 black_point: contrail.black_point.scalar(&state).rem_euclid(1.0),
+                initial_alpha: profile.alpha,
+                initial_color: profile.tint.unwrap_or(initial),
             }
         })
         .collect();
-    let uv_offset = [
-        if contrail.random_u { seeds[0] } else { 0.0 },
-        if contrail.random_v { seeds[1] } else { 0.0 },
-    ];
-    strip_vertices(
-        look,
-        &profiles,
-        draw.view,
-        look.scrolled(CONTRAIL_SCROLL_PERIOD, moment.now.time),
-        uv_offset,
-        |profile, _| look.origin_fade.map_or(1.0, |[range, cutoff]| look.fade(range * (profile.length - cutoff))),
-        |_| draw.view.forward,
-        out,
-    );
+    Some(StripFrame {
+        profiles,
+        game_time: look.scroll_time(CONTRAIL_SCROLL_PERIOD, moment.now.time),
+        uv_offset: [
+            if contrail.random_u { seeds[0] } else { 0.0 },
+            if contrail.random_v { seeds[1] } else { 0.0 },
+        ],
+        origin: moment.place(),
+        ..StripFrame::default()
+    })
 }
 
 #[cfg(test)]
@@ -480,42 +363,10 @@ mod strip_tests {
         assert_eq!(beam_profiles(100.0, 100.0), MOST_PROFILES);
     }
 
-    /// `strip_and_offset_to_cross_sectional_offset`.
-    #[test]
-    fn a_ribbon_runs_across_its_first_axis_and_a_cross_adds_the_second() {
-        assert_eq!(StripShape::Ribbon.strips(), 1);
-        assert_eq!(StripShape::Cross.strips(), 2);
-        assert_eq!(StripShape::Cross.across(0, 1), [0.5, 0.0]);
-        assert_eq!(StripShape::Cross.across(1, 0), [0.0, -0.5]);
-        assert_eq!(StripShape::Ngon(6).strips(), 6);
-    }
-
-    /// `cross_section_world_basis`, and the basis the preview keeps for a
-    /// strip straight up.
     #[test]
     fn straight_up_has_a_basis_of_its_own() {
         assert_eq!(world_basis([0.0, 0.0, 1.0]), [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0]]);
         assert_eq!(world_basis([1.0, 0.0, 0.0])[0], [0.0, -1.0, 0.0]);
-    }
-
-    /// `effects__beam.hlsl` l.296–305: 1 where the side faces the camera,
-    /// fading over the range past the begin angle, a step with no range.
-    #[test]
-    fn a_reach_beam_fades_its_sides_seen_edge_on() {
-        let profile = Profile { place: [0.0; 3], direction: [1.0, 0.0, 0.0], ..Default::default() };
-        // Far down -y, so every corner is seen along +y.
-        let eye = [0.0, -1.0e4, 0.0];
-        let (range, cutoff) = (20f32.to_radians(), 45f32.to_radians());
-        // Toward the eye from the axis, its side faces it; above, it is edge on.
-        assert_eq!(angle_fade([0.0, -0.5, 0.0], &profile, eye, range, cutoff), 1.0);
-        assert_eq!(angle_fade([0.0, 0.0, 0.5], &profile, eye, range, cutoff), 0.0);
-        // 55 degrees round from facing: half way through 45 to 65.
-        let turned = 55f32.to_radians();
-        let between = [0.0, -turned.cos(), turned.sin()].map(|axis| axis * 0.5);
-        let half = angle_fade(between, &profile, eye, range, cutoff);
-        assert!((half - 0.5).abs() < 1e-3, "{half}");
-        assert_eq!(angle_fade(between, &profile, eye, 0.0, cutoff), 0.0, "past the begin, a step");
-        assert_eq!(angle_fade([0.0, -0.5, 0.0], &profile, eye, 0.0, cutoff), 1.0, "before it");
     }
 }
 
@@ -528,10 +379,9 @@ mod contrail_tint_tests {
     use crate::effects::strips::contrail::ContrailRun;
     use crate::effects::strips::tests::{contrail, reach_look};
     use crate::objects::object_functions::names::{FunctionValue, FunctionsAt};
-    use crate::render::camera_fx_settings::ExposureStops;
     use crate::render::render_exposure::{DEFAULT_DUAL_VMF, ProbeParticleLight, pack_probe_lighting, probe_particle_light};
 
-    /// The first corner's red of a two-profile contrail, `tinted` from the
+    /// The first profile's tinted red of a two-profile contrail, `tinted` from the
     /// lightmap or not, with `look`, lit by `lighting`.
     fn red(look: &StripLook, lighting: &[[f32; 4]; 10], tinted: bool) -> f32 {
         red_laid(look, lighting, tinted, None)
@@ -557,11 +407,10 @@ mod contrail_tint_tests {
             age: 0.0,
             made_by_effect: true,
         };
-        let view = View { position: [0.5, 5.0, 0.0], ..View::default() };
-        let draw = ParticleDraw { view: &view, lighting, exposure: ExposureStops::default(), fade: 1.0 };
-        let mut out = Vec::new();
-        contrail_vertices(&contrail, look, &running, &StripMoment { now, progress: Some(0.5), end: None }, [0.0; OWN_SEEDS], &draw, &mut out);
-        let red = out.first().expect("a drawn contrail").color[0];
+        let moment = StripMoment { now, progress: Some(0.5), end: None };
+        let frame = contrail_frame(&contrail, look, &running, &moment, [0.0; OWN_SEEDS], lighting).expect("a drawn contrail");
+        let profile = &frame.profiles[0];
+        let red = profile.color[0] * profile.initial_color[0];
         assert!(red > 0.0, "a white contrail shows: {red}");
         red
     }

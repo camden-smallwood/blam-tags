@@ -1,9 +1,8 @@
 //! [`Halo3Frame`]: how Halo 3 and ODST draw a level and an object of its own.
 //! The list of the frame's features, what a view sees of the world, the values
 //! all of them read, and the passes that belong to no feature: the surfaces,
-//! camouflaged objects, the see-through parts and the picture in a scope's
-//! glass. What a feature draws is in its own file; [`Halo3Slot`] orders them
-//! all.
+//! camouflaged objects and the see-through parts. What a feature draws is in its
+//! own file; [`Halo3Slot`] orders them all.
 //!
 //! `c_player_view::render` (Halo 3 Sapien `0x1407EA350`, ODST Sapien
 //! `0x140936930`) draws in this order:
@@ -26,9 +25,11 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock};
 
 use blam_shade::interface::TextureKind;
+use blam_sim::camera::camera_rules::CameraRules;
 use blam_sim::game::game_rules::GameRules;
 use blam_sim::objects::object_placement::ObjectIndex;
 use blam_sim::render::camera_fx_settings::{CameraFxTable, CameraFxValues, ExposureRules};
+use blam_sim::render::render_view::View;
 use blam_sim::scenario::scenario_constants::BspIndex;
 use blam_sim::scenario::scenario_sky::{default_light_sky, visible_sky};
 use blam_sim::scenario::scenario_zone_state::LoadedLevel;
@@ -46,7 +47,7 @@ use crate::effects::effect_scenery::EffectFeatures;
 use crate::effects::weather::Halo3Weather;
 use crate::main::preview_load::{LoadCx, LoadError};
 use crate::rasterizer::rasterizer_render_targets::DEPTH_CLEAR;
-use crate::rasterizer::rasterizer_stipple_halo3::{clear_under_shadow_volumes, pattern_shaders, pattern_stages};
+use crate::rasterizer::rasterizer_stipple_halo3::StipplePattern;
 use crate::render::camera_fx_settings::CameraExposure;
 use crate::render::render_debug::OverlayFeature;
 use crate::render::render_debug_structure::DebugColor;
@@ -54,17 +55,20 @@ use crate::render::render_flares::FlareFeature;
 use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_frame_slots::Halo3Slot;
 use crate::render::render_game_frame::{ExposureRule, FrameContext, FrameFeature, GameFrame, StageList, StepContext, ViewContext};
-use crate::render::render_instance::{DrawableTags, Instance, PartChoice};
+use crate::render::render_instance::{DrawableTags, PartChoice};
 use crate::render::render_layer_filter::{AvailableLayers, FeatureList, Layer, available, hide_layers};
 use crate::render::render_lightmap_shadows::{Halo3SelfShadow, Halo3Shadows};
 use crate::render::render_lights::Halo3Lights;
-use crate::render::render_mesh::{MeshEntry, PartKind};
 use crate::render::render_object_layer::{ObjectLayer, ObjectView};
 use crate::render::render_objects_halo3::Halo3ModelRules;
 use crate::render::render_patchy_fog::PatchyFog;
+use crate::render::render_plan::OBJECT_BIT;
 use crate::render::render_scene::Scene;
 use crate::render::render_scene_patch::{EditReport, LevelEditor, WorldEditor};
 use crate::render::render_scene_sink::SceneSink;
+use crate::render::render_scope_screen::{SCOPE_SCREEN, ScopeScreen, scope_target};
+#[cfg(test)]
+use crate::render::render_scope_screen::test_scope_stages;
 use crate::render::render_shields::{Halo3ShieldRules, ShieldLayer};
 use crate::render::render_ssao::Halo3Ssao;
 use crate::render::render_stages::{
@@ -75,18 +79,18 @@ use crate::render::render_structure::StructureLayer;
 use crate::render::render_transparents::{TRANSPARENT_ENTRY, transparents_stage};
 use crate::render::render_visibility::{VisibleLevel, VisibleSet, WalkLimit, walk_level};
 use crate::render::render_water::WaterFeature;
-use crate::render::render_world::{SimWorld, WorldKind, WorldRef};
+use crate::render::render_world::{SimWorld, WorldKind};
 use crate::render::screen_picture_end::PictureEnd;
 use crate::render::studio_camouflage::show_backdrop_through;
 use crate::render::screen_postprocess::ScreenPass;
-use crate::render::views::game_views::{DefaultLight, Halo3Game, Halo3View, Halo3ViewState, ScopePicture, SunLight};
+use crate::render::views::game_views::{DefaultLight, Halo3Game, Halo3View, Halo3ViewState, SunLight};
 use crate::render::views::render_plain_frame::plain_level_frame;
 use crate::render::views::render_player_view_load::is_odst;
 use crate::render::views::render_player_view_odst::{LAST_PICTURE, LastPicture, lit_faded_stages, lit_faded_warm_stages, without_faded};
 use crate::render::views::render_view_frame::{ExposureValue, GameView, GameViewState};
 use crate::render::vision_mode_odst::Visr;
 use crate::render_methods::gen3_entries::{ALBEDO, CAMO, DECAL, LIT};
-use crate::render_methods::render_method_submit::{EntryName, MaterialEntry, MaterialTexture};
+use crate::render_methods::render_method_submit::{EntryName, MaterialTexture};
 
 const ALBEDO_TARGET: TargetRef = TargetRef::Frame(TargetId::Albedo);
 const NORMAL_TARGET: TargetRef = TargetRef::Frame(TargetId::Normal);
@@ -96,16 +100,13 @@ const SURFACE_READS: [(TargetRef, Read); 2] = [(ALBEDO_TARGET, Read::Sample), (N
 const DARK_TARGET: TargetRef = TargetRef::Frame(TargetId::Dark);
 /// The picture behind a camouflaged object.
 const BEHIND: TargetRef = TargetRef::Frame(TargetId::Behind);
-const SCOPE_SCREEN: TargetRef = TargetRef::Frame(TargetId::ScopeScreen);
+/// An object page's depth for `soft_fade` ([`SOFT_FADE_DEPTH_PASS`]).
+const SOFT_FADE_DEPTH: TargetRef = TargetRef::Frame(TargetId::SoftFadeDepth);
 
 /// Clusters and what is placed in them.
 const LEVEL: DrawableTags = DrawableTags::STRUCTURE.union(DrawableTags::INSTANCE);
 /// What sorts with the see-through parts and is hidden by layers of its own.
 const EFFECTS: DrawableTags = DrawableTags::PARTICLES.union(DrawableTags::PATCHY_FOG);
-
-/// The stencil bit of an object's pixels. It keeps the level's decals off them,
-/// and an object's own decals on them.
-const OBJECT_BIT: u32 = 0x20;
 
 /// The opaque parts in the order they draw, with the stencil reference of each:
 /// objects mark their pixels, everything else takes the mark away.
@@ -323,11 +324,12 @@ impl Halo3Frame {
             // The materials fog themselves.
             list.layers.push(Layer::Fog);
         }
-        list.push(None, Surfaces { odst });
+        let pattern = if odst { None } else { SceneSink::over(scene, |sink| StipplePattern::load(cx, sink))? };
+        list.push(None, Surfaces { odst, pattern });
         for cloth in cloth {
             list.push_some(Some(Layer::Objects), cloth);
         }
-        list.push(None, ScopeScreen::load(cx, scene, odst));
+        list.push(None, ScopeScreen::<Halo3Game>::load(cx, scene)?);
         list.push_some(Some(Layer::Decals), decals);
         list.push_some(Some(Layer::Decorators), decorators.map(Decorators));
         list.push_some(Some(Layer::Post), ssao);
@@ -338,9 +340,6 @@ impl Halo3Frame {
         list.push_some(Some(Layer::Objects), shields);
         list.push_some(Some(Layer::Objects), antennas);
         if let Some(EffectFeatures { particles, trails, distortion, .. }) = effects {
-            if let Some(pass) = &distortion {
-                cx.sink.stage(&pass.shader());
-            }
             list.push_some(Some(Layer::Particles), particles);
             list.push_some(Some(Layer::Particles), trails);
             list.push_some(Some(Layer::Particles), distortion);
@@ -365,12 +364,7 @@ impl Halo3Frame {
         let mut stages = list.finish();
         sort_effects_with_glass(&mut stages);
         let mut targets = self.features.targets(cx);
-        let mut shaders = Vec::new();
-        if stages.iter().any(|stage| stage.id == StageId::ScopeScreen && matches!(stage.kind, StageKind::FullScreen(_))) {
-            let format = if cx.caps.unorm16 { wgpu::TextureFormat::Rg16Unorm } else { wgpu::TextureFormat::Rg16Float };
-            targets.push(TargetDesc::sized(TargetId::ScopeScreen, format, SCOPE_SIZE));
-            shaders.push(SCOPE_PASS.stage().clone());
-        }
+        targets.extend(scope_target::<Halo3Game>(&stages, cx.caps));
         if any_stage(&stages, &|stage| stage.id == StageId::BehindCopy && matches!(stage.kind, StageKind::Copy { to: BEHIND, .. })) {
             let target = TargetDesc::full(TargetId::Behind, cx.caps.hdr);
             if !targets.contains(&target) {
@@ -379,13 +373,7 @@ impl Halo3Frame {
         }
         let has_history = targets.iter().any(|target| target.id == TargetId::PreviousPicture);
         surface_picture_reads(&mut stages, has_history);
-        if !self.odst && stages.iter().any(|stage| stage.id == StageId::StipplePattern) {
-            shaders.extend(pattern_shaders());
-        }
-        let mut frame = FrameDesc { targets, stages, shaders, hdr: HdrFormat::Srgb8, occlusion: None, coverage: cx.input.studio.is_some() };
-        if !self.odst {
-            clear_under_shadow_volumes(&mut frame);
-        }
+        let mut frame = FrameDesc { targets, stages, shaders: Vec::new(), hdr: HdrFormat::Srgb8, occlusion: None, coverage: cx.input.studio.is_some() };
         show_backdrop_through(&mut frame, cx.world, &cx.visible.set);
         frame
     }
@@ -477,6 +465,7 @@ impl GameFrame for Halo3Frame {
 
     fn view(&self, cx: &ViewContext<'_>, visible: &VisibleLevel, state: &mut GameViewState, _exposure: ExposureValue) -> GameView {
         let mut view = Box::new(Halo3View {
+            picture: cx.input.view.size,
             // White from above, what a level without a sun has.
             sun: SunLight { intensity: [1.0; 3], toward: [0.0, 0.0, -1.0] },
             fog: DISABLED,
@@ -566,7 +555,7 @@ fn picture_reads_in(stages: &mut [StageDesc], has_history: bool, scope_ready: &m
             draw.sorted_groups = groups.into();
         }
         match (stage.id, &stage.kind) {
-            (StageId::ScopeScreen, StageKind::Clear | StageKind::FullScreen(_)) => *scope_ready = true,
+            (StageId::ScopeScreen, StageKind::Clear | StageKind::Draw(_)) => *scope_ready = true,
             (_, StageKind::Copy { to: BEHIND, .. }) => *behind_ready = true,
             (
                 StageId::Albedo | StageId::ObjectAlbedoDecals | StageId::StaticLighting | StageId::StaticLightingFaded
@@ -591,6 +580,8 @@ fn picture_reads_in(stages: &mut [StageDesc], has_history: bool, scope_ready: &m
 /// The passes of the structure, the objects and the sky.
 struct Surfaces {
     odst: bool,
+    /// Halo 3's dither for faded parts.
+    pattern: Option<StipplePattern>,
 }
 
 /// Fade bytes of what is not whole, by slot: cut, not rounded.
@@ -660,10 +651,8 @@ impl Surfaces {
                 ..StageDesc::clear(StageId::Clear)
             },
         );
-        if !self.odst && (warm || is_faded) {
-            for stage in pattern_stages() {
-                out.push(Halo3Slot::StipplePattern, stage);
-            }
+        if let Some(pattern) = self.pattern.as_ref().filter(|_| warm || is_faded) {
+            out.push(Halo3Slot::StipplePattern, pattern.stage(&cx.input.view));
         }
 
         // A warm frame asks for whole and faded parts alike, and only a stage
@@ -722,6 +711,42 @@ fn see_through_stage(id: StageId, tags: DrawableTags, view: Option<Arc<StageView
     stage
 }
 
+/// The scene's depth as the game's camera would have stored it. `common.fx`
+/// compiles the planes of that camera into `z_to_w`, which `soft_fade` reads
+/// the depth through; the page of an object has planes that follow its size
+/// and its zoom. The game has no such pass: its only camera is that one.
+static SOFT_FADE_DEPTH_PASS: LazyLock<ScreenPass> = LazyLock::new(|| {
+    ScreenPass::new(
+        "soft fade depth",
+        1,
+        2,
+        r"
+@fragment
+fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    let depth = textureLoad(input0, vec2<i32>(frag.xy), 0).r;
+    let page = rows[0];
+    let inverse_distance = (page.z + page.w * depth) / (page.x + page.y * depth);
+    return vec4<f32>(rows[1].x + rows[1].y * inverse_distance, 0.0, 0.0, 0.0);
+}
+",
+    )
+});
+
+/// The rows of [`SOFT_FADE_DEPTH_PASS`]: from the page's depth to a distance,
+/// and from one over that to the depth between the game's planes.
+fn soft_fade_depth_rows(view: &View) -> [[f32; 4]; 2] {
+    let near = CameraRules::HALO3.near;
+    // Without a far plane the depth is the near plane over the distance.
+    let [constant, slope] = CameraRules::HALO3.far.map_or([0.0, near], |far| [-near / (far - near), near * far / (far - near)]);
+    [view.depth_to_distance(), [constant, slope, 0.0, 0.0]]
+}
+
+/// Whether the soft fades of this frame need a depth of their own: a level's
+/// camera has the game's planes, and ODST has no such fade.
+fn has_soft_fade_depth(cx: &FrameContext<'_>, odst: bool) -> bool {
+    !odst && cx.world.assets.kind == WorldKind::Object
+}
+
 /// `c_player_view::render_transparents`: the blended parts of the sky in a sort
 /// of their own, because the sky's origin is nobody's distance; then one list of
 /// everybody else's, with the effects. `parts`: whether the see-through parts
@@ -733,12 +758,24 @@ fn see_through_stage(id: StageId, tags: DrawableTags, view: Option<Arc<StageView
 /// distance order place it among the parts of everybody else, part by part. Its
 /// own parts, glass too, are not elements: `0x140860DC0` hands every one of them
 /// to the object's context, which the element's callback (`0x14085D560`) draws.
-fn push_see_through(cx: &FrameContext<'_>, parts: bool, camouflaged: &[Camouflaged], out: &mut StageList<Halo3Game>) {
+fn push_see_through(cx: &FrameContext<'_>, odst: bool, parts: bool, camouflaged: &[Camouflaged], out: &mut StageList<Halo3Game>) {
+    let soft_fade_depth = has_soft_fade_depth(cx, odst);
+    let see_through = |id, tags| {
+        let mut stage = see_through_stage(id, tags, None);
+        if soft_fade_depth {
+            stage.reads.push((SOFT_FADE_DEPTH, Read::Sample));
+        }
+        stage
+    };
+    if soft_fade_depth {
+        let rows = soft_fade_depth_rows(&cx.input.view);
+        out.push(Halo3Slot::SkyTransparents, SOFT_FADE_DEPTH_PASS.draw(StageId::SoftFadeDepth, &[TargetRef::Depth], SOFT_FADE_DEPTH, &rows));
+    }
     if parts {
-        out.push(Halo3Slot::SkyTransparents, see_through_stage(StageId::SkyTransparents, DrawableTags::SKY, None));
+        out.push(Halo3Slot::SkyTransparents, see_through(StageId::SkyTransparents, DrawableTags::SKY));
     }
     let geometry = if parts { LEVEL.union(DrawableTags::OBJECT) } else { DrawableTags::default() };
-    let mut list = see_through_stage(StageId::Transparents, geometry.union(EFFECTS), None);
+    let mut list = see_through(StageId::Transparents, geometry.union(EFFECTS));
     if let StageKind::Draw(draw) = &mut list.kind
         && !camouflaged.is_empty()
     {
@@ -769,22 +806,25 @@ impl FrameFeature<Halo3Game> for Surfaces {
     /// Halo 3 Sapien `0x141610F20`, ODST `0x1416F7790`: the tables of surfaces;
     /// only the second light differs. The lit picture is 8-bit sRGB in both
     /// (`0x140810950`, `0x14089AC90`).
-    fn targets(&self, _cx: &FrameContext<'_>, out: &mut Vec<TargetDesc>) {
-        use wgpu::TextureFormat::{Rgb10a2Unorm, Rgba8UnormSrgb};
+    fn targets(&self, cx: &FrameContext<'_>, out: &mut Vec<TargetDesc>) {
+        use wgpu::TextureFormat::{R32Float, Rgb10a2Unorm, Rgba8UnormSrgb};
         out.push(TargetDesc::full(TargetId::Albedo, Rgba8UnormSrgb));
         out.push(TargetDesc::full(TargetId::Normal, Rgb10a2Unorm));
         out.push(TargetDesc::full(TargetId::Dark, if self.odst { Rgb10a2Unorm } else { Rgba8UnormSrgb }));
+        if has_soft_fade_depth(cx, self.odst) {
+            out.push(TargetDesc::full(TargetId::SoftFadeDepth, R32Float));
+        }
     }
 
     fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo3Game>) {
         let camouflaged = camouflaged(cx);
         self.push(cx, &camouflaged, false, out);
-        push_see_through(cx, cx.input.layers.shown(Layer::Transparents), &camouflaged, out);
+        push_see_through(cx, self.odst, cx.input.layers.shown(Layer::Transparents), &camouflaged, out);
     }
 
     fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo3Game>) {
         self.push(cx, &[], true, out);
-        push_see_through(cx, true, &[], out);
+        push_see_through(cx, self.odst, true, &[], out);
         match cx.world.assets.kind {
             WorldKind::Object => {
                 out.push(Halo3Slot::Transparents, behind_copy());
@@ -901,181 +941,6 @@ fn camouflage_stages(view: Option<&Arc<StageView>>, is_whole: bool) -> Vec<Stage
     stages
 }
 
-// ---------------------------------------------------------------------------
-// The picture in a scope's glass
-
-/// The size of the picture (Halo 3 Sapien `0x140861530`, ODST `0x1408E4D00`).
-const SCOPE_SIZE: [u32; 2] = [576, 320];
-const SCOPE_ASPECT: f32 = 1.8;
-
-/// The engine's shader 60, `sniper_scope`: edges of the depth in red. Each
-/// texel compares the depths round one texel of the view. The game's shader
-/// also puts into green where the stencil holds a thing that lives; a stage
-/// cannot read the stencil, so green stays 0.
-///
-/// The pass moved past shader 60 in `render_albedo` is `first_person_albedo`
-/// (Halo 3 `0x1407EBF30`, ODST `0x1408764D0`).
-static SCOPE_PASS: LazyLock<ScreenPass> = LazyLock::new(|| {
-    ScreenPass::new(
-        "scope screen",
-        1,
-        1,
-        r"
-fn depth_at(p: vec2<i32>) -> f32 {
-    return textureLoad(input0, clamp(p, vec2<i32>(0), vec2<i32>(textureDimensions(input0)) - vec2<i32>(1)), 0).r;
-}
-
-@fragment
-fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
-    let uv = frag.xy / vec2<f32>(576.0, 320.0);
-    let p = vec2<i32>(floor(rows[0].xy + uv * rows[0].zw));
-    let line0 = vec3<f32>(depth_at(p + vec2<i32>(-1, -1)), depth_at(p + vec2<i32>(0, -1)), depth_at(p + vec2<i32>(1, -1)));
-    let line1 = vec3<f32>(depth_at(p + vec2<i32>(-1, 0)), depth_at(p), depth_at(p + vec2<i32>(1, 0)));
-    let line2 = vec2<f32>(depth_at(p + vec2<i32>(-1, 1)), depth_at(p + vec2<i32>(0, 1)));
-    let across = vec4<f32>(line0.yz - line0.xy, line1.yz - line1.xy);
-    let down = vec4<f32>(line1.xy - line0.xy, line2.xy - line1.xy);
-    let edges = clamp(sqrt(across * across + down * down), vec4<f32>(0.0), vec4<f32>(1.0));
-    return vec4<f32>(min(dot(edges, vec4<f32>(1.0)) * 500.0, 1.0), 0.0, 0.0, 0.0);
-}
-",
-    )
-});
-
-/// The part of a view of `size` pixels that a scope shows, `[x, y, width,
-/// height]`: the middle half each way, made as wide as the picture by cutting
-/// the longer side (`c_tron_effect::resolve_and_process_z_camera`, MCC
-/// `0x1806F9760`).
-fn scope_window(size: [u32; 2]) -> [f32; 4] {
-    let [width, height] = size.map(|side| side.max(1) as i32);
-    let middle_half = |side: i32| {
-        let (middle, quarter) = (side as f32 * 0.5, (side / 4) as f32);
-        ((middle - quarter) as i32, (middle + quarter) as i32)
-    };
-    let ((mut x0, mut x1), (mut y0, mut y1)) = (middle_half(width), middle_half(height));
-    let aspect = width as f32 / height as f32;
-    if aspect > SCOPE_ASPECT + 0.001 {
-        let wanted = ((y1 - y0) as f32 * SCOPE_ASPECT + 0.5).floor() as i32;
-        let cut = (x1 - x0 - wanted) / 2;
-        (x0, x1) = (x0 + cut, x1 - cut);
-    } else if aspect < SCOPE_ASPECT - 0.001 {
-        let wanted = ((x1 - x0) as f32 * (1.0 / SCOPE_ASPECT) + 0.5).floor() as i32;
-        let cut = (y1 - y0 - wanted) / 2;
-        (y0, y1) = (y0 + cut, y1 - cut);
-    }
-    [x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32]
-}
-
-/// The live screens on the Ghost's dashboard, the Gauss turret and scopes: a
-/// shader with the flag `calculate Z camera` shows the depth of the middle of
-/// the view. In ODST the request raised while drawing a material passes
-/// through `0x140885D60` to the following frame's albedo pass.
-struct ScopeScreen {
-    odst: bool,
-    asking: Vec<(u32, Arc<[ScopePart]>)>,
-}
-
-/// A mesh part that asks for the scope camera.
-struct ScopePart {
-    index: u16,
-    kind: PartKind,
-}
-
-impl ScopeScreen {
-    fn load(cx: &LoadCx<'_>, scene: &Scene, odst: bool) -> Self {
-        let asking = asking((0u32..).zip(&scene.instances), &scene.meshes, &scene.materials);
-        if !asking.is_empty() {
-            cx.sink.stage(SCOPE_PASS.stage());
-        }
-        Self { odst, asking }
-    }
-
-    fn visible(&self, world: WorldRef<'_>, visible: &VisibleSet, transparents: bool) -> Option<ScopePicture> {
-        let mut picture = None;
-        for (slot, parts) in self.asking.iter().filter(|(slot, _)| visible.contains(*slot)) {
-            let selected = visible.parts_of(*slot);
-            let rest = &world.instance(*slot).parts;
-            for part in parts.iter().filter(|part| {
-                (transparents || part.kind == PartKind::Opaque)
-                    && selected.map_or_else(|| match rest {
-                        PartChoice::All => true,
-                        PartChoice::Some(indices) => indices.contains(&part.index),
-                        PartChoice::None => false,
-                    }, |indices| indices.contains(&part.index))
-            }) {
-                if part.kind == PartKind::Opaque {
-                    return Some(ScopePicture { opaque_reader: true });
-                }
-                picture = Some(ScopePicture { opaque_reader: false });
-            }
-        }
-        picture
-    }
-}
-
-/// The instances that show the picture, by slot.
-fn asking<'a>(
-    rows: impl Iterator<Item = (u32, &'a Instance)>,
-    meshes: &[MeshEntry],
-    materials: &[MaterialEntry],
-) -> Vec<(u32, Arc<[ScopePart]>)> {
-    let of_mesh: Vec<Arc<[ScopePart]>> = meshes.iter().map(|mesh| {
-        mesh.desc.parts.iter().enumerate().filter_map(|(index, part)| {
-            let index = u16::try_from(index).ok()?;
-            materials.get(part.material.0 as usize)?.wants_scope_camera.then_some(ScopePart { index, kind: part.kind })
-        }).collect()
-    }).collect();
-    rows.filter_map(|(slot, row)| {
-        let parts = of_mesh.get(row.mesh.0 as usize)?;
-        (!parts.is_empty()).then(|| (slot, parts.clone()))
-    }).collect()
-}
-
-fn push_scope_screen(size: [u32; 2], is_opaque: bool, out: &mut StageList<Halo3Game>) {
-    if is_opaque {
-        out.push(
-            Halo3Slot::Clear,
-            StageDesc {
-                targets: TargetSet { color: vec![SCOPE_SCREEN], ..TargetSet::default() },
-                clear: Some(ClearValues { color: Some([0.0; 4]), depth: None, stencil: None }),
-                ..StageDesc::clear(StageId::ScopeScreen)
-            },
-        );
-    }
-    out.push(Halo3Slot::ScopeScreen, SCOPE_PASS.draw(StageId::ScopeScreen, &[TargetRef::Depth], SCOPE_SCREEN, &[scope_window(size)]));
-}
-
-impl FrameFeature<Halo3Game> for ScopeScreen {
-    fn view(&self, cx: &ViewContext<'_>, state: &mut Halo3ViewState, out: &mut Halo3View) {
-        let game_picture = cx.input.color.is_none_or(|color| color == DebugColor::Game);
-        let current = cx.visible.filter(|_| game_picture)
-            .and_then(|visible| self.visible(cx.world, &visible.set, cx.input.layers.shown(Layer::Transparents)));
-        out.scope_screen = if self.odst {
-            state.scope_request.collect(cx.input.app_frame, current.is_some())
-                .then(|| ScopePicture { opaque_reader: current.is_some_and(|picture| picture.opaque_reader) })
-        } else {
-            current
-        };
-    }
-
-    fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo3Game>) {
-        if let Some(picture) = cx.game.halo3().and_then(|view| view.scope_screen.as_ref()) {
-            push_scope_screen(cx.input.view.size, picture.opaque_reader, out);
-        }
-    }
-
-    fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo3Game>) {
-        if !self.asking.is_empty() {
-            push_scope_screen(cx.input.view.size, true, out);
-        }
-    }
-
-    fn edited(&mut self, cx: &StepContext<'_>, edit: &EditReport) {
-        if !edit.moved_only {
-            self.asking = asking(cx.world.instances.iter(), &cx.world.assets.meshes, &cx.world.assets.materials);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1127,10 +992,8 @@ mod tests {
         surface_picture_reads(&mut object, false);
         assert!(object[0].reads.is_empty());
 
-        let mut scope = StageList::new();
-        push_scope_screen([576, 320], true, &mut scope);
         let mut level = vec![draw()];
-        level.extend(scope.finish());
+        level.extend(test_scope_stages::<Halo3Game>().finish());
         level.extend([draw(), behind_copy(), draw()]);
         surface_picture_reads(&mut level, true);
         assert_eq!(level[0].reads, [(LAST_PICTURE, Read::Sample)]);
@@ -1138,33 +1001,40 @@ mod tests {
         assert_eq!(level[5].reads, [(SCOPE_SCREEN, Read::Sample), (LAST_PICTURE, Read::Sample), (BEHIND, Read::Material)]);
     }
 
-    /// The window has the shape of the picture whatever the view's is.
+    /// What the game's `z_to_w` reads from the depth made for it is the distance
+    /// of the page's surface, in perspective and orthographic. The control: from
+    /// the page's own depth it reads something else.
     #[test]
-    fn a_scope_shows_the_middle_of_the_view() {
-        assert_eq!(scope_window([1800, 1000]), [450.0, 250.0, 900.0, 500.0]);
-        // Too wide: 270 rows ask for 486 columns.
-        assert_eq!(scope_window([1920, 540]), [717.0, 135.0, 486.0, 270.0]);
-        // Too high: 500 columns ask for 278 rows.
-        assert_eq!(scope_window([1000, 1000]), [250.0, 361.0, 500.0, 278.0]);
-    }
+    fn a_pages_soft_fade_depth_is_the_games() {
+        use blam_sim::camera::orbiting_camera::OrbitingCamera;
+        use blam_tags::math::RealRectangle2d;
 
-    #[test]
-    fn odst_scope_request_is_delayed_once_per_view_frame() {
-        use crate::render::views::game_views::ScopeRequest;
-
-        let mut view = ScopeRequest::default();
-        let mut other_view = ScopeRequest::default();
-        assert!(!view.collect(10, true));
-        assert!(!view.collect(10, true), "rebuilding the same frame must not advance the request");
-        assert!(view.collect(11, false), "the previous frame requested it");
-        assert!(!other_view.collect(11, false), "another camera has no request");
-        assert!(view.collect(11, false));
-        assert!(!view.collect(12, false), "there was no request in the previous frame");
-    }
-
-    #[test]
-    fn the_text_of_the_scope_is_valid() {
-        SCOPE_PASS.assert_valid();
+        // `common.fx`.
+        let (zf, zn) = (0.007_812_5_f32, 10_240.0_f32);
+        let z_to_w = |z: f32| (-zn * zf / (zf - zn)) / (z - zf / (zf - zn));
+        for perspective in [true, false] {
+            let camera = OrbitingCamera {
+                viewport: RealRectangle2d { x0: 0.0, x1: 640.0, y0: 0.0, y1: 480.0 },
+                center: [1.0, -2.0, 0.5],
+                radius: 0.7,
+                depth_radius: 0.9,
+                yaw: 0.6,
+                pitch: -0.3,
+                scale: 1.0,
+                perspective,
+            };
+            let view = View::of_orbit(&camera.projection(), [640, 480]);
+            let [page, [constant, slope, ..]] = soft_fade_depth_rows(&view);
+            for behind in [-0.5, 0.0, 0.8] {
+                let distance = view.depth_of(camera.center) + behind;
+                let clip = view.clip(std::array::from_fn(|i| view.position[i] + view.forward[i] * distance));
+                let depth = clip[2] / clip[3];
+                let made = constant + slope * (page[2] + page[3] * depth) / (page[0] + page[1] * depth);
+                let read = z_to_w(made);
+                assert!((read - distance).abs() < distance * 1e-3, "{perspective}: {read}, not {distance}");
+                assert!((z_to_w(depth) - distance).abs() > 0.1, "{perspective}: the page's own depth");
+            }
+        }
     }
 
     /// A camouflaged object is in none of the ordinary stages.

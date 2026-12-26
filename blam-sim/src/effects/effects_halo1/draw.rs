@@ -44,7 +44,7 @@ pub fn sprite_basis(
 /// at or below its `fade end size` in pixels.
 pub(crate) fn is_seen(particle: &CeParticle, screen: &Screen) -> bool {
     let center = particle.in_world(particle.pose).place;
-    screen.diameter(center, particle.radius()) > particle.definition.fade_end_size
+    screen.particle_diameter(center, particle.radius()) > particle.definition.fade_end_size
 }
 
 /// `render_particles` and `build_sprite`: the sprite of `particle`, `share` of
@@ -56,7 +56,7 @@ pub(crate) fn particle_sprite(particle: &CeParticle, screen: &Screen, share: f32
     let pose = particle.in_world(particle.before.toward(&particle.pose, share));
     let center = pose.place;
     let radius = particle.radius();
-    let diameter = screen.diameter(center, radius);
+    let diameter = screen.particle_diameter(center, radius);
     if diameter <= definition.fade_end_size {
         return None;
     }

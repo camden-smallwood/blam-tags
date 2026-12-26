@@ -19,7 +19,7 @@ use crate::game::game_rules::{GameRules, HALO1_TICK_RATE};
 use crate::objects::light_definitions::{CheapLightDefinition, LightDefinition, LitLight};
 use crate::objects::light_locations::{LightListing, LightOwner, LightSearch};
 use crate::objects::light_priority::LightPriority;
-use crate::objects::light_rules::{DarkLight, LightRules, LooseWeapon};
+use crate::objects::light_rules::{LightRules, LooseWeapon};
 use crate::objects::object_attachments::{Carried, Scales};
 use crate::objects::object_functions::names::{FunctionName, FunctionValue, FunctionsAt};
 use crate::objects::object_markers::MarkerAt;
@@ -70,6 +70,9 @@ pub struct RunningLight {
     /// `None`: dark at the moment (it keeps its place in the list and in each
     /// game's limit rule).
     pub lit: Option<LitLight>,
+    /// What it hangs on lets it shine: a shown object, no weapon that keeps it
+    /// dark while nobody holds it.
+    pub on: bool,
     pub search: LightSearch,
     /// `Surroundings::light_listing(&search)`, worked out again when the light
     /// has moved. `None` in a preview too: there `LightPartition::everywhere`.
@@ -241,7 +244,7 @@ impl Source {
                 (LitLight::Reach(lit), color, end)
             }
         };
-        (radius > rules.least_radius && counts(color, rules.dark)).then_some(lit)
+        (radius > rules.least_radius && rules.dark.lets(color)).then_some(lit)
     }
 
     fn reach(&self, now: &CarriedNow<'_>) -> BoundingSphere {
@@ -290,16 +293,6 @@ impl Source {
     }
 }
 
-/// Whether a light of `color` is bright enough for the game to make.
-fn counts(color: [f32; 3], dark: DarkLight) -> bool {
-    match dark {
-        DarkLight::Never => true,
-        DarkLight::SquaredLength(limit) => color.iter().map(|channel| channel * channel).sum::<f32>() > limit,
-        DarkLight::Channel(limit) => color.iter().any(|channel| *channel > limit),
-        DarkLight::Sum(limit) => color.iter().map(|channel| channel.abs()).sum::<f32>() > limit,
-    }
-}
-
 /// Whether `object` is a weapon that nobody holds: one placed alone. A weapon
 /// opened by itself is looked at as if somebody held it.
 fn is_loose_weapon(objects: &LevelObjects, object: ObjectIndex) -> bool {
@@ -342,7 +335,7 @@ impl Row {
             Source::Cheap(light) => (light.tag.clone(), true, LightPolicy { no_shadow: true, no_specular: true, ..LightPolicy::default() }, true),
         };
         let nowhere = LightSearch { point: [0.0; 3], bounds: BoundingSphere::default(), falls_back: true, owner: None, end: None };
-        let light = RunningLight { key, object, tag, cheap, lit: None, search: nowhere, listing: None, made_by_effect, policy };
+        let light = RunningLight { key, object, tag, cheap, lit: None, on: false, search: nowhere, listing: None, made_by_effect, policy };
         Self { light, source, always_on, frame: None, listed: false }
     }
 
@@ -367,7 +360,8 @@ impl Row {
     fn shine(&mut self, now: &CarriedNow<'_>, on: bool, cx: &WorldStep<'_>) -> bool {
         let rules = GameRules::of(Some(cx.states.objects().game)).lights;
         let before = self.light.lit.take();
-        if on && !self.is_off(cx.states, rules) {
+        self.light.on = on && !self.is_off(cx.states, rules);
+        if self.light.on {
             self.light.lit = self.source.lit(now, self.light.key, rules, before.as_ref());
         }
         let bounds = self.source.reach(now);
@@ -577,21 +571,33 @@ fn born_at(part: &PartAt<'_>, once: bool, time: f64) -> Option<f64> {
 }
 
 /// The scales of its effect as the game gives them to a light that `part`
-/// makes. Halo CE's and Halo 2's work on it only where the part says so
-/// (`type-specific scale`); Halo CE makes one of the two.
-fn scales_of(part: &PartAt<'_>, cx: &WorldStep<'_>) -> [FunctionValue; 2] {
-    let scales = cx.started.now(part, cx.states).scales;
-    let asked: [FunctionValue; 2] = std::array::from_fn(|at| if part.part.type_specific[at] { scales[at] } else { FunctionValue::ON });
-    match part.run.definition.game {
-        GameId::HaloCe => [FunctionValue { value: asked[0].value * asked[1].value, on: true }, FunctionValue::ON],
-        GameId::Halo2 => asked,
-        GameId::Halo3
-        | GameId::Halo3Odst
-        | GameId::HaloReach
-        | GameId::Halo4
-        | GameId::Halo2Amp
-        | GameId::CampaignEvolved
-        | GameId::Halo5 => scales,
+/// makes.
+fn scales_of(part: &PartAt<'_>, source: &Source, cx: &WorldStep<'_>) -> [FunctionValue; 2] {
+    given_scales(part.run.definition.game, source, cx.started.now(part, cx.states).scales, part.part.type_specific)
+}
+
+/// What a light `source` gets of its effect's `scales`. Halo CE's, Halo 2's,
+/// Halo 3's, ODST's and Reach's `light` takes only those that its part asks for
+/// (`type_specific`), all but Halo 2's as one product. Halo 3 Sapien 0x1405013D4
+/// makes it of the effect's two values (ODST 0x140568E97, Reach 0x1405CBC05) and
+/// leaves it in the light, whose lens flare alone reads it.
+fn given_scales(game: GameId, source: &Source, scales: [FunctionValue; 2], type_specific: [bool; 2]) -> [FunctionValue; 2] {
+    let asked: [FunctionValue; 2] = std::array::from_fn(|at| if type_specific[at] { scales[at] } else { FunctionValue::ON });
+    let one = |[a, b]: [f32; 2]| [FunctionValue { value: a * b, on: true }, FunctionValue::ON];
+    match (game, source) {
+        (GameId::HaloCe, _) => one(asked.map(|scale| scale.value)),
+        (GameId::Halo2, _) => asked,
+        (GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::CampaignEvolved, Source::Light(_)) => one(asked.map(FunctionValue::or_zero)),
+        (
+            GameId::Halo3
+            | GameId::Halo3Odst
+            | GameId::HaloReach
+            | GameId::Halo4
+            | GameId::Halo2Amp
+            | GameId::CampaignEvolved
+            | GameId::Halo5,
+            _,
+        ) => scales,
     }
 }
 
@@ -703,10 +709,10 @@ impl LightWorld {
             }
             let standing = made.binary_search_by_key(&part.key, |light| light.row.light.key).ok();
             let (key, clock, age) = if source.is_added_each_frame() {
-                let Some(age) = part.age(time) else { continue };
+                let Some(age) = part.age(time).filter(|_| !cx.started.hides(part.run, cx.states)) else { continue };
                 if let Some(light) = standing.and_then(|at| made.get_mut(at)) {
                     (light.age, light.clock) = (age, Clock::Event { seen: step });
-                    (light.scales, light.stays) = (scales_of(&part, cx), part.left);
+                    (light.scales, light.stays) = (scales_of(&part, &source, cx), part.left);
                     continue;
                 }
                 (part.key, Clock::Event { seen: step }, age)
@@ -718,9 +724,10 @@ impl LightWorld {
                 let spot = spots.entry(part.key).or_default();
                 spot.seen = step;
                 if spot.made.is_some_and(|made| (made - born).abs() < SAME_PASS) {
-                    // Halo CE's keeps the scale it had as it was made.
-                    if let Some(light) = standing.and_then(|at| made.get_mut(at)).filter(|_| game != GameId::HaloCe) {
-                        light.scales = scales_of(&part, cx);
+                    // The others' keep the scale they had as they were made
+                    // (Halo 3 Sapien 0x1409670A0 alone writes it).
+                    if let Some(light) = standing.and_then(|at| made.get_mut(at)).filter(|_| game == GameId::Halo2) {
+                        light.scales = scales_of(&part, &source, cx);
                     }
                     continue;
                 }
@@ -745,7 +752,7 @@ impl LightWorld {
             fresh.push(MadeLight {
                 // Halo 2's go dark with the function that scales their effect.
                 switch: if game == GameId::Halo2 && object.is_some() { part.run.scales.primary } else { FunctionName::NONE },
-                scales: scales_of(&part, cx),
+                scales: scales_of(&part, &source, cx),
                 change_color: part.change_color,
                 row: Row::new(key, object, source, true),
                 by: part.key,
@@ -830,6 +837,23 @@ impl LightWorld {
         }
     }
 
+    /// How much of light `key`'s lens flare an eye at `eye` is left: Halo 2
+    /// fades it as it fades the light. Halo 4 and Halo 2 Anniversary fade a
+    /// light by the camera where they draw it (H4 Sapien 0x140C5BB20), and
+    /// submit the flares of the visible lights without (0x140C7F680, H2AMP
+    /// 0x140C7DD00).
+    pub fn flare_fade(&self, key: PartKey, eye: [f32; 3]) -> f32 {
+        if let Some(row) = self.row(key)
+            && let Source::Light(light) = &row.source
+            && let LightDefinition::Halo2(definition) = &**light
+            && let Some(LitLight::Halo2(lit)) = &row.light.lit
+        {
+            definition.fade(lit, eye)
+        } else {
+            1.0
+        }
+    }
+
     /// Changes when a light was added, went away or is listed otherwise than
     /// before, in other clusters or with other bounds: `LightPartition` is built
     /// again only then.
@@ -896,14 +920,57 @@ mod tests {
         assert!(!lights_once(&effect(GameId::HaloReach, 1, None, reuse), 0, true));
     }
 
+    /// The cheap light of an effect that no view's PVS has is not made (Halo 4
+    /// Sapien 0x140648D50, 0x140653A90).
+    #[test]
+    fn a_hidden_halo_4_effect_has_no_cheap_light() {
+        use crate::animations::clip_poses::ObjectClips;
+        use crate::effects::effects::started::tests::part_in_view;
+        use crate::effects::particles::collision_heap::ParticleHeap;
+        use crate::effects::surroundings::GridSurroundings;
+        use crate::game::world_clock::WorldClock;
+        use crate::objects::lights::tests::curve;
+        use crate::objects::object_lights_reach::CheapFalloff;
+        use crate::objects::object_placement::LevelObjects;
+        use crate::objects::object_states::{ObjectMoment, ObjectStates};
+        use crate::render::rasterizer_performance_throttles::LevelThrottles;
+        use crate::tag_files::test_kits::documents;
+        for game in [GameId::Halo4, GameId::Halo2Amp] {
+            let lights = |in_view| {
+                let light = CheapLightDefinition {
+                    tag: TagReference { group: None, path: String::new() },
+                    color: curve(Some(1.0)),
+                    intensity: curve(Some(1.0)),
+                    radius: curve(Some(4.0)),
+                    falloff: CheapFalloff::BeginRatio(0.5),
+                    fades: [0.0; 3],
+                    on_time: true,
+                };
+                let (started, time) = part_in_view(game, EffectPartKind::CheapLight(Arc::new(light)), in_view);
+                let objects = LevelObjects { game, ..LevelObjects::default() };
+                let mut world = LightWorld::new(Vec::new(), Vec::new());
+                world.step(&WorldStep {
+                    states: &ObjectStates::new(Arc::new(objects), &ObjectClips::new(&documents(game, Vec::new()).tags())),
+                    started: &started,
+                    around: &GridSurroundings { floor: -1.0e6 },
+                    moment: ObjectMoment { time, dt: 1.0 / 60.0, step: WorldClock::new(60.0).advance_ticks(0), eyes: &[] },
+                    throttles: &LevelThrottles::default(),
+                    heap: &ParticleHeap::default(),
+                });
+                world.iter().count()
+            };
+            assert_eq!((lights(true), lights(false)), (1, 0), "{game}");
+        }
+    }
+
     /// Halo 3 wants one channel above its limit, Reach above a lower one, and
     /// Halo CE takes any light.
     #[test]
     fn a_dark_light_is_none() {
         let dim = [0.08, 0.05, 0.0];
-        assert!(!counts(dim, LightRules::HALO3.dark) && counts([0.09, 0.0, 0.0], LightRules::HALO3.dark));
-        assert!(counts(dim, LightRules::REACH.dark) && !counts([0.01; 3], LightRules::REACH.dark));
-        assert!(counts([0.0; 3], LightRules::HALO1.dark));
+        assert!(!LightRules::HALO3.dark.lets(dim) && LightRules::HALO3.dark.lets([0.09, 0.0, 0.0]));
+        assert!(LightRules::REACH.dark.lets(dim) && !LightRules::REACH.dark.lets([0.01; 3]));
+        assert!(LightRules::HALO1.dark.lets([0.0; 3]));
     }
 
     /// An object that is gone takes its lights with it, and the lights of the
@@ -973,5 +1040,82 @@ mod tests {
         };
         assert!(LightWorld::new(Vec::new(), vec![light(curve(None))]).moves(), "a radius that runs on time");
         assert!(!LightWorld::new(Vec::new(), vec![light(curve(Some(4.0)))]).moves(), "control: a steady light");
+    }
+
+    /// The cheap light of an effect that no view's PVS has is not submitted,
+    /// so it takes none of the 120 places (Reach Sapien 0x1405C84B0).
+    #[test]
+    fn an_effect_out_of_view_has_no_cheap_light() {
+        use crate::animations::clip_poses::ObjectClips;
+        use crate::effects::effects::started::tests::started_in_view;
+        use crate::effects::particles::collision_heap::ParticleHeap;
+        use crate::effects::surroundings::GridSurroundings;
+        use crate::game::world_clock::WorldClock;
+        use crate::objects::lights::tests::curve;
+        use crate::objects::object_lights_reach::CheapFalloff;
+        use crate::objects::object_states::{ObjectMoment, ObjectStates};
+        use crate::render::rasterizer_performance_throttles::LevelThrottles;
+        use crate::tag_files::test_kits::documents;
+        let lights = |in_view| {
+            let light = CheapLightDefinition {
+                tag: TagReference { group: None, path: String::new() },
+                color: curve(Some(1.0)),
+                intensity: curve(Some(1.0)),
+                radius: curve(Some(4.0)),
+                falloff: CheapFalloff::BeginRatio(0.5),
+                fades: [0.0; 3],
+                on_time: true,
+            };
+            let (started, time) = started_in_view(EffectPartKind::CheapLight(Arc::new(light)), in_view);
+            let mut world = LightWorld::new(Vec::new(), Vec::new());
+            world.step(&WorldStep {
+                states: &ObjectStates::new(Arc::default(), &ObjectClips::new(&documents(GameId::HaloReach, Vec::new()).tags())),
+                started: &started,
+                around: &GridSurroundings { floor: -1.0e6 },
+                moment: ObjectMoment { time, dt: 1.0 / 60.0, step: WorldClock::new(60.0).advance_ticks(0), eyes: &[] },
+                throttles: &LevelThrottles::default(),
+                heap: &ParticleHeap::default(),
+            });
+            world.iter().count()
+        };
+        assert_eq!((lights(true), lights(false)), (1, 0));
+    }
+
+    /// An effect's light of Halo 3, ODST and Reach gets the product of the
+    /// scales that its part asks for; a Halo 4 light gets both as they are.
+    #[test]
+    fn an_effect_gives_its_light_the_scales_its_part_asks_for() {
+        use crate::objects::object_lights_halo4::tests::light;
+        let source = Source::Light(Arc::new(LightDefinition::Halo4(light(Some(1.0)))));
+        let scales = [FunctionValue { value: 0.5, on: true }, FunctionValue { value: 0.25, on: true }];
+        for game in [GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach] {
+            let given = |asked| given_scales(game, &source, scales, asked)[0];
+            assert_eq!([[true, true], [true, false], [false, true], [false, false]].map(|asked| given(asked).value), [0.125, 0.5, 0.25, 1.0], "{game:?}");
+            let off = given_scales(game, &source, [FunctionValue { value: 0.5, on: false }, scales[1]], [true, false]);
+            assert_eq!(off[0].value, 0.0, "{game:?}: a function that is off reads 0");
+        }
+        assert_eq!(given_scales(GameId::Halo4, &source, scales, [false, false]), scales, "the control");
+    }
+
+    /// Past its `Camera Distance Fade End` a Halo 4 light is gone, and its
+    /// flare is not.
+    #[test]
+    fn a_halo_4_flare_outlasts_its_lights_camera_fade() {
+        use crate::objects::object_attachments::CarriedSource;
+        use crate::objects::object_definitions::AttachmentPolicy;
+        use crate::objects::object_lights_halo4::tests::light;
+        use crate::objects::object_markers::{Follow, MarkerAt};
+        let hung = Carried {
+            definition: Arc::new(LightDefinition::Halo4(light(Some(1.0)))),
+            at: MarkerAt { object: ObjectIndex(0), marker: None, node: 0, local: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0], follow: Follow::Node },
+            scales: Scales { primary: FunctionName::NONE, secondary: FunctionName::NONE },
+            change_color: None,
+            source: CarriedSource::Attachment { index: 0 },
+            policy: AttachmentPolicy::default(),
+        };
+        let world = LightWorld::new(vec![hung], Vec::new());
+        let key = world.iter().next().expect("the light").key;
+        assert_eq!(world.camera_fade(key, 30.0), 0.0, "the control: it fades out at 20");
+        assert_eq!(world.flare_fade(key, [30.0, 0.0, 0.0]), 1.0);
     }
 }

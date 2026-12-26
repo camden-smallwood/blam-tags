@@ -16,6 +16,12 @@
 //!    mode 33), laid into the mask by the minimum. Each pixel it draws loses all
 //!    stencil bits but bit 3.
 //!
+//! All five are the kit's own shaders (`postprocess\ssao_downsample_depth`,
+//! `postprocess\hdao`), and their taps lie to one side of the pixel, so they
+//! must run from the top of the picture down. Our depth has its lowest row
+//! first: a copy with the rows turned comes before them, and the sheets of the
+//! first three keep that order.
+//!
 //! The kit's definitions are all `hdao large 64 predicated` with `block
 //! downsample`. The other types are not drawn, and that is said at the load.
 //!
@@ -24,11 +30,19 @@
 //! (`0x141B32A00`), and applies straight to the shadow mask with stencil
 //! mode 33. A half float holds at most 65504, so that is the farthest depth.
 
+use std::sync::Arc;
+
+use blam_shade::shader_library::engine_shaders::{
+    EngineShaderId, REACH_HDAO_STATIC_SH, REACH_SSAO_DOWNSAMPLE_DEPTH, REACH_SSAO_DOWNSAMPLE_DEPTH_ACTIVE_CAMO, REACH_SSAO_DOWNSAMPLE_DEPTH_ALBEDO,
+    REACH_SSAO_DOWNSAMPLE_DEPTH_STATIC_SH,
+};
+use blam_shade::uniform_writer::UniformValue;
 use blam_sim::render::render_view::View;
 use blam_sim::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
 use blam_tags::{TagLoadError, TagStruct};
 
 use crate::main::preview_load::{LoadCx, LoadError};
+use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::rasterizer::rasterizer_states::{CompareKey, CullKey, PassState};
 use crate::rasterizer::rasterizer_stencil_modes::reach_stencil_mode;
 use crate::render::render_frame_ids::{StageId, TargetId};
@@ -36,10 +50,15 @@ use crate::render::render_frame_slots::ReachSlot;
 use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList};
 use crate::render::render_lightmap_shadows_reach::darker_state;
 use crate::render::render_scene_sink::SceneSink;
-use crate::render::render_stages::{Content, StageDesc, TargetDesc, TargetRef, TargetSet};
-use crate::render::screen_postprocess::ScreenPass;
+use crate::render::render_stages::{Content, DrawOverrides, OverrideValue, StageDesc, TargetDesc, TargetRef, TargetSet};
+use crate::render::screen_postprocess::{SCREEN_QUAD, ScreenPass, ScreenQuad, corner_layout, corner_mesh, screen_state, turned_copy_pass};
 use crate::render::views::game_views::ReachGame;
+use crate::render_methods::material_build::MaterialBuild;
+use crate::render_methods::render_method_submit::MaterialTexture;
+use crate::render_methods::shader_pass::ShaderPass;
 
+/// The scene's depth from the top row down.
+const TURNED: TargetRef = TargetRef::Frame(TargetId::SsaoDepth);
 /// The four depths of each 2x2 block.
 const DEPTHS: TargetRef = TargetRef::Frame(TargetId::SsaoLow);
 /// Where edges are, and its 2x2 maximum.
@@ -213,139 +232,14 @@ impl ReachSsaoDefinition {
 // ---------------------------------------------------------------------------
 // The passes
 
-/// `rows[0]`: `View::depth_to_distance`. Pack the taps in the kit's top-down
-/// order; world depth in this renderer has its bottom row first.
-const DOWNSAMPLE_WGSL: &str = r"
-fn distance_at(p: vec2<i32>) -> f32 {
-    let last = vec2<i32>(textureDimensions(input0)) - vec2<i32>(1);
-    let source = vec2<i32>(p.x, last.y - p.y);
-    let depth = textureLoad(input0, clamp(source, vec2<i32>(0), last), 0).r;
-    let k = rows[0];
-    let over = k.x + k.y * depth;
-    // Nothing is there: the farthest a half float holds.
-    return over / max(k.z + k.w * depth, over / 65504.0);
-}
+/// `[x, y, near clip, far clip]`, a distance being `1 / (x + y * depth)`.
+const LOCAL_DEPTH: &str = "local_depth_constants";
+/// [`ReachSsaoDefinition::rows`] by the shader's names.
+const HDAO_ROWS: [&str; 6] = ["corner_params", "bounds_params", "curve_params", "fade_params", "channel_scale", "channel_offset"];
 
-@fragment
-fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
-    let b = vec2<i32>(frag.xy) * 2;
-    return vec4<f32>(distance_at(b), distance_at(b + vec2<i32>(1, 0)), distance_at(b + vec2<i32>(0, 1)), distance_at(b + vec2<i32>(1, 1)));
-}
-";
-
-/// `rows[0]`: near clip, far clip.
-const EDGES_WGSL: &str = r"
-fn at(p: vec2<i32>) -> vec4<f32> {
-    let last = vec2<i32>(textureDimensions(input0)) - vec2<i32>(1);
-    return textureLoad(input0, clamp(p, vec2<i32>(0), last), 0);
-}
-
-@fragment
-fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
-    let p = vec2<i32>(frag.xy);
-    let d0 = at(p);
-    let d1 = at(p + vec2<i32>(0, -1));
-    let d2 = at(p + vec2<i32>(1, 0));
-    let d3 = at(p + vec2<i32>(0, 1));
-    let d4 = at(p + vec2<i32>(-1, 0));
-    let zero = vec4<f32>(0.0);
-    let one = vec4<f32>(1.0);
-    let inside = select(zero, one, d0 < vec4<f32>(rows[0].y)) * select(zero, one, d0 > vec4<f32>(rows[0].x));
-    let depth_pass = clamp(dot(inside, one), 0.0, 1.0);
-    let ly = d0.zwxy + vec4<f32>(d1.zw, d3.xy) - 2.0 * d0;
-    let lx = d0.yxwz + vec4<f32>(d4.yw, d2.xz) - 2.0 * d0.xzyw;
-    let lyr = ly.xzyw;
-    let g = sqrt(lx * lx + lyr * lyr) / d0;
-    let hollow = clamp(select(zero, one, lx < zero) + select(zero, one, lyr < zero), zero, one);
-    let amounts = clamp(30.0 * g - 225.0 * g * g, zero, one) * hollow;
-    let a = depth_pass * max(max(amounts.x, amounts.y), max(amounts.z, amounts.w)) - 10.0 / 255.0;
-    return vec4<f32>(a, a, a, 1.0);
-}
-";
-
-const EDGES_MAX_WGSL: &str = r"
-fn at(p: vec2<i32>) -> f32 {
-    let last = vec2<i32>(textureDimensions(input0)) - vec2<i32>(1);
-    return textureLoad(input0, clamp(p, vec2<i32>(0), last), 0).r;
-}
-
-@fragment
-fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
-    let b = vec2<i32>(frag.xy) * 2;
-    return vec4<f32>(max(max(at(b), at(b + vec2<i32>(1, 0))), max(at(b + vec2<i32>(1, 1)), at(b + vec2<i32>(0, 1)))));
-}
-";
-
-/// Writes no color: what is left stamps the stencil. `rows[0].x` is the full
-/// height, for mapping the world stencil into the top-down edge mask.
-const STAMP_WGSL: &str = r"
-fn at(p: vec2<i32>) -> f32 {
-    let last = vec2<i32>(textureDimensions(input0)) - vec2<i32>(1);
-    return textureLoad(input0, clamp(p, vec2<i32>(0), last), 0).r;
-}
-
-@fragment
-fn fs_main(@builtin(position) frag: vec4<f32>) {
-    let screen = vec2<f32>(frag.x, rows[0].x - frag.y);
-    let t = screen / 4.0 - vec2<f32>(0.5);
-    let f = fract(t);
-    let c = vec2<i32>(floor(t));
-    let top = mix(at(c), at(c + vec2<i32>(1, 0)), f.x);
-    let bottom = mix(at(c + vec2<i32>(0, 1)), at(c + vec2<i32>(1, 1)), f.x);
-    if (mix(top, bottom, f.y) - 0.0012 < 0.0) {
-        discard;
-    }
-}
-";
-
-/// `rows[0..6]`: [`ReachSsaoDefinition::rows`]; `rows[6].x`: full height.
-/// The pixel's own depth is its quarter of the block's texel, so that the depth
-/// buffer is free for the stencil. The DX11 tap offsets are asymmetric, so the
-/// kernel must run in the same top-down coordinates as the packed depths.
-const OCCLUSION_WGSL: &str = r"
-fn at(p: vec2<i32>) -> vec4<f32> {
-    let last = vec2<i32>(textureDimensions(input0)) - vec2<i32>(1);
-    return textureLoad(input0, clamp(p, vec2<i32>(0), last), 0);
-}
-
-// `calc_occlusion_samples`: how far both sides lie before the pixel, bounded.
-fn occlusion(d0: vec4<f32>, d1: vec4<f32>, center: f32) -> f32 {
-    let corner = rows[0];
-    let bounds = rows[1];
-    let zero = vec4<f32>(0.0);
-    let one = vec4<f32>(1.0);
-    let b0 = clamp(vec4<f32>(bounds.y) + d0 * (bounds.x / center), zero, one);
-    let b1 = clamp(vec4<f32>(bounds.y) + d1 * (bounds.x / center), zero, one);
-    let depression = clamp(vec4<f32>(corner.y) + (d0 + d1) * (corner.x / center), zero, one);
-    return dot(b0 * b1 * depression, one);
-}
-
-fn pair(b: vec2<i32>, center: f32, x0: i32, y0: i32, x1: i32, y1: i32) -> f32 {
-    return occlusion(at(b + vec2<i32>(x0, y0)), at(b + vec2<i32>(x1, y1)), center);
-}
-
-@fragment
-fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
-    let p = vec2<i32>(vec2<f32>(frag.x, rows[6].x - frag.y));
-    let b = p / 2;
-    let block = at(b);
-    var depths = array<f32, 4>(block.x, block.y, block.z, block.w);
-    let center = depths[(p.x & 1) + 2 * (p.y & 1)];
-    let ends = rows[3];
-    let fade = clamp(center * ends.x + ends.y, 0.0, 1.0) * clamp(center * ends.z + ends.w, 0.0, 1.0);
-    var sum = pair(b, center, -4, -2, 3, 1)
-        + pair(b, center, -2, 3, 1, -4)
-        + pair(b, center, -2, -4, 1, 3)
-        + pair(b, center, -4, 1, 3, -2);
-    if (sum > 1.0) {
-        sum += pair(b, center, -1, -2, 0, 1)
-            + pair(b, center, -2, 0, 1, -1)
-            + pair(b, center, 0, -3, 0, 2)
-            + pair(b, center, -3, 0, 2, 0);
-    }
-    return rows[5] + rows[4] * max(1.0 - fade, exp2(rows[2].z * sum * sum));
-}
-";
+/// The farthest depth that a half float holds. Where nothing is, it stands for
+/// a view without a far plane.
+const FARTHEST: f32 = 65504.0;
 
 /// Full screen, over the stencil alone (mode 32).
 fn stamp_state() -> PassState {
@@ -364,20 +258,56 @@ fn occlusion_state() -> PassState {
     PassState { stencil: reach_stencil_mode(33), ..darker_state() }
 }
 
+/// The kit's five draws.
+struct SsaoPasses<P> {
+    depths: P,
+    edges: P,
+    edges_max: P,
+    stamp: P,
+    occlusion: P,
+}
+
+impl SsaoPasses<Arc<ShaderPass>> {
+    /// Filters: S `0x140B396A0` (mode 1 point, 2 bilinear).
+    fn build(cx: &MaterialBuild<'_>, definition: &ReachSsaoDefinition) -> Result<Self, String> {
+        let (point, bilinear) = (SamplerState::point_clamp(), SamplerState::bilinear_clamp());
+        let pass = |shader: EngineShaderId, state: PassState, source: TargetRef, sampler: SamplerState| -> Result<ShaderPass, String> {
+            Ok(ShaderPass::engine(cx, shader, 0)?
+                .entry(SCREEN_QUAD)
+                .layout(corner_layout().id())
+                .state(state)
+                .texture("depth_sampler", MaterialTexture::frame(source, sampler)))
+        };
+        // Each draw gives the depth's numbers; a name that the shader has not is
+        // told here.
+        let unset = UniformValue::Vec4([0.0; 4]);
+        let mut occlusion = pass(REACH_HDAO_STATIC_SH, occlusion_state(), TURNED, point)?
+            .texture("depth_low_sampler", MaterialTexture::frame(DEPTHS, point))
+            .value(LOCAL_DEPTH, unset);
+        for (name, row) in HDAO_ROWS.into_iter().zip(definition.rows()) {
+            occlusion = occlusion.value(name, UniformValue::Vec4(row));
+        }
+        Ok(Self {
+            depths: pass(REACH_SSAO_DOWNSAMPLE_DEPTH, screen_state(), TURNED, point)?.value(LOCAL_DEPTH, unset).build()?,
+            edges: pass(REACH_SSAO_DOWNSAMPLE_DEPTH_ALBEDO, screen_state(), DEPTHS, point)?.value(LOCAL_DEPTH, unset).build()?,
+            edges_max: pass(REACH_SSAO_DOWNSAMPLE_DEPTH_STATIC_SH, screen_state(), EDGES, bilinear)?.build()?,
+            stamp: pass(REACH_SSAO_DOWNSAMPLE_DEPTH_ACTIVE_CAMO, stamp_state(), EDGES_MAX, point)?.build()?,
+            occlusion: occlusion.build()?,
+        })
+    }
+}
+
 /// The ambient occlusion of a level. `ReachShadows` makes the mask it draws
 /// into and clears it.
 pub struct ReachSsao {
     pub definition: ReachSsaoDefinition,
-    depths: ScreenPass,
-    edges: ScreenPass,
-    edges_max: ScreenPass,
-    stamp: ScreenPass,
-    occlusion: ScreenPass,
+    turned: ScreenPass,
+    quads: SsaoPasses<ScreenQuad>,
 }
 
 impl ReachSsao {
     /// `None`: the level has none, or it can't be drawn.
-    pub fn load(cx: &LoadCx<'_>, _sink: &mut SceneSink) -> Result<Option<Self>, LoadError> {
+    pub fn load(cx: &LoadCx<'_>, sink: &mut SceneSink) -> Result<Option<Self>, LoadError> {
         let Some(definition) = ssao_definition(cx) else { return Ok(None) };
         if cx.level.is_some_and(|level| level.throttles.set.flags.disable_ssao) {
             return Ok(None);
@@ -388,48 +318,48 @@ impl ReachSsao {
             }
             return Ok(None);
         }
-        let ssao = Self::new(definition);
-        for pass in ssao.passes() {
-            cx.sink.stage(pass.stage());
-        }
-        Ok(Some(ssao))
+        let passes = match SsaoPasses::build(cx.materials()?, &definition) {
+            Ok(passes) => passes,
+            Err(why) => {
+                cx.note(format!("the ambient occlusion is not drawn: {why}"));
+                return Ok(None);
+            }
+        };
+        let turned = turned_copy_pass();
+        cx.sink.stage(turned.stage());
+        let mut quad = |pass: Arc<ShaderPass>| ScreenQuad::on(sink, SCREEN_QUAD, pass, corner_mesh);
+        let quads = SsaoPasses {
+            depths: quad(passes.depths),
+            edges: quad(passes.edges),
+            edges_max: quad(passes.edges_max),
+            stamp: quad(passes.stamp),
+            occlusion: quad(passes.occlusion),
+        };
+        Ok(Some(Self { definition, turned, quads }))
     }
 
-    fn new(definition: ReachSsaoDefinition) -> Self {
-        Self {
-            definition,
-            depths: ScreenPass::new("reach ssao downsample", 1, 1, DOWNSAMPLE_WGSL),
-            edges: ScreenPass::new("reach ssao mask generate", 1, 1, EDGES_WGSL),
-            edges_max: ScreenPass::new("reach ssao mask max", 1, 0, EDGES_MAX_WGSL),
-            stamp: ScreenPass::new("reach ssao stamp", 1, 1, STAMP_WGSL),
-            occlusion: ScreenPass::new("reach ssao hdao", 1, 7, OCCLUSION_WGSL),
-        }
-    }
-
-    fn passes(&self) -> [&ScreenPass; 5] {
-        [&self.depths, &self.edges, &self.edges_max, &self.stamp, &self.occlusion]
-    }
-
-    fn list(&self, view: &View) -> [StageDesc; 5] {
-        let clips = [self.definition.near_clip, self.definition.far_clip, 0.0, 0.0];
-        let screen = [view.size[1] as f32, 0.0, 0.0, 0.0];
-        let [corner, bounds, curve, fade, scale, offset] = self.definition.rows();
-        let occlusion = [corner, bounds, curve, fade, scale, offset, screen];
-        [
-            self.depths.draw(StageId::SsaoDepth, &[TargetRef::Depth], DEPTHS, &[view.depth_to_distance()]),
-            self.edges.draw(StageId::SsaoMask, &[DEPTHS], EDGES, &[clips]),
-            self.edges_max.draw(StageId::SsaoMaskMax, &[EDGES], EDGES_MAX, &[]),
+    /// The six stages; none for a view without an eye, whose depths are no
+    /// distances.
+    fn list(&self, view: &View) -> Vec<StageDesc> {
+        let Some([near, slope]) = view.inverse_distance() else { return Vec::new() };
+        let depths = [near.max(1.0 / FARTHEST), slope, self.definition.near_clip, self.definition.far_clip];
+        let values = || DrawOverrides { values: vec![(None, LOCAL_DEPTH, OverrideValue::Vec4(depths))], ..DrawOverrides::default() };
+        let sheet = |to: TargetRef| TargetSet { color: vec![to], ..TargetSet::default() };
+        let over_stencil = || TargetSet { color: vec![SHADOW_MASK], depth: Some(TargetRef::Depth), inputs: Vec::new() };
+        let whole = |stage: StageDesc| StageDesc { content: Content::Overwrite, ..stage };
+        let quads = &self.quads;
+        vec![
+            self.turned.draw(StageId::SsaoDepth, &[TargetRef::Depth], TURNED, &[]),
+            whole(quads.depths.draw(StageId::SsaoDepth, view, sheet(DEPTHS), &[TURNED], values())),
+            whole(quads.edges.draw(StageId::SsaoMask, view, sheet(EDGES), &[DEPTHS], values())),
+            whole(quads.edges_max.draw(StageId::SsaoMaskMax, view, sheet(EDGES_MAX), &[EDGES], DrawOverrides::default())),
             StageDesc {
-                targets: TargetSet { color: Vec::new(), depth: Some(TargetRef::Depth), inputs: vec![EDGES_MAX] },
-                content: Content::Keep,
-                state: Some(stamp_state()),
                 stencil_reference: STAMP_REFERENCE,
-                ..self.stamp.draw(StageId::SsaoStamp, &[EDGES_MAX], EDGES_MAX, &[screen])
+                ..quads.stamp.draw(StageId::SsaoStamp, view, over_stencil(), &[EDGES_MAX], DrawOverrides::default())
             },
             StageDesc {
-                targets: TargetSet { color: vec![SHADOW_MASK], depth: Some(TargetRef::Depth), inputs: vec![DEPTHS] },
                 stencil_reference: TEST_REFERENCE,
-                ..self.occlusion.draw_over(StageId::SsaoApply, &[DEPTHS], SHADOW_MASK, &occlusion, occlusion_state())
+                ..quads.occlusion.draw(StageId::SsaoApply, view, over_stencil(), &[TURNED, DEPTHS], values())
             },
         ]
     }
@@ -443,6 +373,7 @@ pub(super) fn ssao_definition(cx: &LoadCx<'_>) -> Option<ReachSsaoDefinition> {
 
 impl FrameFeature<ReachGame> for ReachSsao {
     fn targets(&self, _cx: &FrameContext<'_>, out: &mut Vec<TargetDesc>) {
+        out.push(TargetDesc::full(TargetId::SsaoDepth, wgpu::TextureFormat::R32Float));
         out.push(TargetDesc::divided(TargetId::SsaoLow, wgpu::TextureFormat::Rgba16Float, 2));
         out.push(TargetDesc::divided(TargetId::SsaoMask, wgpu::TextureFormat::Rgba8Unorm, 2));
         out.push(TargetDesc::divided(TargetId::SsaoStencilMask, wgpu::TextureFormat::Rgba8Unorm, 4));
@@ -530,14 +461,61 @@ mod tests {
         assert_eq!((stamp_state().write_mask, occlusion_state().write_mask[0]), ([0; 4], 9));
     }
 
+    /// The stages read what those before them wrote, and the stencil's two
+    /// attach the depth without sampling it.
     #[test]
-    fn the_shaders_are_valid() {
-        let ssao = ReachSsao::new(heavy());
-        for pass in ssao.passes() {
-            let source: &str = pass.stage().source().text();
-            let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|error| panic!("{}", error.emit_to_string(source)));
-            let checked = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty()).validate(&module);
-            assert!(checked.is_ok(), "{checked:?}\n{source}");
+    fn each_stage_reads_what_was_written() {
+        use blam_sim::render::render_view::{look_along, reversed_projection};
+
+        let quad = |slot| ScreenQuad::placed(slot, SCREEN_QUAD);
+        let quads = SsaoPasses { depths: quad(0), edges: quad(1), edges_max: quad(2), stamp: quad(3), occlusion: quad(4) };
+        let ssao = ReachSsao { definition: heavy(), turned: turned_copy_pass(), quads };
+        let forward = [1.0, 0.0, 0.0];
+        let view = View {
+            view: look_along([0.0; 3], forward, [0.0, 0.0, 1.0]),
+            projection: reversed_projection(1.0, 1.0, 0.05, None),
+            size: [64; 2],
+            forward,
+            ..View::default()
+        };
+        let stages = ssao.list(&view);
+        assert_eq!(stages.len(), 6);
+        let mut written = vec![TargetRef::Depth, SHADOW_MASK];
+        for stage in &stages {
+            let read: Vec<TargetRef> = stage.targets.inputs.iter().copied().chain(stage.reads.iter().map(|(target, _)| *target)).collect();
+            assert!(!read.is_empty() && read.iter().all(|target| written.contains(target)), "{:?} reads {read:?}", stage.id);
+            assert!(read.iter().all(|target| !stage.targets.color.contains(target) && stage.targets.depth != Some(*target)), "{:?}", stage.id);
+            written.extend(&stage.targets.color);
+        }
+        assert!(ssao.list(&View::default()).is_empty(), "no eye, no distances");
+    }
+
+    /// With a Reach kit: its own shaders draw the occlusion, and have every
+    /// constant they are given.
+    #[test]
+    fn the_kits_shaders_draw_the_occlusion() {
+        use blam_shade::shader_library::{ShaderLibrary, ShaderLibraryConfig};
+        use blam_sim::tag_files::test_kits;
+        use blam_tags::game::GameId;
+
+        use crate::cache::texture_table::TextureTable;
+        use crate::main::load_pool::RequestSink;
+        use crate::render::render_world::MaterialStores;
+        use crate::render_methods::material_build::PassStore;
+
+        let Some(kit) = test_kits::kit(GameId::HaloReach) else { return };
+        let tags = kit.tags();
+        let stores = MaterialStores {
+            shaders: ShaderLibrary::new(ShaderLibraryConfig::default()),
+            passes: PassStore::default(),
+            textures: TextureTable::new(kit),
+            anisotropy_level: 1.0,
+            sink: RequestSink::none(),
+        };
+        let session = stores.session(&tags);
+        let cx = stores.build(GameId::HaloReach, &tags, &session);
+        if let Err(why) = SsaoPasses::build(&cx, &heavy()) {
+            panic!("{why}");
         }
     }
 }

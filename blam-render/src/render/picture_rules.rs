@@ -59,7 +59,7 @@ const AREA_FLARES: FlareVisibilityRule = FlareVisibilityRule { expected: Expecte
 /// An unsigned half-size target cannot hold a push to the left; the signed ones
 /// start at 0.
 const SIGNED_DISTORTION: DistortionRules =
-    DistortionRules { size: TargetSize::Divided(2), format: wgpu::TextureFormat::Rg16Float, signed: true, depth_test: false };
+    DistortionRules { size: TargetSize::Divided(2), format: wgpu::TextureFormat::Rg16Float, signed: true };
 
 impl PictureRules {
     pub const HALO1: Self = Self {

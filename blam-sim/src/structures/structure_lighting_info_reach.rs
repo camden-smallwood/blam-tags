@@ -4,9 +4,10 @@
 //! analytical-light ids the lightmap records name.
 //!
 //! Sources:
-//! - group load step `0x140647090`: every instance's `shader reference index`
-//!   = NONE, `has lens flare` = the flare reference resolved, spots moved back
-//!   to the apex of their cone;
+//! - group load step `0x140647090`: `has lens flare` = the flare reference
+//!   resolved, spots moved back to the apex of their cone, and the `screen
+//!   space light shader override` block made anew from the shaders that
+//!   screen-space lights name;
 //! - per element: definition tool `0x140DDD180`, instance `0x140DDD2A0`
 //!   (Sapien `0x140646E90`, `0x140646FB0`);
 //! - runtime lights: `lights_add_max_light_in_lighting_info` 360
@@ -23,10 +24,17 @@
 //! with the reference unresolved `[inferred for the cause]`. Here a reference
 //! that names a tag counts as resolved.
 
-use blam_tags::TagStruct;
+use std::sync::Arc;
+
 use blam_tags::math::{RealBounds, RealPoint3d, RealRgbColor, RealVector3d};
+use blam_tags::render_method::{
+    RenderMethodClass, RenderMethodDefinition, RenderMethodOption, RenderMethodOptionParameter, RenderMethodParameter, RenderMethodParameterType, color_by_angle,
+    specular_power,
+};
+use blam_tags::{TagFunction, TagStruct};
 use blam_tags_definitions::runtime::{TagReference, fold};
 
+use crate::render_methods::render_method_forms::{FinishedRenderMethod, MethodPlace};
 use crate::scenario::scenario_constants::BspIndex;
 use crate::tag_files::TagLoadError;
 use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
@@ -95,6 +103,9 @@ pub struct GenericLightDefinition {
     pub near_attenuation_bounds: RealBounds,
     pub far_attenuation_bounds: RealBounds,
     pub aspect: f32,
+    /// `clipping planes` by axis, `neg` to `pos`, in world units; they count
+    /// with `has clipping planes`.
+    pub clipping_planes: [RealBounds; 3],
 }
 
 /// One `generic light instances` element.
@@ -102,6 +113,8 @@ pub struct GenericLightDefinition {
 pub struct GenericLightInstance {
     /// `definition index`; negative is none.
     pub definition_index: i32,
+    /// Its shader among [`StructureLightingInfo::shader_overrides`]; negative is
+    /// none.
     pub shader_reference_index: i32,
     /// Where the light's cone begins: for a spot behind the authored point by
     /// the near attenuation's start.
@@ -121,6 +134,20 @@ pub struct GenericLightInstance {
     pub lens_flare_reference: Option<TagReference>,
 }
 
+/// What a screen-space light takes from the shader it names, a `screen space
+/// light shader override` element. The game never reads the stored ones.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ScreenSpaceLightShaderOverride {
+    pub specular_color_normal: RealRgbColor,
+    pub specular_steepness: f32,
+    pub specular_color_gazing: RealRgbColor,
+    /// No kit shader reads it.
+    pub specular_coeff: f32,
+    pub diffuse_coeff: f32,
+    pub roughness_offset: f32,
+    pub albedo_blend: f32,
+}
+
 /// A BSP's `stli`, finished: units of the world, radians, intensities, fade
 /// distances and the apex of every spot. The scenario's BSP row names it; one
 /// without a reference has no lighting info, whatever the BSP itself names
@@ -129,6 +156,7 @@ pub struct GenericLightInstance {
 pub struct StructureLightingInfo {
     pub definitions: Vec<GenericLightDefinition>,
     pub instances: Vec<GenericLightInstance>,
+    pub shader_overrides: Vec<ScreenSpaceLightShaderOverride>,
 }
 
 impl StructureLightingInfo {
@@ -137,10 +165,16 @@ impl StructureLightingInfo {
         usize::try_from(instance.definition_index).ok().and_then(|d| self.definitions.get(d))
     }
 
+    /// The shader that `instance` names.
+    pub fn shader_of(&self, instance: &GenericLightInstance) -> Option<ScreenSpaceLightShaderOverride> {
+        usize::try_from(instance.shader_reference_index).ok().and_then(|at| self.shader_overrides.get(at)).copied()
+    }
+
     fn read(root: &TagStruct<'_>) -> Self {
         let mut info = StructureLightingInfo {
             definitions: root.elements("generic light definitions").iter().map(generic_light_definition_read).collect(),
             instances: root.elements("generic light instances").iter().map(generic_light_instance_read).collect(),
+            shader_overrides: Vec::new(),
         };
         info.definitions.iter_mut().for_each(generic_light_definition_postprocess);
         info.instances.iter_mut().for_each(generic_light_instance_postprocess);
@@ -151,10 +185,13 @@ impl StructureLightingInfo {
 
 impl RuntimeTag for StructureLightingInfo {
     type Params = ();
-    const LAYER: u8 = layer::LEAF;
+    /// It asks for the shaders its lights name.
+    const LAYER: u8 = layer::EFFECT_PART;
 
     fn build(cx: &BuildContext<'_>, _params: &()) -> Result<Self, TagLoadError> {
-        Ok(Self::read(&cx.own()?.root()))
+        let mut info = Self::read(&cx.own()?.root());
+        info.take_light_shaders(cx);
+        Ok(info)
     }
 
     fn heap_bytes(&self) -> usize {
@@ -168,6 +205,7 @@ impl RuntimeTag for StructureLightingInfo {
         names
             + self.definitions.capacity() * size_of::<GenericLightDefinition>()
             + self.instances.capacity() * size_of::<GenericLightInstance>()
+            + self.shader_overrides.capacity() * size_of::<ScreenSpaceLightShaderOverride>()
     }
 
     fn same(&self, old: &Self) -> bool {
@@ -209,6 +247,8 @@ fn generic_light_definition_read(e: &TagStruct<'_>) -> GenericLightDefinition {
         near_attenuation_bounds: e.read_real_bounds("near attenuation bounds"),
         far_attenuation_bounds: e.read_real_bounds("far attenuation bounds"),
         aspect: e.real("aspect"),
+        clipping_planes: [("clipping planes x neg", "clipping planes x pos"), ("clipping planes y neg", "clipping planes y pos"), ("clipping planes z neg", "clipping planes z pos")]
+            .map(|(negative, positive)| RealBounds { lower: e.real(negative), upper: e.real(positive) }),
     }
 }
 
@@ -305,13 +345,13 @@ fn generic_light_instance_postprocess(i: &mut GenericLightInstance) {
     i.flags.rain_volume = i.light_volume_distance > 0.0 && i.light_volume_intensity_scalar > 0.0;
 }
 
-/// The group's load step (`0x140647090`): the shader index cleared (rebuilt
-/// for screen-space lights, whose shaders this crate does not load), `has lens
-/// flare` from the flare reference, and every spot moved back along its axis
+/// The group's load step (`0x140647090`) but for the shaders
+/// ([`StructureLightingInfo::take_light_shaders`]): the shader index cleared,
+/// `has lens flare` from the flare reference, and every spot moved back along its axis
 /// by the near attenuation's start (loop `0x1406478A0`-`0x14064790E`): the
 /// authored point is where its light begins, the cone's apex lies behind it.
 fn structure_lighting_info_group_postprocess(info: &mut StructureLightingInfo) {
-    let StructureLightingInfo { definitions, instances } = info;
+    let StructureLightingInfo { definitions, instances, .. } = info;
     for i in instances {
         i.shader_reference_index = -1;
         i.flags.has_lens_flare = i.lens_flare_reference.is_some();
@@ -324,6 +364,114 @@ fn structure_lighting_info_group_postprocess(info: &mut StructureLightingInfo) {
             i.origin.z += i.up.k * near;
         }
     }
+}
+
+// ---------------------------------------------------------------- shaders
+
+/// Shaders without a highlight a light could give: one that names such a shader
+/// has none (`0x140647090`).
+const NO_HIGHLIGHT: [RenderMethodClass; 8] = [
+    RenderMethodClass::Foliage,
+    RenderMethodClass::Decal,
+    RenderMethodClass::Water,
+    RenderMethodClass::Halogram,
+    RenderMethodClass::MuxMaterial,
+    RenderMethodClass::Terrain,
+    RenderMethodClass::FurStencil,
+    RenderMethodClass::Fur,
+];
+
+impl StructureLightingInfo {
+    /// What screen-space lights take from the shaders they name (the first loop
+    /// of `0x140647090`): a `shader` gives its surface, other groups at most
+    /// take the highlight away.
+    fn take_light_shaders(&mut self, cx: &BuildContext<'_>) {
+        // One variable for all lights: a shader that does not say it leaves the
+        // last one's.
+        let mut specular_type = 0.0;
+        for i in self.instances.iter_mut().filter(|i| i.bungie_light_type == BungieLightType::ScreenSpaceLight) {
+            let Some(reference) = &i.shader_reference else { continue };
+            let Some(class) = reference.group.and_then(|group| RenderMethodClass::from_group_tag(group.to_be_bytes())) else { continue };
+            if class == RenderMethodClass::Shader {
+                let Some(shader) = cx.noted(cx.runtime::<FinishedRenderMethod>(reference, &MethodPlace::Tag)) else { continue };
+                i.shader_reference_index = self.shader_overrides.len() as i32;
+                self.shader_overrides.push(light_shader_override(cx, &shader, &mut specular_type));
+            } else if NO_HIGHLIGHT.contains(&class) && cx.exists(reference) {
+                i.flags.screen_space_light_has_specular = false;
+            }
+        }
+    }
+}
+
+/// A light's surface from `shader`: each number by the shader's own function,
+/// else by the default of its `material_model` option (`0x140B25DB0`).
+fn light_shader_override(cx: &BuildContext<'_>, shader: &FinishedRenderMethod, specular_type: &mut f32) -> ScreenSpaceLightShaderOverride {
+    use RenderMethodParameterType::{Color, Real};
+
+    let option = material_model_option(cx, shader);
+    let own = |name: &str, kind: RenderMethodParameterType| -> Option<&RenderMethodParameter> {
+        let mut parameters = shader.method.parameters.iter();
+        parameters.find(|own| own.parameter_name == name && own.parameter_type.is_some_and(|known| known.get() == kind))
+    };
+    let declared = |name: &str| -> Option<&RenderMethodOptionParameter> { option.as_ref()?.parameters.iter().find(|declared| declared.parameter_name == name) };
+    let function = |own: &RenderMethodParameter| -> Option<TagFunction> { own.animated_parameters.first()?.function.clone() };
+    let own_value = |own: &RenderMethodParameter| function(own).map(|function| function.evaluate(0.0, 0.0));
+    let value = |name: &str, usual: f32| match own(name, Real) {
+        Some(own) => own_value(own).unwrap_or(usual),
+        None => declared(name).map_or(usual, |declared| declared.default_real_value),
+    };
+
+    let white = RealRgbColor { red: 1.0, green: 1.0, blue: 1.0 };
+    let (mut normal, mut gazing, mut steepness) = (white, white, 5.0);
+    match own("specular_color_by_angle", Color) {
+        Some(own) => {
+            if let Some(function) = function(own) {
+                let ([along, glancing], exponent) = color_by_angle(&function);
+                normal = along.map_or(normal, rgb);
+                gazing = glancing.map_or(gazing, rgb);
+                steepness = exponent;
+            }
+        }
+        None => {
+            let tint = |names: [&str; 2]| names.into_iter().find_map(declared).map_or(white, |declared| rgb(declared.default_color.0));
+            normal = tint(["specular_tint", "normal_specular_tint"]);
+            gazing = tint(["fresnel_color", "glancing_specular_tint"]);
+            steepness = declared("fresnel_curve_steepness").map_or(steepness, |declared| declared.default_real_value);
+        }
+    }
+    let mut specular_coeff = value("analytical_specular_contribution", 1.0);
+    let mut diffuse_coeff = 1.0;
+    match own("diffuse_coefficient", Real) {
+        // The game writes the shader's own over the specular one.
+        Some(own) => specular_coeff = own_value(own).unwrap_or(specular_coeff),
+        None => diffuse_coeff = declared("diffuse_coefficient").map_or(diffuse_coeff, |declared| declared.default_real_value),
+    }
+    *specular_type = own("approximate_specular_type", Real).and_then(own_value).unwrap_or(*specular_type);
+    ScreenSpaceLightShaderOverride {
+        specular_color_normal: normal,
+        specular_steepness: steepness,
+        specular_color_gazing: gazing,
+        specular_coeff,
+        diffuse_coeff,
+        // From the power the light's shader reads out of the picture (50 to 8)
+        // to the shader's own.
+        roughness_offset: specular_power(value("analytical_roughness", 1.0)) - (50.0 - *specular_type * 42.0 / 0.66),
+        albedo_blend: value("albedo_blend", 0.0),
+    }
+}
+
+/// The option that `shader` has chosen for its `material_model`.
+fn material_model_option(cx: &BuildContext<'_>, shader: &FinishedRenderMethod) -> Option<Arc<RenderMethodOption>> {
+    let definition = cx.noted(cx.runtime::<RenderMethodDefinition>(&shader.definition, &()))?;
+    let at = definition.categories.iter().position(|category| category.category_name == "material_model")?;
+    let chosen = usize::try_from(*shader.method.options.get(at)?).ok()?;
+    let option = definition.categories.get(at)?.options.get(chosen)?;
+    cx.noted(cx.runtime::<RenderMethodOption>((b"rmop", option.option_path.as_str()), &()))
+}
+
+fn rgb(argb: u32) -> RealRgbColor {
+    let [_, red, green, blue] = argb.to_be_bytes().map(|channel| f32::from(channel) / 255.0);
+    RealRgbColor { red, green, blue }
 }
 
 // ---------------------------------------------------------------- ids
@@ -520,7 +668,11 @@ pub fn uber_light(info: &StructureLightingInfo, instance: u32) -> Option<([f32; 
 
 #[cfg(test)]
 mod tests {
+    use blam_tags::game::GameId;
+    use blam_tags::{OpenTags, TagFieldData, TagFile, TagReferenceData};
+
     use super::*;
+    use crate::tag_files::{TagKit, test_kits};
 
     fn def(light_type: GenericLightType, near: Option<f32>) -> GenericLightDefinition {
         GenericLightDefinition {
@@ -617,6 +769,7 @@ mod tests {
                 GenericLightInstance { definition_index: 0, up: RealVector3d { i: 0.0, j: 0.0, k: 1.0 }, forward: RealVector3d { i: 1.0, j: 0.0, k: 0.0 }, lens_flare_reference: Some(flare.clone()), ..GenericLightInstance::default() },
                 GenericLightInstance { definition_index: 0, bungie_light_type: BungieLightType::ScreenSpaceLight, ..GenericLightInstance::default() },
             ],
+            shader_overrides: Vec::new(),
         };
         structure_lighting_info_group_postprocess(&mut info);
         let lights = lights_add_max_light_in_lighting_info(1, &info);
@@ -630,6 +783,59 @@ mod tests {
         assert_eq!(l.lens_flare_position, RealPoint3d { x: 0.0, y: 0.0, z: 0.0 });
         assert_eq!(l.color, RealRgbColor { red: 2.0, green: 1.0, blue: 0.0 });
         assert_eq!(decode_max_light_unique_id(l.unique_id), (1, 1));
+    }
+
+    /// A lighting info with a screen-space light for each of `shaders` (group
+    /// and path).
+    fn info_with_shaders(shaders: &[([u8; 4], &str)]) -> TagFile {
+        let mut tag = TagFile::new(blam_tags::test_kits::definition("haloreach_mcc/scenario_structure_lighting_info.json")).expect("a definition");
+        for (at, (group, path)) in shaders.iter().enumerate() {
+            tag.root_mut().field_path_mut("generic light instances").expect("the lights").as_block_mut().expect("a block").add_element();
+            let mut root = tag.root_mut();
+            let mut set = |path: &str, value: TagFieldData| {
+                let mut field = root.field_path_mut(path).expect("a field");
+                field.set(value).expect("a value");
+            };
+            let light = format!("generic light instances[{at}]");
+            set(&format!("{light}/bungie light type"), TagFieldData::ShortEnum { value: 3, name: None });
+            set(&format!("{light}/screen space specular"), TagFieldData::WordFlags { value: 1, names: Vec::new() });
+            let reference = TagReferenceData { group_tag_and_name: Some((u32::from_be_bytes(*group), (*path).to_owned())) };
+            set(&format!("{light}/shader reference"), TagFieldData::TagReference(reference));
+        }
+        tag
+    }
+
+    fn load(kit: &TagKit) -> Arc<StructureLightingInfo> {
+        kit.tags().runtime::<StructureLightingInfo>((b"stli", "lights"), &()).unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// A `shader_foliage` takes the highlight away and gives nothing; a shader
+    /// that is not there changes nothing.
+    #[test]
+    fn a_shader_without_a_highlight_takes_that_of_the_light() {
+        let info = info_with_shaders(&[(*b"rmfl", "leaves"), (*b"rmfl", "gone"), (*b"rmsh", "gone")]);
+        let leaves = TagFile::new(blam_tags::test_kits::definition("haloreach_mcc/shader_foliage.json")).expect("a definition");
+        let info = load(&test_kits::documents(GameId::HaloReach, vec![(b"stli", "lights", info), (b"rmfl", "leaves", leaves)]));
+        assert_eq!(info.instances.iter().map(|i| i.flags.screen_space_light_has_specular).collect::<Vec<_>>(), [false, true, true]);
+        assert!(info.instances.iter().all(|i| info.shader_of(i).is_none()));
+    }
+
+    /// The shader of the moa's statue: black along the normal, white at a
+    /// glance, exponent 5, roughness 0.2, albedo blend 1. Its diffuse
+    /// coefficient (1) lands on the specular one (0.3), as in the game.
+    #[test]
+    fn a_light_takes_the_surface_of_the_shader_it_names() {
+        let open = OpenTags::default();
+        let Some(kit) = test_kits::kit_in(GameId::HaloReach, &open) else { return };
+        let statue = r"objects\characters\ambient_life\reach_moa_statue\shaders\reach_moa_statue_skin";
+        test_kits::open_document(&kit, &open, *b"stli", "lights", info_with_shaders(&[(*b"rmsh", statue)]));
+        let info = load(&kit);
+        assert!(info.instances[0].flags.screen_space_light_has_specular);
+        let shader = info.shader_of(&info.instances[0]).expect("a shader");
+        assert_eq!((shader.specular_color_normal, shader.specular_color_gazing), (rgb(0xFF00_0000), rgb(0xFFFF_FFFF)));
+        assert_eq!((shader.specular_steepness, shader.specular_coeff, shader.diffuse_coeff, shader.albedo_blend), (5.0, 1.0, 1.0, 1.0));
+        // 0.27291 * 0.2^-1.3973 = 2.587, against the 8 of a wide highlight.
+        assert!((shader.roughness_offset + 5.413).abs() < 0.01, "{}", shader.roughness_offset);
     }
 
     #[test]

@@ -219,6 +219,10 @@ pub(crate) struct FrameStore {
     times: Vec<(StageId, u32)>,
     wanted: Wanted,
     submission: Option<RecordedFrame>,
+    /// What Halo CE leaves on its device from one frame to the next. The game
+    /// never resets it, and it shows one level a run: so it goes with the
+    /// world, and no level draws with what another one left.
+    ce_carry: CeCarryState,
 }
 
 struct RecordedFrame {
@@ -226,7 +230,7 @@ struct RecordedFrame {
     feedback: Arc<ViewFeedback>,
     world: WorldId,
     camera: PreviousView,
-    ce_carry: Option<(u64, CeCarryState)>,
+    ce_carry: Option<CeCarryState>,
 }
 
 /// What a caller wants beside the picture. A view of the app wants nothing.
@@ -270,6 +274,7 @@ impl FrameStore {
             times: Vec::new(),
             wanted: Wanted::default(),
             submission: None,
+            ce_carry: CeCarryState::default(),
         }
     }
 
@@ -328,6 +333,17 @@ impl FrameStore {
     /// Another world starts everything anew. After an edit no target counts as
     /// drawn already: a mesh or a material may be another one now, which no key
     /// of a stage names.
+    pub(crate) fn ce_carry(&self) -> CeCarryState {
+        self.ce_carry
+    }
+
+    /// Starts from what another store's frames left on Halo CE's device. The
+    /// packet's world has to be the one they were of.
+    pub(crate) fn start_from(&mut self, packet: &FramePacket, carry: CeCarryState) {
+        self.follow(packet);
+        self.ce_carry = carry;
+    }
+
     fn follow(&mut self, packet: &FramePacket) {
         let world = packet.frame.world;
         if self.world != Some(world) {
@@ -384,9 +400,7 @@ impl FrameStore {
         }
         let labels_need_depth = packet.labels.as_ref().is_some_and(|request| !request.anchors.is_empty());
         let compiled = compile(&mut self.compiled, &self.wanted, recipe, plan.reads(recipe), caps, labels_need_depth)?;
-        let ce_seed = (packet.assets.game == Some(GameId::HaloCe)).then(|| {
-            *cx.gpu.ce_carry.lock().unwrap_or_else(PoisonError::into_inner)
-        });
+        let ce_seed = (packet.assets.game == Some(GameId::HaloCe)).then_some(self.ce_carry);
         if ce_seed.is_some() && compiled.nodes.contains(&Node::Submit) {
             return Err(vec![refused("a Halo CE frame cannot submit before its carried state is complete")]);
         }
@@ -432,7 +446,7 @@ impl FrameStore {
         { stats.prepare_progress_us[0] = micros(started); }
         let ready = prepare_stages(
             &mut self.draws, &mut self.screens, &mut self.uploads, cx.caches, &prepare, &plan, &runs, &mut stats,
-            ce_seed.map(|seed| seed.state),
+            ce_seed,
         );
         #[cfg(feature = "test-support")]
         { stats.prepare_progress_us[1] = micros(started); }
@@ -524,55 +538,34 @@ impl FrameStore {
         }).collect();
         self.submission = Some(RecordedFrame {
             device: cx.gpu.id, feedback: Arc::clone(&packet.feedback), world: frame.world, camera: PreviousView::of(frame),
-            ce_carry: ce_seed.zip(ce_after).map(|(seed, after)| (seed.serial, after)),
+            ce_carry: ce_after,
         });
         stats.record_us = micros(started);
         Ok((FrameState::Whole, stats))
     }
 
-    /// Finish and submit the whole frame. A validation failure or a CE frame
-    /// prepared before another view updated the bank does not publish state.
+    /// Finish and submit the whole frame. One that fails publishes no state.
     pub(crate) fn submit(
         &mut self, gpu: &Gpu, pool: &LoadPool, encoders: Vec<wgpu::CommandEncoder>,
-    ) -> Result<bool, CreateError> {
+    ) -> Result<(), CreateError> {
         let Some(frame) = self.submission.take() else {
             return Err(CreateError::Invalid("no whole frame was recorded".to_owned()));
         };
         let sent = if frame.device == gpu.id {
-            self.submit_recorded(gpu, pool, encoders, frame.ce_carry)
+            submit_recorded(gpu, pool, encoders)
         } else {
             Err(CreateError::Invalid("the frame was recorded on another device".to_owned()))
         };
-        if matches!(sent, Ok(true)) {
+        if sent.is_ok() {
+            if let Some(after) = frame.ce_carry {
+                self.ce_carry = after;
+            }
             frame.feedback.write(|report| report.completed = Some((frame.world, frame.camera)));
         } else {
             self.kept.forget_content();
             self.targets.clear();
         }
         sent
-    }
-
-    fn submit_recorded(
-        &self, gpu: &Gpu, pool: &LoadPool, encoders: Vec<wgpu::CommandEncoder>, ce_carry: Option<(u64, CeCarryState)>,
-    ) -> Result<bool, CreateError> {
-        let (buffers, errors) = catch_unwind(AssertUnwindSafe(|| crate::render::render_record::finish(gpu, pool, encoders)))
-            .map_err(|panic| CreateError::Invalid(panic_detail(&*panic).to_string()))?;
-        if !errors.is_empty() {
-            return Err(CreateError::Invalid(errors.join("; ")));
-        }
-        // Check submission itself as well as encoder finish. The previous
-        // frame and the bank are published only after these scopes succeed.
-        let send = || {
-            create(gpu, || catch_unwind(AssertUnwindSafe(|| gpu.queue.submit(buffers))))?
-                .map(|_| ())
-                .map_err(|panic| CreateError::Invalid(panic_detail(&*panic).to_string()))
-        };
-        if let Some((serial, after)) = ce_carry {
-            let mut held = gpu.ce_carry.lock().unwrap_or_else(PoisonError::into_inner);
-            held.submit(serial, after, send)
-        } else {
-            send().map(|()| true)
-        }
     }
 
     fn follow_times(&mut self, gpu: &Gpu) {
@@ -605,6 +598,19 @@ impl FrameStore {
         }
         whole
     }
+}
+
+fn submit_recorded(gpu: &Gpu, pool: &LoadPool, encoders: Vec<wgpu::CommandEncoder>) -> Result<(), CreateError> {
+    let (buffers, errors) = catch_unwind(AssertUnwindSafe(|| crate::render::render_record::finish(gpu, pool, encoders)))
+        .map_err(|panic| CreateError::Invalid(panic_detail(&*panic).to_string()))?;
+    if !errors.is_empty() {
+        return Err(CreateError::Invalid(errors.join("; ")));
+    }
+    // Check submission itself as well as encoder finish. The previous frame
+    // and the carried state are published only after these scopes succeed.
+    create(gpu, || catch_unwind(AssertUnwindSafe(|| gpu.queue.submit(buffers))))?
+        .map(|_| ())
+        .map_err(|panic| CreateError::Invalid(panic_detail(&*panic).to_string()))
 }
 
 const PREVIOUS: TargetRef = TargetRef::Frame(TargetId::PreviousPicture);
@@ -690,6 +696,7 @@ fn shape_of(frame: &FrameDesc) -> Vec<u8> {
             clear,
             view,
             scissor,
+            corners: _,
             blend_constant: _,
             stencil_reference: _,
             depth_read_only,
@@ -705,7 +712,8 @@ fn shape_of(frame: &FrameDesc) -> Vec<u8> {
             StageKind::Draw(draw) => draw.copy_before.hash(&mut out),
             StageKind::Copy { from, to } => (from, to).hash(&mut out),
             StageKind::FullScreen(_) => state.hash(&mut out),
-            StageKind::Clear | StageKind::Hook(_) => {}
+            StageKind::Hook(hook) => hook.runs_unread().hash(&mut out),
+            StageKind::Clear => {}
         }
     }
     out.0
@@ -927,7 +935,7 @@ impl WarmWork {
         let targets = compiled.targets.iter().map(pixel).collect::<Result<Vec<_>, _>>().ok()?;
         for stage in stages {
             if let StageKind::Hook(hook) = &stage.kind {
-                hook.warm(cx.gpu, caps.depth);
+                hook.warm(cx.gpu, &caps);
             }
         }
         // Also stages the graph left out: of several variants that write one
@@ -989,7 +997,7 @@ fn opening_images(packet: &FramePacket) -> HashMap<crate::cache::texture_cache::
     if let Some(visibility) = &packet.assets.visibility {
         let mut wider = packet.frame.view;
         wider.projection[0][0] *= 0.5;
-        visibility.extend_active_clusters(&wider, &mut reached);
+        visibility.extend_walked_clusters(&wider, &mut reached);
     }
     let mut seen = HashSet::new();
     let clusters = reached.into_iter().filter(|cluster| seen.insert(*cluster));
@@ -1276,12 +1284,7 @@ fn draw_still(
         let mut stats = match drawn {
             Ok((FrameState::Whole, mut stats)) => {
                 match store.submit(gpu, &pool, encoders) {
-                    Ok(true) => {}
-                    Ok(false) if moved.elapsed() < STUCK => continue,
-                    Ok(false) => {
-                        stats.error("the Halo CE device state changed before every submission".to_owned());
-                        return (stats, None);
-                    }
+                    Ok(()) => {}
                     Err(error) => {
                         stats.error(error.to_string());
                         return (stats, None);

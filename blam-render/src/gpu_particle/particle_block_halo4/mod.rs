@@ -16,7 +16,7 @@ const MOST_MESH_VARIANTS: usize = 15;
 /// `mesh_vertices`, `vsMeshVariantList`, and the compression that turns
 /// its unsigned-normalized words back into tag space.
 #[derive(Debug)]
-struct H4ParticleModel {
+pub(crate) struct H4ParticleModel {
     /// Five words a vertex: position as ushort4n (w unused), texcoord as
     /// ushort2n, normal as half4 (w 0).
     pub vertices: Vec<[u32; 5]>,

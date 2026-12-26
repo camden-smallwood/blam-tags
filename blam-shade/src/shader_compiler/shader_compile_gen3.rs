@@ -4,11 +4,12 @@
 //! options each stage reads, its defines, its file and its function; for a
 //! render method and for the engine's own shaders.
 
+use super::material_shader_halo4::effect_stage;
 use super::shader_compiler_gen3::entry_functions;
 use super::shader_define_gen3::{CompiledDefinition, base_defines, option_defines};
 use super::{PassRecipe, SCREEN_VERTEX, SCREEN_VERTEX_ENTRY, StageEntry, StageRecipe, StageText, TARGET_VERTEX};
 use crate::hlsl::emit::{ScreenCoordinates, Stage};
-use crate::shader_library::engine_shaders::{self, EngineShaderId, EngineVertex};
+use crate::shader_library::engine_shaders::{self, ComputeShader, EngineShaderId, EngineVertex};
 use crate::shader_library::{Gen3Dialect, ShaderFaultKind, VertexType};
 
 /// Reach and Halo 4 pack a decorator's place in its block into one `uint`.
@@ -47,7 +48,7 @@ pub fn stage_options(
             },
         ),
         Stage::Pixel if rules.shared_pixel => (rules.pixel_category, usize::MAX),
-        Stage::Pixel => return own(),
+        Stage::Pixel | Stage::Compute => return own(),
     };
     let default = (!definition.automatic_macros).then_some(0);
     let mut chosen = vec![default; definition.categories.len()];
@@ -90,7 +91,7 @@ pub(crate) fn method_recipe(definition: &CompiledDefinition, method: &Method<'_>
             defines.push(("maybe_calc_albedo".to_owned(), "1".to_owned()));
         }
         defines.extend(option_defines(definition, &stage_options(definition, &options, entry, stage)));
-        StageRecipe { text: StageText::Include(definition.source_file.clone()), defines, entry: StageEntry::Function(function), integer_inputs: &[] }
+        StageRecipe { text: StageText::Include(definition.source_file.clone()), defines, entry: StageEntry::Function(function), integer_inputs: &[], instance_vertices: vertex.instance_vertices() }
     };
     let vertex = match method.vertex {
         VertexType::Screen => own_triangle(SCREEN_VERTEX),
@@ -125,7 +126,7 @@ fn method_rows(dialect: Gen3Dialect, family: &str) -> ScreenCoordinates<'static>
 
 /// One of our own triangles over the target.
 pub(crate) fn own_triangle(text: &'static str) -> StageRecipe {
-    StageRecipe { text: StageText::Own(text), defines: Vec::new(), entry: StageEntry::Function(SCREEN_VERTEX_ENTRY.to_owned()), integer_inputs: &[] }
+    StageRecipe { text: StageText::Own(text), defines: Vec::new(), entry: StageEntry::Function(SCREEN_VERTEX_ENTRY.to_owned()), integer_inputs: &[], instance_vertices: None }
 }
 
 /// A shader of the engine: its own file with the base defines, no options.
@@ -142,7 +143,7 @@ pub(crate) fn engine_recipe(shader: EngineShaderId, case: u16) -> PassRecipe {
             defines.push(("entry_point".to_owned(), entry_point.to_owned()));
         }
         defines.extend(extra.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())));
-        StageRecipe { text: main.clone(), defines, entry: StageEntry::Function(function.to_owned()), integer_inputs: &[] }
+        StageRecipe { text: main.clone(), defines, entry: StageEntry::Function(function.to_owned()), integer_inputs: &[], instance_vertices: None }
     };
     let (vertex, vertex_type) = match row.vertex {
         EngineVertex::Screen => (own_triangle(TARGET_VERTEX), VertexType::Screen),
@@ -165,6 +166,31 @@ pub(crate) fn engine_recipe(shader: EngineShaderId, case: u16) -> PassRecipe {
         screen: shader.screen(case),
         turned_dfdy: shader.is_upside_down(case),
         loaded: row.loaded,
+    }
+}
+
+/// A compute shader of the engine: its own file with the base defines, or
+/// Halo 4's effect in the `material_shader` at `path`. The one stage stands in
+/// the place of both.
+pub(crate) fn compute_recipe(shader: &ComputeShader, path: &str) -> PassRecipe {
+    let stage = match shader.dialect {
+        Gen3Dialect::Halo3 | Gen3Dialect::Reach => StageRecipe {
+            text: StageText::Include(format!("{}.hlsl", shader.file)),
+            defines: base_defines(shader.dialect, shader.vertex, Stage::Compute),
+            entry: StageEntry::Function(shader.entry.to_owned()),
+            integer_inputs: &[],
+            instance_vertices: None,
+        },
+        Gen3Dialect::Halo4 => effect_stage(path, StageEntry::Compute { technique: shader.entry.to_owned() }, &[]),
+    };
+    PassRecipe {
+        dialect: shader.dialect,
+        vertex: stage.clone(),
+        pixel: stage,
+        lod_bias: false,
+        screen: ScreenCoordinates::Native,
+        turned_dfdy: false,
+        loaded: &[],
     }
 }
 

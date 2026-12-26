@@ -88,6 +88,7 @@ fn read_permutation(element: &TagStruct<'_>) -> Permutation {
         name: element.string_id("name").to_owned(),
         shader: element.index("shader"),
         align_to_normal: element.has_flag("flags", "align to normal"),
+        upright: element.has_flag("flags", "upright"),
         index: usize::try_from(element.int("index")).unwrap_or(0),
         distribution_weight: element.int("distribution weight").max(0) as f32,
         scale: finished_scale(element.bounds("scale")),

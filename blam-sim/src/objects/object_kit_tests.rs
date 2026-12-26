@@ -386,7 +386,7 @@ mod tests {
         let clips = ObjectClips::new(&tags);
         let rest = |position: f32, reversed: bool| {
             let mut objects = (*door).clone();
-            objects.objects[0].device = Some(DeviceRest { position, power: 1.0, reversed });
+            objects.objects[0].device = Some(DeviceRest { position, power: 1.0, reversed, machine: None });
             ObjectStates::new(Arc::new(objects), &clips).row(ObjectIndex(0)).pose.clone().expect("a pose")
         };
         let (closed, open) = (rest(0.0, false), rest(1.0, false));
@@ -1211,5 +1211,22 @@ mod tests {
             .map(|((field, option), first)| format!("{field} / {option} (first in {first})"))
             .collect();
         assert!(stale.is_empty(), "flag names no loaded object's field lists:\n{}", stale.join("\n"));
+    }
+
+    /// With `BLAM_TEST_H4EK`: what draws a face is made ahead for the meshes
+    /// that an animation of the object can move, and those hold every mesh that
+    /// a clip does move.
+    #[test]
+    fn an_object_knows_which_of_its_faces_can_move() {
+        let Some(kit) = kit(GameId::Halo4) else { return };
+        let tags = kit.tags();
+        let path = r"objects\characters\storm_lasky\storm_lasky";
+        let chain = ObjectClips::new(&tags).chain(&definition(&tags, *b"bipd", path)).expect("its animations");
+        let faces = chain.facial_meshes().expect("a face that moves");
+        assert_eq!(faces.render, tags.key((b"mode", path)).expect("a key"));
+        assert!(faces.meshes.is_sorted() && !faces.meshes.is_empty());
+        assert!(faces.meshes.iter().all(|&mesh| faces.contains(mesh)) && !faces.contains(usize::MAX));
+        let clip = chain.find("vin:m40:sync:palmer_and_lasky_las").expect("the clip of the pictures");
+        assert!(chain.facial_clip(clip).is_some(), "it moves the face");
     }
 }

@@ -143,12 +143,12 @@ pub fn refresh_materials(cx: &MaterialBuild<'_>, world: &LevelAssets, read: &Tag
     refresh
 }
 
-/// The flag `calculate Z camera`, which only a shader of Halo 3 or ODST can
-/// ask the scope's stage with.
+/// The flag `calculate Z camera`, which only a shader of Halo 3, ODST or
+/// Reach can ask the scope's stage with.
 fn wants_scope_camera(game: GameId, shader: &SurfaceShader) -> bool {
     let has_scope_stage = match game {
-        GameId::Halo3 | GameId::Halo3Odst => true,
-        GameId::HaloCe | GameId::Halo2 | GameId::Halo2Amp | GameId::HaloReach | GameId::Halo4 | GameId::CampaignEvolved | GameId::Halo5 => false,
+        GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach => true,
+        GameId::HaloCe | GameId::Halo2 | GameId::Halo2Amp | GameId::Halo4 | GameId::CampaignEvolved | GameId::Halo5 => false,
     };
     match shader {
         SurfaceShader::Method(form) => has_scope_stage && form.method.flags.contains(GlobalRenderMethodFlags::CalculateZCamera),

@@ -581,7 +581,7 @@ impl Recipe<'_> {
             self.check_copy(s, from, to);
         }
         for &(from, to) in &copies {
-            self.check_copy(s, from, to);
+            self.check_copy_before(s, from, to);
         }
     }
 
@@ -642,6 +642,16 @@ impl Recipe<'_> {
         let formats = a.format == b.format || (a.format.has_depth_aspect() && b.format.has_depth_aspect());
         if from == to || a.size != b.size || !formats || a.mip_levels != 1 || b.mip_levels != 1 {
             self.error(Some(s), Some(to), "a copy between targets that differ in size or format, or are one");
+        }
+    }
+
+    /// A copy before a draw may also go to a target of another size, filtered
+    /// (`ScreenStages::copy_color_scaled`).
+    fn check_copy_before(&mut self, s: usize, from: TargetRef, to: TargetRef) {
+        let (Some(a), Some(b)) = (self.number(from), self.number(to)) else { return };
+        let (a, b) = (&self.targets[a], &self.targets[b]);
+        if from == to || a.format != b.format || a.format.is_depth_stencil_format() || a.mip_levels != 1 || b.mip_levels != 1 {
+            self.error(Some(s), Some(to), "a copy between targets that differ in format, or are one");
         }
     }
 
@@ -761,14 +771,15 @@ fn lives(recipe: &Recipe<'_>, stages: &[StageUses], outputs: Targets) -> Vec<Lif
     let (mut live, mut bound) = (outputs, outputs);
     let mut lives: Vec<Life> = stages
         .iter()
+        .zip(&recipe.frame.stages)
         .rev()
-        .map(|stage| {
+        .map(|(stage, desc)| {
             let writes = stage.writes();
             let runs = match stage.role {
                 Role::Rest => false,
                 Role::Clears | Role::Draws | Role::Copies => writes & live != 0,
                 // Without a target it is there for what it does elsewhere.
-                Role::Hook => writes == 0 || writes & live != 0,
+                Role::Hook => writes == 0 || writes & live != 0 || matches!(&desc.kind, StageKind::Hook(hook) if hook.runs_unread()),
             };
             let life = Life { runs, live, bound };
             if runs {
@@ -1833,6 +1844,27 @@ mod tests {
     }
 
     #[test]
+    fn a_hook_that_is_waited_for_runs_without_a_reader() {
+        #[derive(Debug)]
+        struct Awaited;
+        impl FrameHook for Awaited {
+            fn runs_unread(&self) -> bool {
+                true
+            }
+            fn record(&self, _: &mut HookContext<'_>) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let compiled = compile(&frame(vec![whole(TargetId::Behind)], vec![
+            cleared(draw(&[TargetRef::Ldr], None)),
+            into(StageDesc::hook(StageId::FlareCount, Arc::new(Awaited)), &[BEHIND], None),
+        ]));
+        // Its target is cleared for it, as for one with a reader.
+        assert!(matches!(compiled.nodes[1..], [Node::Pass(_), Node::Hook { stage: 1 }]), "{:?}", compiled.nodes);
+        assert!(row(&compiled, BEHIND).is_some(), "it has its target");
+    }
+
+    #[test]
     fn an_encoder_may_end_between_passes_only() {
         let stages: Vec<_> = (0..20).map(|_| draw(&[TargetRef::Ldr], None)).collect();
         let compiled = compile(&frame(Vec::new(), stages));
@@ -1877,6 +1909,21 @@ mod tests {
         assert_eq!(
             faults(&frame(vec![whole(TargetId::Behind)], vec![picture(), copied]), &none),
             [(Some(BEHIND), "a copy between targets that differ in size or format, or are one")],
+        );
+        // Before a draw the picture may be copied into another size, not into
+        // another format.
+        let before = |to: TargetDesc| {
+            let mut water = draw(&[TargetRef::Ldr], depth);
+            let StageKind::Draw(stage) = &mut water.kind else { panic!("a draw") };
+            stage.copy_before.push(CopyBefore { from: TargetRef::Ldr, to: TargetRef::Frame(to.id), when: CopyWhen::Once });
+            frame(vec![to], vec![picture(), water])
+        };
+        let wanted = PlannedReads { copy_masks: vec![0, 1], ..PlannedReads::default() };
+        let scaled = compile_as(&before(TargetDesc::sized(TargetId::Behind, LDR_FORMAT, [1024, 512])), &wanted, &caps());
+        assert_eq!(row(&scaled, BEHIND).map(|target| target.size), Some([1024, 512]));
+        assert_eq!(
+            faults(&before(TargetDesc::sized(TargetId::Behind, wgpu::TextureFormat::Rgba16Float, [1024, 512])), &wanted),
+            [(Some(BEHIND), "a copy between targets that differ in format, or are one")],
         );
         let undeclared = frame(vec![whole(TargetId::Behind)], vec![picture(), cleared(draw(&[BEHIND], None)), draw(&[TargetRef::Ldr], depth)]);
         assert_eq!(faults(&undeclared, &reads(2, &[BEHIND])), [(Some(BEHIND), "a material samples a target the stage does not declare")]);

@@ -4,23 +4,31 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+use blam_shade::dxbc::{Library, Role};
+use blam_shade::shader_library::ShaderSources;
 use blam_sim::render::render_lightmap_shadows_halo2::{
     HALO2_SHADOW_DARKENING, HALO2_SHADOW_TARGET_SIDE, Halo2LightmapShadow, halo2_shadow_blur_kernel,
 };
 
-use crate::rasterizer::rasterizer_states::{CompareKey, CullKey, PassState};
+use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
+use crate::rasterizer::rasterizer_states::{BlendKey, CompareKey, CullKey, PassState};
 use crate::render::render_instance::DrawableTags;
 use crate::render::render_mesh::{MeshPart, PartKind};
 use crate::render::render_stages::{ClearValues, PassFilter, Select, StageDesc, StageView, TargetDesc, TargetRef, TargetSet};
 use crate::render::render_visibility::VisibleSet;
 
-use blam_sim::objects::object_definitions::ShadowKind;
+use blam_sim::objects::object_definitions::{ObjectShadow, ShadowKind};
 use blam_sim::objects::object_distances::ObjectDistances;
+use blam_sim::objects::object_placement::ObjectType;
 use blam_sim::objects::object_states::ObjectLight;
+use blam_sim::objects::placed_state::Life;
 use blam_sim::render::render_layers_dx9::Dx9Layer;
 use blam_sim::render::render_light_suppression_halo2::Halo2SuppressionCandidate;
 use blam_sim::render::render_lightmap_shadows::{ShadowBox, shadow_radii};
 use blam_sim::render::render_lightmap_shadows_halo2::{halo2_lightmap_shadow_alpha, object_shadow_fade};
+use blam_sim::render::render_view::View;
+use blam_sim::render_methods::shader_files::TagShaderFiles;
+use blam_sim::scenario::scenario_constants::BspMask;
 use blam_tags::game::GameId;
 use blam_tags::math::real_math::{BoundingSphere, distance, dot, length, plus_scaled, scaled, unit_above};
 
@@ -28,21 +36,60 @@ use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
 use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_frame_slots::Halo2Slot;
 use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList, StepContext, ViewContext};
-use crate::render::render_receivers::{ReceiverKinds, ReceiverQuery, draw_again};
+use crate::render::render_receivers::{ReceiverKinds, ReceiverQuery, draw_again_where};
 use crate::render::render_scene_patch::EditReport;
 use crate::render::render_scene_sink::SceneSink;
-use crate::render::render_shadow_pass::{CasterRules, CasterSet, CasterShape, ShadowDraw, ShadowGenerate, ShadowKeys, ShadowMode, ShadowPass};
+use crate::render::render_layer_filter::Layer;
+use crate::render::render_lightmap_shadows_dx9::{C1, C2, VERTEX_REGISTERS, solid_caster, with_registers};
+use crate::render::render_shadow_pass::{CasterMap, CasterRules, CasterSet, CasterShape, SHADOW_GENERATE, ShadowDraw, ShadowGenerate, ShadowMode, map_key};
 use crate::render::render_stages::{DrawOverrides, DrawStage, OverrideValue, Read};
-use crate::render::screen_postprocess::ScreenPass;
+use crate::render::screen_postprocess_halo2::{BlobQuad, BlobRecipe, BlobRows, BlobVertex, H2BlobMaterial, ScreenVertex, into_color, screen_state, screen_vertex};
 use crate::render::shadow_rules::ShadowRules;
 use crate::render::views::game_views::{Halo2Game, Halo2View, Halo2ViewState};
+use crate::render::views::render_player_view_halo2::camera_alone_sees;
 use crate::render_methods::dx9_material::layer_entry;
-use crate::render_methods::render_method_submit::MaterialEntry;
+use crate::render_methods::render_method_submit::{DrawContext, EntryName, MaterialEntry, MaterialPasses, MaterialTexture};
 
 const CLASSIC_MAP: TargetRef = TargetRef::Frame(TargetId::ShadowMap);
 const CLASSIC_BLURRED: TargetRef = TargetRef::Frame(TargetId::ShadowMapBlur);
 const CLASSIC_SCRATCH: TargetRef = TargetRef::Frame(TargetId::Spare0);
 const CLASSIC_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+/// The map blurred twice: `rasterizer_blur_target` (M `0x938F30`), the kernel
+/// for each pass.
+struct Blur {
+    id: StageId,
+    entry: EntryName,
+    from: TargetRef,
+    to: TargetRef,
+}
+
+const BLURS: [Blur; 2] = [
+    Blur { id: StageId::ShadowBlurAcross, entry: EntryName("h2 shadow blur across"), from: CLASSIC_MAP, to: CLASSIC_SCRATCH },
+    Blur { id: StageId::ShadowBlurDown, entry: EntryName("h2 shadow blur down"), from: CLASSIC_SCRATCH, to: CLASSIC_BLURRED },
+];
+
+/// The blur with the kit's shader, a material for each pass.
+fn blur_materials(library: &Library, sources: &dyn ShaderSources) -> Result<Vec<Arc<dyn MaterialPasses>>, String> {
+    let vertex = screen_vertex(sources, 1)?;
+    let mut passes: Vec<Arc<dyn MaterialPasses>> = Vec::new();
+    for (pass, Blur { entry, from, .. }) in BLURS.into_iter().enumerate() {
+        let recipe = BlobRecipe {
+            entry,
+            vertex: BlobVertex::Screen(&vertex),
+            state: screen_state(BlendKey::NONE, wgpu::CompareFunction::Always),
+            blend_constant: None,
+            texture: &|_| MaterialTexture::frame(from, SamplerState::LINEAR_CLAMP),
+            constants: &["filter_kernel"],
+            values: Arc::new(move |_: &DrawContext<'_>, out: &mut BlobRows<'_>| {
+                out.constant(0, halo2_shadow_blur_kernel(pass, HALO2_SHADOW_TARGET_SIDE).as_flattened());
+                out.screen(&ScreenVertex::default());
+            }),
+        };
+        passes.push(H2BlobMaterial::new(library, Role::BloomBlur4, recipe)?);
+    }
+    Ok(passes)
+}
 
 struct Halo2CasterRules;
 
@@ -58,7 +105,7 @@ impl CasterRules for Halo2CasterRules {
         // (`ShadowEntries`).
         let mut cutout = super::render_lightmap_shadows_dx9::generates_by_level(material.passes.as_ref());
         material.passes.passes(&mut |entry, _, pass| {
-            cutout |= entry == crate::render::render_shadow_pass::SHADOW_GENERATE && pass.fragment.is_some();
+            cutout |= entry == SHADOW_GENERATE && pass.fragment.is_some();
         });
         Some(if cutout { CasterShape::Cutout } else { CasterShape::Solid })
     }
@@ -68,30 +115,37 @@ impl CasterRules for Halo2CasterRules {
 /// lights, but their receiver blend and blur belong to the lightmap pass.
 pub struct Halo2Shadows {
     casters: CasterSet,
-    blur: ScreenPass,
+    /// `None`: the kit does not have the blur's shaders, and an object casts no
+    /// shadow.
+    blur: Option<BlobQuad>,
+    /// The BSPs with lightmaps.
+    lightmapped: BspMask,
 }
 
 impl Halo2Shadows {
     pub fn load(cx: &LoadCx<'_>, sink: &mut SceneSink) -> Result<Option<Self>, LoadError> {
-        if cx.level.is_none() {
+        let Some(level) = cx.level else {
             super::render_lightmap_shadows_dx9::install(cx, sink);
             return Ok(None);
-        }
-        let casters = CasterSet::load(cx, sink, &Halo2CasterRules, true);
+        };
+        let lightmapped = level.assembly.halo2().map_or(BspMask::EMPTY, |assembly| {
+            assembly.bsps.iter().filter(|bsp| bsp.lightmaps_available).fold(BspMask::EMPTY, |mask, bsp| mask.with(bsp.index))
+        });
+        let build = cx.materials()?;
+        // Every caster is drawn with the kit's `shadow_generate`: a solid part
+        // by the pass its mesh shares, one whose level of detail decides by
+        // its own material's (`ShadowEntries`).
+        let casters = CasterSet::load_with_solids(cx, sink, &Halo2CasterRules, true, |desc| solid_caster(build, desc));
         super::render_lightmap_shadows_dx9::install(cx, sink);
-        let blur = ScreenPass::new("h2 object shadow blur", 1, 4, r"
-@fragment
-fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
-    let uv = frag.xy / vec2<f32>(textureDimensions(input0));
-    var color = vec4<f32>(0.0);
-    for (var i = 0u; i < 4u; i++) {
-        color += rows[i].z * bilinear(input0, uv + rows[i].xy);
-    }
-    return color;
-}
-");
-        cx.sink.stage(blur.stage());
-        Ok(Some(Self { casters, blur }))
+        // Without the library the user was told what is missing.
+        let blur = H2BlobMaterial::library(cx).and_then(|library| match blur_materials(&library, &*TagShaderFiles::new(cx.tags)) {
+            Ok(passes) => Some(BlobQuad::new(sink, Layer::Post, passes)),
+            Err(why) => {
+                cx.note(format!("Halo 2's object shadows are left out: {why}"));
+                None
+            }
+        });
+        Ok(Some(Self { casters, blur, lightmapped }))
     }
 
     fn candidates(&self, cx: &ViewContext<'_>) -> Vec<(Halo2SuppressionCandidate, ShadowDraw)> {
@@ -104,7 +158,9 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             let state = states.row(object);
             let Some(definition) = objects.definition_of(object) else { continue };
             if !state.shown || !row.casts_shadow || row.parent.is_some()
-                || definition.shadow.kind(row.kind, false, state.placed.life, GameId::Halo2) != ShadowKind::Map
+                || !casts_map(row.kind, &definition.shadow, state.placed.life)
+                || !shadows_available(self.lightmapped, row.bsps)
+                || camera_alone_sees(cx.input, states, object)
             {
                 continue;
             }
@@ -156,15 +212,36 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         found
     }
 
-    fn blur(&self, side: u32, key: Option<u64>) -> Vec<StageDesc> {
-        let pairs = [(StageId::ShadowBlurAcross, CLASSIC_MAP, CLASSIC_SCRATCH), (StageId::ShadowBlurDown, CLASSIC_SCRATCH, CLASSIC_BLURRED)];
-        pairs.into_iter().enumerate().map(|(pass, (stage, source, target))| {
-            let kernel = halo2_shadow_blur_kernel(pass, side);
-            let mut stage = self.blur.draw(stage, &[source], target, &kernel);
-            stage.keep = key;
-            stage
-        }).collect()
-    }
+}
+
+/// Whether an object at the root of its family has a map. A creature never has
+/// one: `0x814F50` gives it the blob of `0x816980`, a debug polygon whose
+/// shaders are in Sapien's executable, not in the kit. No shipped creature
+/// shows it: each has the default shadow mode, which casts none, or `does not
+/// cast shadow`.
+fn casts_map(kind: ObjectType, shadow: &ObjectShadow, life: Life) -> bool {
+    kind != ObjectType::Creature && shadow.kind(kind, false, life, GameId::Halo2) == ShadowKind::Map
+}
+
+/// Whether an object of `bsps` (none: of any) has a shadow: `0x815BE0` draws
+/// them only while the lightmaps of the current BSP are available (`0xA86CB0`).
+/// The game draws only what is in that BSP, so here an object's own BSPs are the
+/// current ones.
+fn shadows_available(lightmapped: BspMask, bsps: BspMask) -> bool {
+    if bsps.is_empty() { !lightmapped.is_empty() } else { lightmapped.iter().any(|bsp| bsps.contains(bsp)) }
+}
+
+/// The two blurs, kept under `key`.
+fn blur(quad: &BlobQuad, key: Option<u64>) -> impl Iterator<Item = StageDesc> + '_ {
+    let view = View { size: [HALO2_SHADOW_TARGET_SIDE; 2], ..View::default() };
+    BLURS.into_iter().map(move |Blur { id, entry, from, to }| StageDesc { keep: key, ..quad.stage(id, entry, &view, into_color(to), &[from]) })
+}
+
+/// The light a draw's map is seen from.
+fn light_of(draw: &ShadowDraw) -> Option<Halo2LightmapShadow> {
+    let ShadowBox { center, forward, extents: [depth, across, _], .. } = draw.bounds;
+    let radius = depth - 0.5 * forward[0].abs().max(forward[1].abs());
+    Halo2LightmapShadow::new(plus_scaled(center, forward, -depth), radius, across, forward)
 }
 
 pub(super) fn caster_source(caster: &crate::render::render_instance::Instance, slot: u32) -> u32 {
@@ -193,33 +270,31 @@ pub(super) fn projected_key(cx: &FrameContext<'_>, draw: &ShadowDraw) -> u64 {
     key.finish()
 }
 
-fn apply_projected(cx: &FrameContext<'_>, draw: &ShadowDraw) -> StageDesc {
+fn apply_projected(cx: &FrameContext<'_>, draw: &ShadowDraw, light: &Halo2LightmapShadow) -> StageDesc {
     let bounds = draw.bounds;
     let [depth, across, height] = bounds.extents;
     let planes = [bounds.forward, bounds.left, bounds.up].into_iter().zip(bounds.extents)
         .flat_map(|(axis, extent)| [axis, scaled(axis, -1.0)].map(|axis| {
             [axis[0], axis[1], axis[2], dot(axis, bounds.center) + extent]
         })).collect::<Vec<_>>();
-    let mut again = draw_again(&ReceiverQuery {
+    let query = ReceiverQuery {
         world: cx.world,
         visible: Some(cx.visible),
         sphere: BoundingSphere { center: bounds.center, radius: length([depth, across, height]) },
         planes: planes.as_slice().try_into().ok(),
         want: ReceiverKinds { structure: true, instances: true, objects: true, transparents: false },
-    });
-    // Implementation 4 is non-self-shadowing.
-    again.instances.retain(|&(slot, _)| {
-        let Some(owner) = cx.world.instance(slot).object else { return true };
+    };
+    let again = draw_again_where(&query, |_, instance, _| {
+        let Some(owner) = instance.object else { return true };
+        // Implementation 4 is non-self-shadowing.
         cx.world.objects.objects().get(owner).is_none_or(|owner| Some(owner.root) != draw.object)
+            && !camera_alone_sees(cx.input, cx.world.objects, owner)
     });
-    let forward = bounds.forward;
-    let center = plus_scaled(bounds.center, forward, -depth);
-    let radius = depth - 0.5 * forward[0].abs().max(forward[1].abs());
-    let rows = Halo2LightmapShadow::new(center, radius, across, forward).map_or([[0.0; 4]; 8], |light| light.constants().rows());
     let overrides = DrawOverrides {
         values: vec![
-            (None, "u_shadow", OverrideValue::Rows(rows.into())),
-            (None, "shadow_fade", OverrideValue::Vec4([draw.alpha * HALO2_SHADOW_DARKENING, 0.0, 0.0, 0.0])),
+            (None, VERTEX_REGISTERS, OverrideValue::Rows(light.constants().registers().into())),
+            (None, C1, OverrideValue::Vec4([0.0, 0.0, 0.0, draw.alpha])),
+            (None, C2, OverrideValue::Vec4([0.0, 0.0, 0.0, HALO2_SHADOW_DARKENING])),
         ],
         ..DrawOverrides::default()
     };
@@ -264,22 +339,29 @@ impl FrameFeature<Halo2Game> for Halo2Shadows {
     }
 
     fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo2Game>) {
-        let Some(view) = cx.game.halo2() else { return };
-        let pass = ShadowPass {
-            map: TargetId::ShadowMap,
-            format: CLASSIC_FORMAT,
-            generate: ShadowGenerate {
-                entry: crate::render::render_shadow_pass::SHADOW_GENERATE,
-                state: Some(generate_state()),
-                clear: ClearValues { color: Some([1.0; 4]), ..ClearValues::default() },
-            },
-            blur: &|draw| self.blur(draw.side, Some(projected_key(cx, draw))),
-            apply: &|draw| apply_projected(cx, draw),
+        let (Some(view), Some(quad)) = (cx.game.halo2(), &self.blur) else { return };
+        let generate = ShadowGenerate {
+            entry: SHADOW_GENERATE,
+            state: Some(generate_state()),
+            clear: ClearValues { color: Some([1.0; 4]), ..ClearValues::default() },
         };
-        crate::render::render_shadow_pass::shadow_stages(cx, &pass, &view.shadows.draws, &ShadowKeys::default(), Halo2Slot::Shadows, out);
+        for draw in view.shadows.draws.iter().filter(|draw| !draw.casters.is_empty()) {
+            let Some(light) = light_of(draw) else { continue };
+            let map = CasterMap {
+                id: StageId::ShadowMap, map: TargetId::ShadowMap, format: CLASSIC_FORMAT, generate: &generate, view: draw.view, side: draw.side,
+                casters: &draw.casters,
+            };
+            let map = map.stage(cx, map_key(cx.world, &draw.view, draw.side, draw.mode, &draw.casters));
+            out.push(Halo2Slot::Shadows, with_registers(map, light.constants().generation_registers()));
+            for stage in blur(quad, Some(projected_key(cx, draw))) {
+                out.push(Halo2Slot::Shadows, stage);
+            }
+            out.push(Halo2Slot::Shadows, apply_projected(cx, draw, &light));
+        }
     }
 
     fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo2Game>) {
+        let Some(quad) = &self.blur else { return };
         // The opening camera may have no projected shadows, or only casters
         // without a baked lighting stream. Warm every caster layout in the
         // all-clusters recipe, independently of the live shadow budget.
@@ -290,13 +372,13 @@ impl FrameFeature<Halo2Game> for Halo2Shadows {
             targets: TargetSet { color: vec![CLASSIC_MAP], ..TargetSet::default() },
             clear: Some(ClearValues { color: Some([1.0; 4]), ..ClearValues::default() }),
             ..StageDesc::draw(StageId::ShadowMap, DrawStage {
-                entry: crate::render::render_shadow_pass::SHADOW_GENERATE,
+                entry: SHADOW_GENERATE,
                 select: Select { tags: DrawableTags::SHADOW_CASTER, pass: PassFilter::All },
                 state_override: Some(generate_state()),
                 ..DrawStage::default()
             })
         });
-        for stage in self.blur(HALO2_SHADOW_TARGET_SIDE, None) {
+        for stage in blur(quad, None) {
             out.push(Halo2Slot::Shadows, stage);
         }
         out.push(Halo2Slot::Shadows, StageDesc {
@@ -336,6 +418,26 @@ pub fn generate_state() -> PassState {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// The control: a crate whose tag asks for the same shadow has a map.
+    #[test]
+    fn a_creature_has_no_shadow_map() {
+        use blam_sim::objects::object_definitions::LightmapShadowMode;
+        let always = ObjectShadow { mode: LightmapShadowMode::Always, does_not_cast: false, caster: None };
+        assert!(casts_map(ObjectType::Crate, &always, Life::default()));
+        assert!(!casts_map(ObjectType::Creature, &always, Life::default()));
+    }
+
+    #[test]
+    fn objects_cast_only_where_the_lightmaps_are() {
+        let second = BspMask::single(1);
+        assert!(shadows_available(second, second.with(0)));
+        assert!(shadows_available(second, BspMask::EMPTY));
+        assert!(!shadows_available(second, BspMask::single(0)));
+        assert!(!shadows_available(BspMask::EMPTY, BspMask::EMPTY));
+    }
+
     /// 06a's placed Marines, Elites and vehicles cast: from 5 units off a
     /// caster and 3 up, looking at it four ways, a frame stages the map, the
     /// two blurs and the apply right before self-illumination, and the
@@ -359,6 +461,32 @@ mod tests {
         const SIZE: [u32; 2] = [640, 360];
         const LSB: f32 = 1.0 / 255.0;
         const SHADOW: [StageId; 4] = [StageId::ShadowMap, StageId::ShadowBlurAcross, StageId::ShadowBlurDown, StageId::ShadowApply];
+
+        /// Every part of a stand-in that has triangles is drawn into the map by
+        /// the kit's `shadow_generate`, and the solid ones, which have no
+        /// material of a surface, are among them. The control: a part the
+        /// rules leave out has no triangles.
+        #[test]
+        fn a_solid_part_casts_with_the_kits_shader() {
+            use crate::render::render_instance::DrawableTags;
+            use crate::render::render_shadow_pass::SHADOW_GENERATE;
+            use crate::render_methods::render_method_submit::VertexKind;
+            use crate::render_methods::shader_pass::ShaderPass;
+
+            let Some(shot) = WorldShot::level(GameId::Halo2, r"scenarios\solo\06a_sentinelwalls\06a_sentinelwalls", None) else { return };
+            let world = &shot.preview.world;
+            let mut solid = 0;
+            for (_, row) in world.instances.iter().filter(|(_, row)| row.tags.intersects(DrawableTags::SHADOW_CASTER)) {
+                for part in world.assets.meshes[row.mesh.0 as usize].desc.parts.iter().filter(|part| part.index_count > 0) {
+                    let passes = world.assets.materials[part.material.0 as usize].passes.as_ref();
+                    let pass = passes.pass(SHADOW_GENERATE, VertexKind::World).expect("a caster's pass");
+                    let vertex = pass.vertex.source().text();
+                    assert!(vertex.contains("shadow_c") && pass.fragment.is_some(), "not the kit's shaders: {vertex}");
+                    solid += usize::from((passes as &dyn std::any::Any).is::<ShaderPass>());
+                }
+            }
+            assert!(solid > 0, "no solid part casts");
+        }
 
         #[test]
         fn sentinelwalls_06a_draws_its_lightmap_shadows() {

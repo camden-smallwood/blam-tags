@@ -282,7 +282,7 @@ impl RuntimeTag for LeavesDefinition {
             let there = header.as_deref().is_some_and(|header| usize::from(number) < header.images.len());
             let plate = key.as_ref().filter(|_| there)?;
             let mut look = SpriteShader::alpha_tested(AlphaBlendMode::AlphaBlend, BitmapUse::Tag(plate.clone()));
-            for map in look.maps.iter_mut().flatten() {
+            if let Some(map) = &mut look.map {
                 map.image = u32::from(number);
             }
             Some(Arc::new(look))
@@ -707,10 +707,7 @@ impl RunningLeaves {
                 out.push(ParticleCorner {
                     place: places[*corner],
                     sprite: uv,
-                    next_sprite: uv,
-                    billboard: uv,
                     color: [red, green, blue, 1.0],
-                    normal: axes[0],
                     ..ParticleCorner::default()
                 });
             }
@@ -989,7 +986,7 @@ mod tests {
         let read: Vec<(usize, [f32; 4])> = system.types.iter().map(|leaf| (leaf.image, leaf.bounds)).collect();
         assert_eq!(read, [(0, [0.5, 1.0, 0.5, 1.0]), (1, [0.0, 1.0, 0.0, 1.0]), (1, [0.0, 0.5, 0.0, 0.5])]);
         assert_eq!(system.looks.len(), 2, "pages 1 then 0");
-        let pages: Vec<Vec<u32>> = system.looks.iter().flatten().map(|look| look.maps.iter().flatten().map(|map| map.image).collect()).collect();
+        let pages: Vec<Vec<u32>> = system.looks.iter().flatten().map(|look| look.map.iter().map(|map| map.image).collect()).collect();
         assert!(pages.len() == 2 && pages[0].iter().all(|&page| page == 1) && pages[1].iter().all(|&page| page == 0), "{pages:?}");
     }
 }

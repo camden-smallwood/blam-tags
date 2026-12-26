@@ -1,16 +1,21 @@
 //! Camera-local floating sun shadows for Halo 4 and Halo 2 Anniversary.
+//!
+//! For each cascade a map of the level (Sapien `0x140C37D90`: the merged mesh with
+//! `shadow_geometry.fx`, what was left out of it with its own materials), then
+//! the cascade's box, marked and applied as an object's is, with a
+//! `shadow_apply_poisson` shader (`0x140C3A780`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
-use blam_shade::engine_constants::DRAW_WGSL;
-use blam_shade::interface::TextureKind;
-use blam_shade::stage::ShaderStage;
+use blam_shade::shader_library::engine_shaders::{
+    EngineShaderId, HALO4_SHADOW_APPLY_162, HALO4_SHADOW_APPLY_181, HALO4_SHADOW_APPLY_182, HALO4_SHADOW_GEOMETRY,
+};
 use blam_sim::objects::object_definitions::ObjectDefinition;
 use blam_sim::objects::object_placement::ObjectIndex;
 use blam_sim::objects::object_states::ObjectStates;
 use blam_sim::render::render_lightmap_shadows_halo4::{SLOPE_BIAS, SunCascades, sun_cascade};
-use blam_sim::render::render_view::{View, invert};
+use blam_sim::render::render_view::View;
 use blam_sim::scenario::scenario::{FloatingShadowCascade, FloatingShadowSettings};
 use blam_sim::scenario::scenario_constants::BspIndex;
 use blam_sim::tag_files::Tags;
@@ -18,33 +23,82 @@ use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 use blam_tags::math::real_math::{Aabb, Plane, SphereTest, dot, sphere_test, unit_above};
 
 use crate::main::preview_load::{LoadCx, LoadError};
-use crate::rasterizer::rasterizer_render_targets::DEPTH_CLEAR;
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
-use crate::rasterizer::rasterizer_states::{CullKey, DepthBiasKey, PassState};
+use crate::rasterizer::rasterizer_states::{CompareKey, CullKey, DepthBiasKey, PassState};
 use crate::rasterizer::rasterizer_vertex_definitions::position_layout;
-use crate::rasterizer::rasterizer_wgsl::{TO_CLIP_WGSL, WORLD_AT_WGSL};
 use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_frame_slots::Halo4Slot;
 use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList, StepContext, ViewContext};
 use crate::render::render_instance::{DrawableTags, Instance, InstanceLighting, InstanceTable, PartChoice, PickId};
 use crate::render::render_layer_filter::Layer;
+use crate::render::render_lights_halo4::shadows::POISSON_TAPS;
 use crate::render::render_mesh::{MeshDesc, MeshPart};
 use crate::render::render_scene_patch::EditReport;
 use crate::render::render_scene_sink::SceneSink;
-use crate::render::render_shadow_pass::{CasterMap, CasterSet, SHADOW_GENERATE, ShadowGenerate, map_key};
-use crate::render::render_stages::{ClearValues, DrawStage, PassFilter, Select, StageDesc, StageView, TargetDesc, TargetRef, TargetSet};
+use crate::render::render_shadow_pass::{CasterMap, CasterSet, SHADOW_GENERATE, ShadowGenerate, map_key, turn_depth};
+use crate::render::render_stages::{
+    ClearValues, DrawOverrides, DrawStage, OverrideValue, PassFilter, Select, StageDesc, StageView, TargetDesc, TargetRef, TargetSet,
+};
 use crate::render::render_structure::{InstanceOrigin, SceneOrigins};
 use crate::render::render_visibility::VisibleSet;
-use crate::render::screen_postprocess::{SCREEN_QUAD, ScreenQuad, quad_pass, quad_values, screen_state};
+use crate::render::screen_postprocess::screen_state;
 use crate::render::views::game_views::{Halo4Game, Halo4View, Halo4ViewState};
-use crate::render_methods::gen3_entries::ALBEDO;
-use crate::render_methods::render_method_submit::{MaterialEntry, MaterialTexture};
+use crate::render_methods::material_build::MaterialBuild;
+use crate::render_methods::render_method_submit::MaterialEntry;
 use crate::render_methods::shader_pass::ShaderPass;
 
-use super::{DEPTH_FORMAT, H4Casters, MASK, read_flags};
+use super::{BOX_PLACE, DEPTH_FORMAT, H4Casters, MaskBoxes, PARAMETERS, PIXEL_SIZE, apply_pass, box_place, position_pass, read_flags, shadow_parameters};
 
 const MAP: TargetRef = TargetRef::Frame(TargetId::SunShadowMap);
 const SUN_AGREEMENT: f32 = 0.99;
+
+/// The shaders by the number of taps, in the order of the box's applies: 12 for
+/// a level whose `floating shadow quality` is 1, 6 for 2, else 8 (`0x140C3A780`).
+const APPLIES: [EngineShaderId; 3] = [HALO4_SHADOW_APPLY_162, HALO4_SHADOW_APPLY_182, HALO4_SHADOW_APPLY_181];
+/// The taps of the first two (`0x140C98B10`); the last has [`POISSON_TAPS`].
+const TWELVE_TAPS: [[f32; 2]; 12] = [
+    [-0.791_559, 0.597_71],
+    [0.519_456, -0.767_022],
+    [-0.695_914, -0.457_137],
+    [0.473_434, 0.480_026],
+    [-0.326_212, 0.405_81],
+    [-0.203_345, -0.620_716],
+    [-0.321_94, 0.932_615],
+    [0.962_34, 0.194_983],
+    [0.896_42, -0.412_458],
+    [0.185_461, 0.893_124],
+    [-0.840_144, 0.073_58],
+    [0.507_431, -0.064_425],
+];
+const SIX_TAPS: [[f32; 2]; 6] = [
+    [0.405_152_4, -0.421_201_9],
+    [0.445_089, 0.768_058_2],
+    [-0.566_826, -0.808_657_1],
+    [-0.060_729_87, 0.246_405_1],
+    [-0.740_131_1, -0.115_651_8],
+    [-0.227_644_5, 0.970_000_3],
+];
+
+/// Which of [`APPLIES`], and its taps.
+fn apply_of(quality: u8) -> (u16, &'static [[f32; 2]]) {
+    match quality {
+        1 => (0, &TWELVE_TAPS),
+        2 => (1, &SIX_TAPS),
+        _ => (2, &POISSON_TAPS),
+    }
+}
+
+/// `ps_midgraph_poisson_shadow_info` and `_taps` for a map of `side` texels
+/// (`0x140C98E80`). `width`: how many texels the taps reach.
+fn poisson_values(taps: &[[f32; 2]], width: f32, bias: f32, side: u32) -> ([f32; 4], [[f32; 4]; 12]) {
+    let surface = side.max(1) as f32;
+    let scale = width / surface;
+    let mut rows = [[0.0; 4]; 12];
+    for (row, [x, y]) in rows.iter_mut().zip(taps) {
+        *row = [x * scale, y * scale, x * scale, -y * scale];
+    }
+    ([scale, bias, width, surface], rows)
+}
 
 /// Decode on the edit worker using the same tag snapshot that built the rows.
 pub(crate) fn mark_floating_shadow_sources(tags: &Tags, definition: Option<&ObjectDefinition>, rows: &mut [Instance]) {
@@ -99,7 +153,7 @@ pub struct H4SunShadows {
     flagged: BTreeSet<ObjectIndex>,
     casters: CasterSet,
     excluded_slots: OnceLock<BTreeMap<BspIndex, Vec<u32>>>,
-    apply: ScreenQuad,
+    boxes: MaskBoxes,
 }
 
 impl H4SunShadows {
@@ -134,7 +188,10 @@ impl H4SunShadows {
                     let material = match material {
                         Some(material) => material,
                         None => {
-                            let pass = merged_pass().map_err(LoadError::Failed)?;
+                            let pass = match merged_pass(cx.materials()?) {
+                                Ok(pass) => pass,
+                                Err(why) => return Ok(missing(cx, &why)),
+                            };
                             let id = sink.material(MaterialEntry { passes: pass, origin: None, wants_scope_camera: false });
                             material = Some(id);
                             id
@@ -160,14 +217,13 @@ impl H4SunShadows {
         let flagged = objects.iter().filter_map(|(object, row)| {
             flags.get(row.definition? as usize).copied().unwrap_or(false).then_some(object)
         }).collect();
+        let materials = cx.materials()?;
+        let boxes = match apply_passes(materials).and_then(|applies| MaskBoxes::load(materials, sink, applies)) {
+            Ok(boxes) => boxes,
+            Err(why) => return Ok(missing(cx, &why)),
+        };
         let casters = CasterSet::load(cx, sink, &H4Casters, false);
-        let point = SamplerState::point_clamp();
-        let apply = quad_pass("Halo 4 sun shadow apply", 9, &[TextureKind::D2, TextureKind::D2], &format!("{WORLD_AT_WGSL}{APPLY_WGSL}"))
-            .entry(SCREEN_QUAD).texture("scene_depth", MaterialTexture::frame(TargetRef::Depth, point))
-            .texture("shadow_depth", MaterialTexture::frame(MAP, point))
-            .state(PassState { write_mask: [wgpu::ColorWrites::RED.bits() as u8, 0, 0, 0], ..screen_state() })
-            .build().map_err(LoadError::Failed)?;
-        Ok(Some(Self { bsps, flagged, casters, excluded_slots: OnceLock::new(), apply: ScreenQuad::new(sink, SCREEN_QUAD, apply) }))
+        Ok(Some(Self { bsps, flagged, casters, excluded_slots: OnceLock::new(), boxes }))
     }
 
     fn camera_bsp(&self, index: Option<BspIndex>) -> Option<&BspShadow> {
@@ -228,26 +284,31 @@ impl FrameFeature<Halo4Game> for H4SunShadows {
 
 impl H4SunShadows {
     fn emit(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo4Game>, camera: &BspShadow, cascades: &SunCascades, warm: bool) {
-        let Some(inverse) = invert(&cx.input.view.view_projection()) else { return };
+        let eye = &cx.input.view;
+        let seen = self.boxes.0.seen_from(eye);
         let agreeing: Vec<_> = self.bsps.iter().filter(|bsp| warm || dot(bsp.direction, camera.direction) >= SUN_AGREEMENT).collect();
         let excluded = self.excluded(&cx.world.assets.origins);
         let meshes: Vec<_> = agreeing.iter().filter_map(|bsp| bsp.merged).collect();
-        let taps = match camera.settings.quality { 1 => 12.0, 2 => 6.0, _ => 8.0 };
+        let (apply, taps) = apply_of(camera.settings.quality);
         let frustums = frustums(&camera.settings);
 
         // A closer cascade replaces the outer result only inside its own box.
-        for (&view, frustum) in cascades.views.iter().zip(frustums).rev() {
-            let planes = view.frustum();
+        for (cascade, frustum) in cascades.views.iter().zip(frustums).rev() {
+            let planes = cascade.frustum();
+            // The map holds 0 at the light and 1 at the far end, as its
+            // shaders read it.
+            let mut view = *cascade;
+            turn_depth(&mut view.projection);
             let mut flagged = Vec::new();
             for object in shown_flagged(&self.flagged, cx.world.objects, (!warm).then_some(planes.as_slice())) {
                 flagged.extend(self.casters.of_object(object).iter().copied().filter(|&slot| cx.input.shows(cx.world, slot)));
             }
             let individual: Vec<_> = agreeing.iter().filter_map(|bsp| excluded.get(&bsp.index)).flatten().copied()
                 .filter(|&slot| warm || sphere_test(&planes, &cx.world.sphere(slot)) != SphereTest::Outside).collect();
-            let state = PassState { depth_write: true, cull: CullKey::NONE, bias: DepthBiasKey::new(0, -SLOPE_BIAS),
-                write_mask: [0; 4], ..PassState::default() };
+            let state = PassState { depth_write: true, depth_compare: CompareKey::new(wgpu::CompareFunction::LessEqual), cull: CullKey::NONE,
+                bias: DepthBiasKey::new(0, SLOPE_BIAS), write_mask: [0; 4], ..PassState::default() };
             let generate = ShadowGenerate { entry: SHADOW_GENERATE, state: Some(state.clone()),
-                clear: ClearValues { depth: Some(DEPTH_CLEAR), ..ClearValues::default() } };
+                clear: ClearValues { depth: Some(1.0), ..ClearValues::default() } };
             let map = CasterMap { id: StageId::SunShadowMap, map: TargetId::SunShadowMap, format: DEPTH_FORMAT,
                 generate: &generate, view, side: cascades.side, casters: &meshes };
             let key = map_key(cx.world, &view, cascades.side, camera.index, &meshes);
@@ -258,7 +319,8 @@ impl H4SunShadows {
             out.push(Halo4Slot::FloatingShadows, merged);
             if !individual.is_empty() {
                 // These were left out of the merged Lbsp mesh precisely to
-                // retain their own material's cutout (Sapien 0x140C2FC30).
+                // retain their own material's cutout: the game draws them in
+                // its pass 3, `shadow_generate` (Sapien 0x140C2FC30).
                 let visible = VisibleSet {
                     instances: individual.into_iter().map(|slot| (slot, 1.0)).collect(),
                     ..VisibleSet::default()
@@ -268,7 +330,7 @@ impl H4SunShadows {
                     view: Some(Arc::new(StageView { view, visible: Some(visible), viewport: Some([0, 0, cascades.side, cascades.side]) })),
                     ..StageDesc::draw(StageId::SunShadowMap, DrawStage {
                         select: Select { tags: DrawableTags::INSTANCE, pass: PassFilter::Opaque },
-                        entry: ALBEDO, state_override: Some(state), ..DrawStage::default()
+                        entry: SHADOW_GENERATE, state_override: Some(state), ..DrawStage::default()
                     })
                 });
             }
@@ -277,10 +339,21 @@ impl H4SunShadows {
                 let key = map_key(cx.world, &view, cascades.side, camera.index, &flagged);
                 out.push(Halo4Slot::FloatingShadows, StageDesc { clear: None, keep: None, ..flags.stage(cx, key) });
             }
-            let rows = inverse.into_iter().chain(view.view_projection())
-                .chain([[frustum.bias, frustum.filter_width, taps, cascades.side as f32]]).collect();
-            out.push(Halo4Slot::FloatingShadows, self.apply.draw(StageId::SunShadowApply, &cx.input.view,
-                TargetSet { color: vec![MASK], ..TargetSet::default() }, &[TargetRef::Depth, MAP], quad_values(rows)));
+            let bounds = SunCascades::box_of(cascade);
+            let (info, taps) = poisson_values(taps, frustum.filter_width, frustum.bias, cascades.side);
+            let texel = 1.0 / cascades.side.max(1) as f32;
+            let values = Arc::new(DrawOverrides {
+                values: vec![
+                    (None, BOX_PLACE, OverrideValue::Rows(Arc::new(box_place(&bounds)))),
+                    (None, PARAMETERS, OverrideValue::Rows(Arc::new(shadow_parameters(eye, &view, cascades.side)))),
+                    (None, PIXEL_SIZE, OverrideValue::Vec4([texel, texel, 0.0, 0.0])),
+                    (None, POISSON_INFO, OverrideValue::Vec4(info)),
+                    (None, POISSON_ROWS, OverrideValue::Rows(Arc::new(taps))),
+                ],
+                ..DrawOverrides::default()
+            });
+            out.push(Halo4Slot::FloatingShadows, self.boxes.marks(&seen, &values));
+            out.push(Halo4Slot::FloatingShadows, StageDesc { id: StageId::SunShadowApply, ..self.boxes.apply(&seen, apply, &values, MAP) });
             if warm {
                 break;
             }
@@ -308,53 +381,27 @@ fn cascades(camera: &View, direction: [f32; 3], settings: &FloatingShadowSetting
     (!views.is_empty()).then_some(SunCascades { views, splits, direction, side })
 }
 
-fn merged_pass() -> Result<Arc<ShaderPass>, String> {
-    let source = format!(r"{DRAW_WGSL}{TO_CLIP_WGSL}
-@vertex fn vs_sun(@location(0) position: vec3<f32>) -> @builtin(position) vec4<f32> {{
-    return to_clip(view.view_projection * vec4<f32>(position, 1.0));
-}}");
-    ShaderPass::wgsl(ShaderStage::wgsl("Halo 4 merged sun caster", source, "vs_sun"), None, &[])
-        .layout(position_layout().id()).entry(SHADOW_GENERATE).state(PassState::depth_only()).build()
+/// The merged mesh of a BSP, whose vertices are in the world.
+pub(super) fn merged_pass(cx: &MaterialBuild<'_>) -> Result<Arc<ShaderPass>, String> {
+    let still = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+    position_pass(cx, HALO4_SHADOW_GEOMETRY, still)?.entry(SHADOW_GENERATE).state(PassState::depth_only()).build()
 }
 
-const APPLY_WGSL: &str = r"
-@group(1) @binding(0) var scene_depth: texture_depth_2d;
-@group(1) @binding(2) var shadow_depth: texture_depth_2d;
+const POISSON_INFO: &str = "ps_midgraph_poisson_shadow_info";
+const POISSON_ROWS: &str = "ps_midgraph_poisson_shadow_taps";
 
-// Unit disk offsets from shadow_apply_poisson.fx.
-const POISSON = array<vec2<f32>, 12>(
-    vec2<f32>(-0.326212, -0.40581), vec2<f32>(-0.840144, -0.07358),
-    vec2<f32>(-0.695914, 0.457137), vec2<f32>(-0.203345, 0.620716),
-    vec2<f32>(0.96234, -0.194983), vec2<f32>(0.473434, -0.480026),
-    vec2<f32>(0.519456, 0.767022), vec2<f32>(0.185461, -0.893124),
-    vec2<f32>(0.507431, 0.064425), vec2<f32>(0.89642, 0.412458),
-    vec2<f32>(-0.32194, -0.932615), vec2<f32>(-0.791559, -0.59771));
+/// [`APPLIES`]. A closer cascade takes the place of what the outer ones left in
+/// the red channel.
+pub(super) fn apply_passes(cx: &MaterialBuild<'_>) -> Result<Vec<Arc<ShaderPass>>, String> {
+    let state = PassState { cull: CullKey::FRONT, write_mask: [wgpu::ColorWrites::RED.bits() as u8, 0, 0, 0], ..screen_state() };
+    APPLIES.into_iter().map(|shader| apply_pass(cx, shader, MAP, SamplerState::point_clamp(), &state)).collect()
+}
 
-@fragment fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
-    let depth = textureLoad(scene_depth, vec2<i32>(frag.xy), 0);
-    if depth <= 0.0 { discard; }
-    let inverse = mat4x4<f32>(rows[0], rows[1], rows[2], rows[3]);
-    let light = mat4x4<f32>(rows[4], rows[5], rows[6], rows[7]);
-    let world = world_at(inverse, frag.xy, depth);
-    let projected = light * vec4<f32>(world, 1.0);
-    let c = projected.xyz / projected.w;
-    if any(abs(c.xy) >= vec2<f32>(1.0)) || c.z <= 0.0 || c.z >= 1.0 { discard; }
-    let settings = rows[8];
-    let side = i32(settings.w);
-    let origin = (c.xy + vec2<f32>(1.0)) * settings.w * 0.5;
-    let count = u32(settings.z);
-    let angle = 3.14159 * fract(frag.x * 123.456 + frag.y * 321.321);
-    let rotation = vec2<f32>(cos(angle), sin(angle));
-    var lit = 0.0;
-    for (var tap = 0u; tap < count; tap++) {
-        let offset = POISSON[tap] * settings.y;
-        let rotated = vec2<f32>(dot(rotation, vec2<f32>(offset.x, -offset.y)), dot(rotation, offset.yx));
-        let sample = vec2<i32>(floor(origin + rotated));
-        let z = textureLoad(shadow_depth, clamp(sample, vec2<i32>(0), vec2<i32>(side - 1)), 0);
-        lit += step(z, c.z + settings.x);
-    }
-    return vec4<f32>(lit / settings.z, 0.0, 0.0, 0.0);
-}";
+/// No floating shadows: the kit's shaders are of no use.
+fn missing(cx: &LoadCx<'_>, why: &str) -> Option<H4SunShadows> {
+    cx.note(format!(r"no floating sun shadows (material_shaders\explicit_shaders\shadows): {why}"));
+    None
+}
 
 #[cfg(test)]
 mod tests {
@@ -452,6 +499,25 @@ mod tests {
             update_flagged(&mut membership, &instances, &edit);
             assert_eq!(casters.of_object(restored), &[slot]);
             assert_eq!(visible(&membership, &states), fresh(&[(replaced, &ordinary_definition), (restored, &flagged_definition)]));
+        }
+    }
+
+    /// `shadow_apply_poisson.fx` turns a tap by `(dot(turn, tap.xw), dot(turn,
+    /// tap.yx))`: with these rows a turn keeps its length.
+    #[test]
+    fn the_taps_turn_round_their_middle() {
+        for (quality, count) in [(0, 8), (1, 12), (2, 6)] {
+            let (apply, taps) = apply_of(quality);
+            assert_eq!((taps.len(), usize::from(apply) < APPLIES.len()), (count, true));
+            let (info, rows) = poisson_values(taps, 3.0, 0.002, 800);
+            assert_eq!(info, [3.0 / 800.0, 0.002, 3.0, 800.0]);
+            assert!(rows[count..].iter().all(|row| *row == [0.0; 4]));
+            let (sin, cos) = 1.0_f32.sin_cos();
+            for (row, [x, y]) in rows.iter().zip(taps) {
+                let turned = [cos * row[0] + sin * row[3], cos * row[1] + sin * row[0]];
+                let expected = [(cos * x - sin * y) * info[0], (cos * y + sin * x) * info[0]];
+                assert!((0..2).all(|axis| (turned[axis] - expected[axis]).abs() < 1e-7), "{turned:?} for {expected:?}");
+            }
         }
     }
 

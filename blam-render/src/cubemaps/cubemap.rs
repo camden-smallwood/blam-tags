@@ -12,7 +12,7 @@
 //!   0 of their BSP: the engine's behavior, never "improved" by a nearer
 //!   pick;
 //! - an object: the nearest entry of its cluster's list
-//!   ([`nearest_cluster_cubemap`](blam_sim::cubemaps::cubemap::nearest_cluster_cubemap)),
+//!   ([`ObjectCubemap::nearest`](blam_sim::cubemaps::cubemap::ObjectCubemap::nearest)),
 //!   blend 1 when still.
 //!
 //! The extern resolves it (`render_method_submit_dynamic_cubemap`, Ares
@@ -186,7 +186,7 @@ impl LevelCubes {
     /// material asks its rules alone.
     pub fn blends(&self, bsp: BspIndex, rules: &Gen3Rules) -> Box<[[f32; 4]]> {
         let of_images = self.images(bsp).iter().map(|cube| cube.as_ref().map(|cube| cube.choice));
-        of_images.chain([None]).map(rules.environment_blend).collect()
+        of_images.chain([None]).map(|cube| (rules.environment_blend)([cube; 2], 1.0)).collect()
     }
 
     fn images(&self, bsp: BspIndex) -> &[Option<LevelCube>] {

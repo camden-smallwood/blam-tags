@@ -17,12 +17,12 @@
 //!
 //! `session.rs` has a job's reader and the translation, `disk.rs` the packs,
 //! [`engine_shaders`] the shaders the engine names itself, as rows, and
-//! [`source_patches`] the changes made to the games' source.
+//! `source_patches.rs` the headers that no kit ships.
 
 mod disk;
 pub mod engine_shaders;
 mod session;
-pub mod source_patches;
+mod source_patches;
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -36,14 +36,13 @@ use crate::engine_constants::{ConstantFamily, PassScope};
 use crate::interface::WgpuInterface;
 use crate::stage::{ShaderId, ShaderStage, StageSource};
 use crate::translate::SamplerBinding;
-use crate::translate::translate_halo2::ConstantBinding;
+use crate::translate::translate_halo2::{ConstantBinding, DEPTH_OUTPUT};
 pub use crate::translate::vertex_stages::{Halo1Vertex, Halo2Vertex};
 use disk::DiskPacks;
-pub use engine_shaders::{ENGINE_SHADERS, EngineShader, EngineShaderId, EngineVertex};
+pub use engine_shaders::{ComputeShader, ENGINE_SHADERS, EngineShader, EngineShaderId, EngineVertex};
 pub use session::ShaderSession;
 #[cfg(feature = "test-support")]
 pub use session::shader_work;
-pub use source_patches::{SOURCE_PATCHES, SourcePatch};
 
 /// How many answers to one question are kept in memory, each under other
 /// contents of its files.
@@ -183,6 +182,9 @@ pub enum ShaderFile {
 /// [`definition_text`](crate::shader_compiler::shader_define_gen3::definition_text)
 /// writes.
 pub const DEFINITION_FIELD: &str = "definition";
+/// The vertex pass of Halo 4's effect materials that draws a model, by its name
+/// in the source.
+pub const PARTICLE_MODEL: &str = "particle_model";
 
 /// Shader source as the translator reads it, with the hash of its content.
 #[derive(Debug, Clone)]
@@ -326,9 +328,36 @@ pub enum VertexType {
     InstanceImposter,
     ObjectImposter,
     Water,
+    /// The corners of a particle's quad, which the stage reads from the
+    /// particles' buffer.
+    Particle,
+    /// The same of a particle that is a `particle_model`.
+    ParticleModel,
+    /// The profiles of a light volume, a beam or a contrail, which the stage
+    /// reads from their system's buffer.
+    LightVolume,
+    Beam,
+    Contrail,
+    /// A textured quad in the world with a color (an antenna).
+    Transparent,
 }
 
+/// The vertices of a light volume's profile, and those of the longest beam or
+/// contrail: two for each of its 128 profiles.
+pub const VOLUME_VERTICES: u32 = 4;
+pub const STRIP_VERTICES: u32 = 256;
+
 impl VertexType {
+    /// The vertices of one instance, for the types the game draws instanced
+    /// and we draw from one index list of a frame.
+    pub fn instance_vertices(self) -> Option<u32> {
+        match self {
+            Self::LightVolume => Some(VOLUME_VERTICES),
+            Self::Beam | Self::Contrail => Some(STRIP_VERTICES),
+            _ => None,
+        }
+    }
+
     /// The struct and the deform the source names: tool's tables, in the order
     /// of the definitions' `vertex type` options for the first three, then
     /// what the `//@generate` lines of the engine's shaders name. Types
@@ -350,12 +379,18 @@ impl VertexType {
             Self::Ripple => ("s_ripple_vertex", "deform_world"),
             Self::InstanceImposter => ("s_instance_imposter_vertex", "deform_world"),
             Self::ObjectImposter => ("s_object_imposter_vertex", "deform_object_imposter"),
+            Self::Particle => ("s_particle_vertex", "deform_world"),
+            Self::ParticleModel => ("s_particle_model_vertex", "deform_world"),
+            Self::LightVolume => ("s_light_volume_vertex", "deform_world"),
+            Self::Beam => ("s_beam_vertex", "deform_world"),
+            Self::Contrail => ("s_contrail_vertex", "deform_world"),
+            Self::Transparent => ("s_transparent_vertex", "deform_world"),
         }
     }
 }
 
 /// Everything the text of a pass depends on. Nothing about materials or
-/// levels. Each texture has its own sampler, chosen when the pass is bound,
+/// levels. Each sampled texture has its own sampler, chosen when the pass is bound,
 /// so sampler states are not in the key either, with one exception:
 /// `shared_samplers`.
 #[derive(Debug, Clone)]
@@ -375,6 +410,10 @@ pub enum PassRequest {
         vertex: VertexType,
         own_albedo: bool,
         lod_bias: bool,
+        /// Only for more than 16 samplers: the sampler slot of each texture.
+        /// Asked first with `None`, such a pass answers
+        /// [`ShaderFaultKind::TooManySamplers`].
+        shared_samplers: Option<Box<[u8]>>,
     },
     /// Halo 4, H2A: one technique of a material shader.
     Technique {
@@ -388,9 +427,7 @@ pub enum PassRequest {
         /// [`VertexType`].
         vertex_from: Option<String>,
         lod_bias: bool,
-        /// Only for more than 16 textures: the sampler slot of each texture.
-        /// Asked first with `None`, such a pass answers
-        /// [`ShaderFaultKind::TooManySamplers`].
+        /// As for [`Self::Method`].
         shared_samplers: Option<Box<[u8]>>,
     },
     /// A shader of the engine itself: explicit shaders, shadows, water
@@ -404,8 +441,8 @@ pub enum PassRequest {
         /// The bits of the `f32`; `None` and 0: no `clip` in the text.
         alpha_reference: Option<u32>,
     },
-    /// Halo 2: a pass's pixel shader file with its cases, on one of our
-    /// vertex stages or a translated one.
+    /// Halo 2: a pass's pixel shader file with its cases, on one of
+    /// the kit's vertex stages.
     Halo2 {
         vertex: Halo2Vertex,
         file: ShaderFile,
@@ -413,6 +450,9 @@ pub enum PassRequest {
         alpha_test: Option<AlphaTest>,
         /// Slots whose bitmaps ask for the original Xbox mip selection rule.
         og_xbox_mip_slots: u8,
+        /// The file's `MRT` branch, which writes the depth as digits to a
+        /// second target ([`TranslatedPass::writes_depth_target`]).
+        depth_target: bool,
     },
 }
 
@@ -428,6 +468,7 @@ enum RequestKey<'a> {
         vertex: VertexType,
         own_albedo: bool,
         lod_bias: bool,
+        shared_samplers: Option<&'a [u8]>,
     },
     Technique {
         shader: &'a str,
@@ -453,6 +494,7 @@ enum RequestKey<'a> {
         cases: &'a [(Box<str>, i32)],
         alpha_test: Option<(u8, u32)>,
         og_xbox_mip_slots: u8,
+        depth_target: bool,
     },
 }
 
@@ -471,7 +513,7 @@ impl PassRequest {
 
     fn key(&self) -> RequestKey<'_> {
         match self {
-            Self::Method { dialect, definition, options, entry, vertex, own_albedo, lod_bias } => RequestKey::Method {
+            Self::Method { dialect, definition, options, entry, vertex, own_albedo, lod_bias, shared_samplers } => RequestKey::Method {
                 dialect: *dialect,
                 definition,
                 options,
@@ -479,6 +521,7 @@ impl PassRequest {
                 vertex: *vertex,
                 own_albedo: *own_albedo,
                 lod_bias: *lod_bias,
+                shared_samplers: shared_samplers.as_deref(),
             },
             Self::Technique { shader, technique, vertex, vertex_from, lod_bias, shared_samplers } => RequestKey::Technique {
                 shader,
@@ -492,11 +535,12 @@ impl PassRequest {
             Self::Halo1 { vertex, file, entry, .. } => {
                 RequestKey::Halo1 { vertex, file, entry, alpha_reference: self.alpha_reference().map(f32::to_bits) }
             }
-            Self::Halo2 { vertex, file, cases, alpha_test, og_xbox_mip_slots } => RequestKey::Halo2 {
+            Self::Halo2 { vertex, file, cases, alpha_test, og_xbox_mip_slots, depth_target } => RequestKey::Halo2 {
                 vertex,
                 file,
                 cases,
                 og_xbox_mip_slots: *og_xbox_mip_slots,
+                depth_target: *depth_target,
                 alpha_test: alpha_test.map(|test| {
                     let compare = match test.compare {
                         AlphaCompare::Greater => 0,
@@ -522,6 +566,12 @@ impl PassRequest {
     pub fn scope(&self) -> PassScope {
         match self {
             Self::Method { vertex: VertexType::Screen, .. } | Self::Technique { vertex: VertexType::Screen, .. } => PassScope::Screen,
+            // An effect is on no object: its system sets the mesh's
+            // compression and the light of each draw.
+            Self::Method {
+                vertex: VertexType::Particle | VertexType::ParticleModel | VertexType::LightVolume | VertexType::Beam | VertexType::Contrail,
+                ..
+            } => PassScope::Screen,
             Self::Method { dialect, entry, .. } => {
                 let of_a_light = match dialect {
                     Gen3Dialect::Halo3 => entry.starts_with("dynamic_light"),
@@ -530,6 +580,8 @@ impl PassRequest {
                 };
                 if of_a_light { PassScope::LightPass } else { PassScope::Surface }
             }
+            // The particle's vertices are a buffer of its emitter's, not a mesh.
+            Self::Technique { vertex_from: Some(from), .. } if from == PARTICLE_MODEL => PassScope::ParticleModel,
             Self::Technique { technique, .. } => {
                 if technique.contains("spotlight") { PassScope::LightPass } else { PassScope::Surface }
             }
@@ -631,9 +683,23 @@ pub struct TranslatedPass {
 }
 
 impl TranslatedPass {
+    /// Halo 2: whether the pixel stage writes the depth as digits to a second
+    /// target. The kit has files without that branch.
+    pub fn writes_depth_target(&self) -> bool {
+        self.fragment.as_ref().is_some_and(|stage| stage.source().text().contains(DEPTH_OUTPUT))
+    }
+
     fn stages(&self) -> impl Iterator<Item = &Arc<ShaderStage>> {
         std::iter::once(&self.vertex).chain(&self.fragment)
     }
+}
+
+/// A translated compute shader.
+#[derive(Debug)]
+pub struct ComputeProgram {
+    pub stage: Arc<ShaderStage>,
+    /// `written`: the buffers it writes.
+    pub interface: Arc<WgpuInterface>,
 }
 
 /// Kept like a result, so a broken shader is reported once and not tried
@@ -1145,7 +1211,7 @@ technique11 depth { pass world { SetVertexShader(CompileShader(vs_5_0, world_vs(
                 .unwrap_or_else(|error| panic!("{game:?}: {error:?}"));
             let text = pass.fragment.as_ref().unwrap().source().text();
             assert_eq!(pass.interface.textures.len(), 1, "{game:?}");
-            assert!(text.contains("textureLod(") && !text.contains("textureLodOffset("), "{game:?}");
+            assert!(text.contains("textureLodOffset(") && !text.contains(" / vec2(textureSize("), "{game:?}: its neighbors are texel offsets\n{text}");
             naga_check(text, Stage::Pixel).unwrap_or_else(|error| panic!("{game:?}: {error}\n{text}"));
         }
     }
@@ -1358,10 +1424,19 @@ technique11 depth { pass world { SetVertexShader(CompileShader(vs_5_0, world_vs(
         let ce = ShaderFile::Kit("shaders\\fx\\cache.psh".to_owned());
         let h2 = ShaderFile::Kit("shaders\\cache.psh".to_owned());
         sources.insert(ce, "float4 main() { return float4(0.0, 0.0, 0.0, 1.0); }".to_owned());
+        sources.insert(
+            ShaderFile::Kit("shaders\\vsh\\model_fogged.vsh".to_owned()),
+            "float4 main(float4 position : POSITION0) : SV_POSITION { return position; }".to_owned(),
+        );
+        let name = "rasterizer\\vertex_shaders_dx9\\transparent_generic_default".to_owned();
+        sources.insert(
+            ShaderFile::Tag { group: *b"vrtx", name, field: "geometry classifications dx11[1]/code" },
+            "float4 main(float4 position : POSITION0) : SV_POSITION { return position; }".to_owned(),
+        );
         sources.insert(h2.clone(), "float4 main() : COLOR { return float4(0.0, 0.0, 0.0, 1.0); }".to_owned());
         let mut requests = vec![
             PassRequest::Halo1 { vertex: Halo1Vertex::Model, file: "cache.psh".into(), entry: "main".into(), alpha_reference: None },
-            PassRequest::Halo2 { vertex: Halo2Vertex::Rigid, file: h2, cases: Box::default(), alpha_test: None, og_xbox_mip_slots: 0 },
+            PassRequest::Halo2 { vertex: Halo2Vertex::Rigid, file: h2, cases: Box::default(), alpha_test: None, og_xbox_mip_slots: 0, depth_target: false },
         ];
         for (dialect, definition) in [(Gen3Dialect::Halo3, "shaders\\cache_h3"), (Gen3Dialect::Reach, "shaders\\cache_reach")] {
             let entry = "static_per_pixel";
@@ -1380,7 +1455,7 @@ technique11 depth { pass world { SetVertexShader(CompileShader(vs_5_0, world_vs(
             ));
             requests.push(PassRequest::Method {
                 dialect, definition: definition.to_owned(), options: Box::default(), entry: entry.into(),
-                vertex: VertexType::World, own_albedo: false, lod_bias: false,
+                vertex: VertexType::World, own_albedo: false, lod_bias: false, shared_samplers: None,
             });
         }
         let make_sources = || Arc::new(Files { files: sources.clone(), read: Mutex::default(), unsaved: None });
@@ -1460,6 +1535,25 @@ technique11 depth { pass world { SetVertexShader(CompileShader(vs_5_0, world_vs(
         assert_eq!(session.pass(&request).unwrap().interface.samplers.len(), 1);
     }
 
+    /// A render method's pass is told apart by the samplers it shares, as a
+    /// technique's is.
+    #[test]
+    fn the_shared_samplers_of_a_render_method_are_in_its_key() {
+        let method = |shared: Option<&[u8]>| PassRequest::Method {
+            dialect: Gen3Dialect::Halo3,
+            definition: r"shaders\shader".to_owned(),
+            options: Box::default(),
+            entry: "static_per_pixel".into(),
+            vertex: VertexType::World,
+            own_albedo: false,
+            lod_bias: false,
+            shared_samplers: shared.map(Box::from),
+        };
+        assert_eq!(method(None).key(), method(None).key());
+        assert_ne!(method(None).key(), method(Some(&[0, 0])).key());
+        assert_ne!(method(Some(&[0, 1])).key(), method(Some(&[0, 0])).key());
+    }
+
     #[test]
     fn a_request_equals_itself_and_no_alpha_test_is_a_test_against_nothing() {
         let halo1 = |alpha_reference| PassRequest::Halo1 {
@@ -1479,6 +1573,7 @@ technique11 depth { pass world { SetVertexShader(CompileShader(vs_5_0, world_vs(
             cases: Box::default(),
             alpha_test: Some(AlphaTest { compare: AlphaCompare::Greater, reference }),
             og_xbox_mip_slots: 0,
+            depth_target: false,
         };
         assert_eq!(halo2(f32::NAN), halo2(f32::NAN));
         assert_ne!(halo2(0.0), halo2(0.5));
@@ -1501,9 +1596,23 @@ technique11 depth { pass world { SetVertexShader(CompileShader(vs_5_0, world_vs(
         assert_eq!(halo1("shaders\\vsh\\Screen.vsh").scope(), PassScope::Screen);
         assert_eq!(halo1("transparent_plasma_m.vsh").scope(), PassScope::Surface);
         let name = "rasterizer\\vertex_shaders_dx9\\lightmap_dynamic".to_owned();
-        let vertex = Halo2Vertex::Translated(ShaderFile::Tag { group: *b"vrtx", name, field: "geometry classifications dx9[1]/code" });
-        let halo2 = PassRequest::Halo2 { vertex, file: ShaderFile::Kit("a.psh".to_owned()), cases: Box::default(), alpha_test: None, og_xbox_mip_slots: 0 };
+        let vertex = Halo2Vertex::Translated(ShaderFile::Tag { group: *b"vrtx", name, field: "geometry classifications dx11[1]/code" });
+        let halo2 = PassRequest::Halo2 { vertex, file: ShaderFile::Kit("a.psh".to_owned()), cases: Box::default(), alpha_test: None, og_xbox_mip_slots: 0, depth_target: false };
         assert_eq!(halo2.scope(), PassScope::Surface);
+    }
+
+    #[test]
+    fn a_particles_model_is_told_by_the_vertex_pass_it_takes() {
+        let from = |name: &str| {
+            let mut request = technique("_default");
+            if let PassRequest::Technique { vertex_from, .. } = &mut request {
+                *vertex_from = Some(name.to_owned());
+            }
+            request.scope()
+        };
+        assert_eq!(from(PARTICLE_MODEL), PassScope::ParticleModel);
+        assert_eq!(from("particle"), PassScope::Surface);
+        assert_eq!(technique("_default").scope(), PassScope::Surface);
     }
 
     #[test]

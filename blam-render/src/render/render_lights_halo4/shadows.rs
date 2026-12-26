@@ -65,7 +65,7 @@ const MAP_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const FILTER_SIZE: f32 = 1.5;
 /// The eight taps of `sub_14090BE60`'s mode 1 (`Src_0` M `0x141B88FE0`, then
 /// `0x141B88F70`, `…FC0`, `…EA0`, `…FF0`, `…F30`, `…EC0`, `…EE0`).
-const POISSON_TAPS: [[f32; 2]; 8] = [
+pub(crate) const POISSON_TAPS: [[f32; 2]; 8] = [
     [0.108_055_6, -0.712_468_5],
     [-0.438_191_4, -0.127_536_4],
     [0.745_647, -0.540_629],

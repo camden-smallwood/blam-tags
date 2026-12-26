@@ -112,10 +112,11 @@ impl WeatherOcclusion {
     }
 
     /// CPU fallback. Clamp the column at the edges of the projection, as the
-    /// GPU sampler does, then ask the level for shelter at the particle height.
+    /// GPU sampler does, then ask the level for a roof over the particle. One
+    /// above the projection is not in it.
     pub fn sheltered(&self, around: &dyn Surroundings, [x, y, z]: [f32; 3]) -> bool {
         let Aabb { min, max } = self.bounds;
-        z < max[2] && around.sheltered([x.clamp(min[0], max[0]), y.clamp(min[1], max[1]), z])
+        z < max[2] && around.sheltered([x.clamp(min[0], max[0]), y.clamp(min[1], max[1]), z], max[2])
     }
 }
 

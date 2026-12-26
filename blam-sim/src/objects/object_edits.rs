@@ -6,6 +6,7 @@ use std::sync::Arc;
 use blam_tags::math::matrix_math::{compose, max_axis_scale, transform_point, transform_vector};
 use blam_tags::math::real_math::BoundingSphere;
 
+use crate::cubemaps::cubemap::ObjectCubemaps;
 use crate::devices::devices::DeviceRest;
 use crate::objects::object_placement::LevelObject;
 use crate::objects::object_states::ObjectLight;
@@ -125,6 +126,7 @@ pub struct ObjectStateEdit {
     pub light: Option<ObjectLight>,
     pub shown: Option<bool>,
     pub cluster: Option<Option<ClusterReference>>,
+    pub cubemaps: Option<ObjectCubemaps>,
     /// New placement data from the worker; resets the rest pose and functions.
     pub object: Option<Box<LevelObject>>,
 }

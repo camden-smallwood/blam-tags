@@ -33,12 +33,22 @@ pub struct OrbitProjection {
     /// `0..w`, reversed (near at `w`, far at 0), spread over the extended
     /// render distance; see [`depth_map_coefficients`].
     pub depth_map: [f32; 2],
-    /// `1 / eye` in scaled view units: `w = 1 + view.y · this`. 0.0 is the
-    /// orthographic view.
+    /// `1 / eye` in scaled view units: clip w goes as `1 + view.y · this`.
+    /// 0.0 has no eye at all; the orthographic page stands its eye far off
+    /// ([`OrbitingCamera::view_eye`]).
     pub perspective: f32,
 }
 
 impl OrbitProjection {
+    /// What the whole of clip space is multiplied by, which changes no
+    /// picture: it makes clip w the distance from the eye along the view in
+    /// world units, as it is in the games, whose soft fades subtract it from
+    /// the scene's. 1 where there is no eye.
+    pub fn clip_units(&self) -> f32 {
+        let scaled = self.perspective * self.scale;
+        if scaled > 0.0 { scaled.recip() } else { 1.0 }
+    }
+
     /// This camera drawing only `window` of its picture, `[x0, y0, x1, y1]`
     /// in the whole picture's clip space (-1 to 1 each way), onto a whole
     /// target: a snapshot's tile.
@@ -77,6 +87,13 @@ pub const PERSPECTIVE_FOV_Y: f32 =
 /// zoom on a level 1% left distant walls fighting.
 pub const PERSPECTIVE_NEAR_FRACTION: f32 = 0.05;
 
+/// How far off the orthographic view's eye stands, in radii of what it draws.
+/// Its soft fades need a distance from an eye like any other's. A point one
+/// radius behind the middle moves toward it by 1/256 of its place on screen;
+/// farther off, a float's last bits would show in what is measured from the
+/// eye at the deepest zoom.
+pub const ORTHOGRAPHIC_EYE_RADII: f32 = 256.0;
+
 /// How many depth windows of render distance the clip range covers, beyond
 /// the one the framing math is built around. Depth clipping is remapped —
 /// not the eye — so a larger margin costs only depth-buffer precision and
@@ -91,8 +108,8 @@ pub fn camera_light(yaw: f32, pitch: f32) -> [f32; 3] {
     unrotate_view_vector(yaw, pitch, LIGHT.map(|value| value / length))
 }
 
-/// The eye in model space, which the pass stages measure Fresnel from. An
-/// orthographic view has no eye, so one far away along the view axis stands in.
+/// The eye in model space, which the pass stages measure Fresnel from. A
+/// projection without one has a point far away along the view axis stand in.
 pub fn eye_position(camera: &OrbitProjection) -> [f32; 3] {
     let distance = if camera.perspective > 0.0 {
         1.0 / camera.perspective
@@ -107,7 +124,7 @@ pub fn eye_position(camera: &OrbitProjection) -> [f32; 3] {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ProjectedPoint {
     pub pos: RealPoint2d,
-    /// In front of the perspective near plane; always true orthographically.
+    /// In front of the near plane; true of all an orthographic view draws.
     pub in_front: bool,
 }
 
@@ -233,9 +250,17 @@ impl OrbitingCamera {
         (self.radius * 1.1).max(0.001) / (PERSPECTIVE_FOV_Y * 0.5).tan()
     }
 
-    /// `1 / eye` for perspective, 0 for the orthographic view.
+    /// Where the eye of this view stands, from the orbit point in scaled
+    /// view units: [`Self::eye_distance`], or for the orthographic view far
+    /// enough that its lines run parallel ([`ORTHOGRAPHIC_EYE_RADII`]).
+    pub fn view_eye(&self) -> f32 {
+        let eye = self.eye_distance();
+        if self.perspective { eye } else { eye.max(self.depth_radius * self.scale) * ORTHOGRAPHIC_EYE_RADII }
+    }
+
+    /// `1 / eye`: what clip w grows by with the view's depth.
     pub fn inverse_eye(&self) -> f32 {
-        if self.perspective { 1.0 / self.eye_distance() } else { 0.0 }
+        1.0 / self.view_eye()
     }
 
     /// The projection its vertex shader applies.
@@ -254,10 +279,7 @@ impl OrbitingCamera {
             // maps all depths inside clip space even when the orbit point
             // sits far from the bounds center.
             depth_scale: 1.0 / (self.depth_radius * self.scale * 1.05).max(0.001),
-            depth_map: depth_map_coefficients(
-                self.perspective
-                    .then(|| self.eye_distance() / (self.depth_radius * self.scale * 1.05).max(0.001)),
-            ),
+            depth_map: depth_map_coefficients(Some(self.view_eye() / (self.depth_radius * self.scale * 1.05).max(0.001))),
             perspective: self.inverse_eye(),
         }
     }
@@ -375,20 +397,25 @@ pub fn unrotate_view_vector(
 /// depth_scale` ([`OrbitProjection::depth_map`]).
 ///
 /// `t` is depth in units of the depth window, and the far plane sits at
-/// `t = K` ([`ORBIT_RENDER_DISTANCE`]) in both projections. Orthographic maps
-/// `[-K, K]` straight onto depth 1 to 0. Perspective takes `eye` — the eye's
-/// distance, in the same units — and is the line through `z(n) = w(n)` and
-/// `z(K) = 0`, with `w(t) = 1 + t / eye` and the near plane `n` just in
-/// front of the eye. `z / w` is monotone in `t` between them, so the depth
-/// test orders correctly however close the dolly brings the eye.
+/// `t = K` ([`ORBIT_RENDER_DISTANCE`]). `eye` is the eye's distance in the
+/// same units; the line goes through `z(n) = w(n)` and `z(K) = 0`, with
+/// `w(t) = 1 + t / eye` and the near plane `n` just in front of the eye, but
+/// no farther before the middle than the far plane is behind it (the
+/// orthographic view's eye stands well beyond that). `z / w` is monotone in
+/// `t` between them, so the depth test orders correctly however close the
+/// dolly brings the eye. Without an eye `[-K, K]` maps straight onto depth 1
+/// to 0.
 pub fn depth_map_coefficients(eye: Option<f32>) -> [f32; 2] {
     let k = ORBIT_RENDER_DISTANCE;
     let Some(eye) = eye.filter(|eye| eye.is_finite() && *eye > 0.0) else {
         return [-0.5 / k, 0.5];
     };
-    let near = -eye * (1.0 - PERSPECTIVE_NEAR_FRACTION);
-    // Clip w at the near plane is the fraction itself.
-    let x = -PERSPECTIVE_NEAR_FRACTION / (k - near);
+    // Just in front of the eye clip w is the fraction itself.
+    let (near, w) = match -eye * (1.0 - PERSPECTIVE_NEAR_FRACTION) {
+        near if near > -k => (near, PERSPECTIVE_NEAR_FRACTION),
+        _ => (-k, 1.0 - k / eye),
+    };
+    let x = -w / (k - near);
     [x, -x * k]
 }
 
@@ -418,20 +445,20 @@ mod tests {
     fn depth_remap_clips_at_the_near_and_far_planes_for_any_eye() {
         let k = ORBIT_RENDER_DISTANCE;
 
-        // Orthographic: w = 1, so z = t·x + y must go from 1 to 0 over
+        // Without an eye: w = 1, so z = t·x + y must go from 1 to 0 over
         // t ∈ [-K, K].
         let [x, y] = depth_map_coefficients(None);
         assert!(((-k) * x + y - 1.0).abs() < 1e-5);
         assert!((k * x + y).abs() < 1e-5);
 
-        // Perspective, from the default framing's eye down to a dolly deep
-        // inside a level.
-        for eye in [1.9, 0.5, 0.02, 0.0005] {
+        // From the orthographic view's eye and the default framing's down to
+        // a dolly deep inside a level.
+        for eye in [256.0, 9.0, 1.9, 0.5, 0.02, 0.0005] {
             let [x, y] = depth_map_coefficients(Some(eye));
             let z = |t: f32| t * x + y;
             let w = |t: f32| 1.0 + t / eye;
-            let near = -eye * (1.0 - PERSPECTIVE_NEAR_FRACTION);
-            assert!((z(near) - w(near)).abs() < 1e-4 * PERSPECTIVE_NEAR_FRACTION, "eye {eye}: near plane moved");
+            let near = (-eye * (1.0 - PERSPECTIVE_NEAR_FRACTION)).max(-k);
+            assert!((z(near) - w(near)).abs() < 1e-4 * w(near), "eye {eye}: near plane moved");
             assert!(z(k).abs() < 1e-6, "eye {eye}: far plane short of K");
             let samples = (0..=64)
                 .map(|step| near + (k - near) * step as f32 / 64.0)
@@ -516,8 +543,24 @@ mod tests {
         }
     }
 
+    /// The orthographic view's lines run parallel to the eye: what stands a
+    /// whole radius before or behind the middle is drawn where a point beside
+    /// the middle is, to a pixel of a 400 point viewport.
+    #[test]
+    fn orthographic_lines_run_parallel() {
+        for scale in [0.05, 1.0, 20.0, 400.0] {
+            let camera = camera(scale, false);
+            let across = 0.9 / scale;
+            let middle = screen_offset(&camera, [across, 0.0, 0.0]);
+            for deep in [-1.0, 1.0] {
+                let there = screen_offset(&camera, [across, deep, 0.0]);
+                assert!((there - middle).abs() < 1.0, "scale {scale} at {deep}: {there}, not {middle}");
+            }
+        }
+    }
+
     /// Overlays behind the eye are dropped rather than drawn stretched across
-    /// the viewport; the orthographic view has no eye and keeps everything.
+    /// the viewport; the orthographic view's eye stands behind them all.
     #[test]
     fn overlay_points_behind_the_eye_are_not_drawn() {
         let scale = 10.0;

@@ -10,7 +10,7 @@ use crate::effects::effect_world::{PartKey, WorldStep};
 use crate::effects::sort_bias::SortBias;
 use crate::game::world_clock::Discontinuity;
 use crate::math::random_math_halo1::CeRandom;
-use crate::objects::antennas::PosedWidget;
+use crate::objects::antennas::{PosedWidget, carrier_in_view};
 use crate::objects::object_attachments::Carried;
 use crate::objects::object_definitions::ObjectModel;
 use crate::objects::object_functions::names::FunctionName;
@@ -107,6 +107,8 @@ pub(crate) struct CeWidgets {
 
 struct WidgetRun {
     posed: PosedWidget<WidgetDefinition>,
+    /// A view draws the object it hangs on.
+    drawn: bool,
     permutations: Option<Arc<[Option<u16>]>>,
     markers: Vec<MarkerAt>,
     frames: Vec<[f32; 12]>,
@@ -140,7 +142,7 @@ impl CeWidgets {
             self.next += 1;
             let mut random = CeRandom::for_slot(key.slot as usize);
             self.parts.insert(key, WidgetRun {
-                posed: PosedWidget::new(widget), permutations: None, markers: Vec::new(), frames: Vec::new(),
+                posed: PosedWidget::new(widget), drawn: false, permutations: None, markers: Vec::new(), frames: Vec::new(),
                 glow_frames: [PosedMarker::default(); MOST_MARKERS], glow: RunningGlow::new(key.slot),
                 bolt_seed: random.bits(), random,
                 outputs: [0.0; 4], active: [false; 4], colors: [[1.0; 3]; 4],
@@ -159,8 +161,10 @@ impl CeWidgets {
                 run.bolt_seed = run.random.bits();
             }
         }
+        let planes: Vec<_> = cx.moment.eyes.iter().map(View::frustum).collect();
         for (&key, run) in &mut self.parts {
             run.posed.follow(cx);
+            run.drawn = run.posed.shown && carrier_in_view(&planes, cx.states, run.posed.carried.at.object);
             let markers_changed = run.follow_markers(cx.states);
             let object = run.posed.carried.at.object;
             let functions = FunctionName::HALO1_OUTPUTS.map(|name| cx.states.function(object, name));
@@ -180,14 +184,19 @@ impl CeWidgets {
                     };
                 }
                 let markers = &run.glow_frames[..run.frames.len().min(MOST_MARKERS)];
-                run.glow.prepare(glow, markers, &run.outputs, &mut self.glow);
+                if run.drawn {
+                    run.glow.prepare(glow, markers, &run.outputs, &mut self.glow);
+                }
             }
         }
         // 0x4BDE90: no widget update on a frame without a game tick. Visit
-        // each glow in creation order before any glow spends another tick.
+        // each glow in creation order before any glow spends another tick. A glow
+        // has no update of its own: its draw 0x735B70 steps it, so one whose
+        // object no view draws stands still.
         for _ in step.each_tick() {
             for run in self.parts.values_mut() {
                 match &*run.posed.carried.definition {
+                    WidgetDefinition::Glow(_) if !run.drawn => {}
                     WidgetDefinition::Glow(glow) => {
                         let markers = &run.glow_frames[..run.frames.len().min(MOST_MARKERS)];
                         run.glow.tick(glow, markers, &run.outputs, &mut self.glow);

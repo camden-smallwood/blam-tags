@@ -23,13 +23,15 @@ use blam_shade::interface::TextureKind;
 use blam_sim::objects::object_placement::ObjectIndex;
 use blam_sim::render::render_active_camo_reach::{ReachCamo, ReachCamoDraw};
 use blam_sim::render_methods::render_method_forms::ExternTexture;
+use blam_sim::scenario::scenario_constants::BspIndex;
 use blam_sim::scenario::scenario_zone_state::LoadedLevel;
+use blam_sim::structures::effect_decals_reach::EffectDecals;
 use blam_sim::structures::structure_instance_group_visibility_reach::instance_draws_single_pass;
 use blam_tags::math::real_math::BoundingSphere;
 
 use crate::rasterizer::rasterizer_render_targets::{DEPTH_CLEAR, HDR_FORMAT};
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
-use crate::rasterizer::rasterizer_stipple_reach::{SINGLE_PASS_BITS, WHOLE_LEVEL, fade_byte, pattern_stages};
+use crate::rasterizer::rasterizer_stipple_reach::{SINGLE_PASS_BITS, StipplePattern, WHOLE_LEVEL, fade_byte};
 use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_frame_slots::ReachSlot;
 use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList, StepContext, ViewContext};
@@ -52,7 +54,7 @@ use crate::render::render_visibility::VisibleSet;
 use crate::render::render_world::{SimWorld, WorldRef};
 use crate::render::views::game_views::{ReachGame, ReachView, ReachViewState};
 use crate::render_methods::gen3_entries::{ALBEDO, CAMO, CAMO_OPAQUE, DECAL, LIT, SINGLE_PASS, SINGLE_PASS_FAR, Z_PREPASS};
-use crate::render_methods::render_method_submit::{MaterialEntry, MaterialId, MaterialTexture, VertexKind};
+use crate::render_methods::render_method_submit::{EntryName, MaterialEntry, MaterialId, MaterialTexture, VertexKind};
 
 const ALBEDO_TARGET: TargetRef = TargetRef::Frame(TargetId::Albedo);
 const NORMAL_TARGET: TargetRef = TargetRef::Frame(TargetId::Normal);
@@ -71,6 +73,21 @@ const OBJECT_DECAL_REFERENCE: u32 = 0x80;
 /// Default reference of Reach stencil modes 0x1D and 0x1E (Sapien's table
 /// at 0x1423C5AE0); the coat sets this bit and the mask tests and clears it.
 const FUR_STENCIL_REFERENCE: u32 = 0x10;
+
+/// The baked light in the order of `render_static_lighting` (Sapien
+/// `0x140B74900`): objects with their coat (`0x140BB19A0`), the structure
+/// (`0x140B66B60`), the sky (`0x140BB2AC0`). The albedo goes the other way,
+/// structure first (`0x140B72E20`). The order shows where two of them lie at
+/// one depth: the lit pass takes equal depth and leaves it alone
+/// (`0x140B409B0`, mode 1), so the later one's light stays. Holes do not ask
+/// for it: a lit draw clips by its own alpha test, as its albedo draw does
+/// (`calc_alpha_test_ps` in the kit's `entry_points`).
+const LIT_ORDER: [(DrawableTags, u32, EntryName); 4] = [
+    (DrawableTags::OBJECT, OBJECT_BIT | WHOLE_LEVEL, LIT),
+    (DrawableTags::OBJECT, OBJECT_BIT | WHOLE_LEVEL, FUR_LIT),
+    (LEVEL, WHOLE_LEVEL, LIT),
+    (DrawableTags::SKY, OBJECT_BIT | WHOLE_LEVEL, LIT),
+];
 
 /// A structure instance hides others worth a depth pass: whole, larger than 0.4
 /// world units, nearer than 30 and not small in the picture (reach_tag_test
@@ -141,6 +158,7 @@ struct PlacedInstance {
 #[derive(Default)]
 pub(super) struct Surfaces {
     camouflage: Option<Arc<ReachCamo>>,
+    stipple: Option<StipplePattern>,
     /// By slot; `None` for what is no structure instance.
     instances: Vec<Option<PlacedInstance>>,
     /// Only looked up, never walked for the picture.
@@ -149,6 +167,9 @@ pub(super) struct Surfaces {
     /// scenario lies on. A decal over several instances is several slots, and
     /// each marks all of them (Sapien keeps up to 16).
     decals: Vec<(u32, Arc<[u32]>)>,
+    /// Each structure instance and a slot of it, ascending, for the decals that
+    /// effects leave.
+    slots: Vec<((BspIndex, u16), u32)>,
 }
 
 /// What one view draws of the instances and how.
@@ -167,8 +188,10 @@ struct Choice {
 
 impl Surfaces {
     /// `scene`: merged, every slot final. An object preview has no structure.
-    pub fn new(scene: &Scene, level: Option<(&LoadedLevel, &StructureLayer)>, camouflage: Option<Arc<ReachCamo>>) -> Self {
-        let mut out = Self { camouflage, ..Self::default() };
+    pub fn new(
+        scene: &Scene, level: Option<(&LoadedLevel, &StructureLayer)>, camouflage: Option<Arc<ReachCamo>>, stipple: Option<StipplePattern>,
+    ) -> Self {
+        let mut out = Self { camouflage, stipple, ..Self::default() };
         let Some((level, structure)) = level else { return out };
         out.instances.resize(structure.origins.instances.len(), None);
         let mut slots = HashMap::new();
@@ -233,6 +256,8 @@ impl Surfaces {
                 Some((slot, lies_on.get(&decal)?.clone()))
             })
             .collect();
+        out.slots = slots.into_iter().flat_map(|(key, slots)| slots.into_iter().map(move |slot| (key, slot))).collect();
+        out.slots.sort_unstable();
         out
     }
 
@@ -253,7 +278,7 @@ impl Surfaces {
     fn choose(&self, cx: &FrameContext<'_>) -> Choice {
         let eye = cx.input.view.position;
         let none: Arc<[u16]> = Arc::from([]);
-        let under_decals = self.under_decals(&cx.visible.set);
+        let under_decals = self.under_decals(&cx.visible.set, &cx.sim.decals);
         let lights: Vec<_> = cx.game.reach().into_iter().flat_map(moving_light_spheres).collect();
         let (mut far, mut far_parts, mut two_pass) = (Vec::new(), Vec::new(), Vec::new());
         let (mut prepass, mut fades) = (Vec::new(), Vec::new());
@@ -285,13 +310,17 @@ impl Surfaces {
         Choice { far, far_parts: by_slot(far_parts), prepass: by_slot(prepass), two_pass: by_slot(two_pass), fades: fades.into() }
     }
 
-    /// Slots of the instances that visible decals lie on, ascending.
-    fn under_decals(&self, visible: &VisibleSet) -> Vec<u32> {
+    /// Slots of the instances that visible decals lie on, ascending, with those
+    /// of every decal an effect `left`.
+    fn under_decals(&self, visible: &VisibleSet, left: &EffectDecals) -> Vec<u32> {
         let mut under = Vec::new();
-        if self.decals.is_empty() {
-            return under;
+        for piece in left.systems().flat_map(|system| &system.decals).flat_map(|decal| &decal.pieces) {
+            let Some(key) = piece.instance.map(|index| (piece.cluster.bsp, index)) else { continue };
+            let first = self.slots.partition_point(|(placed, _)| *placed < key);
+            under.extend(self.slots[first..].iter().take_while(|(placed, _)| *placed == key).map(|(_, slot)| *slot));
         }
-        for &(slot, fade) in &visible.instances {
+        let placed: &[(u32, f32)] = if self.decals.is_empty() { &[] } else { &visible.instances };
+        for &(slot, fade) in placed {
             if fade > 0.0
                 && let Ok(at) = self.decals.binary_search_by_key(&slot, |(slot, _)| *slot)
             {
@@ -343,8 +372,8 @@ impl Surfaces {
                 )
             },
         );
-        if patterns.first {
-            for stage in pattern_stages(StageId::StipplePattern) {
+        if let Some(stipple) = self.stipple.as_ref().filter(|_| patterns.first) {
+            for stage in stipple.stages(&cx.input.view) {
                 out.push(ReachSlot::StipplePattern, stage);
             }
         }
@@ -387,16 +416,13 @@ impl Surfaces {
             });
         }
         out.push(ReachSlot::ObjectAlbedoDecals, object_decals(omit_camo.clone()));
-        if patterns.again {
-            for stage in pattern_stages(StageId::StipplePattern) {
+        if let Some(stipple) = self.stipple.as_ref().filter(|_| patterns.again) {
+            for stage in stipple.stages(&cx.input.view) {
                 out.push(ReachSlot::StippleAgain, stage);
             }
         }
-        for (tags, reference, entry, parts) in [
-            (LEVEL, WHOLE_LEVEL, LIT, Some(choice.two_pass)),
-            (MODELS, OBJECT_BIT | WHOLE_LEVEL, LIT, omit_camo.clone()),
-            (DrawableTags::OBJECT, OBJECT_BIT | WHOLE_LEVEL, FUR_LIT, omit_camo),
-        ] {
+        for (tags, reference, entry) in LIT_ORDER {
+            let parts = if tags == LEVEL { Some(choice.two_pass.clone()) } else { omit_camo.clone() };
             out.push(
                 ReachSlot::StaticLighting,
                 StageDesc {

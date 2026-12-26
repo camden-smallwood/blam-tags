@@ -39,6 +39,9 @@ struct HudFont {
     glyphs: HashMap<char, Glyph>,
     /// How many HUD units a texel covers.
     units_per_texel: f32,
+    /// Halo CE's digits: their color is added whatever their alpha, which
+    /// only covers what is behind.
+    adds: bool,
 }
 
 /// The fonts and HUD messages a HUD's text widgets read, by font id.
@@ -105,7 +108,7 @@ impl HudText {
             let fonts = wanted.into_iter().filter_map(|(slot, characters)| {
                 let font = h2_font(tags, slot)?;
                 let glyphs = characters.into_iter().filter_map(|character| Some((character, font.glyph(character)?))).collect();
-                Some((slot, HudFont { info: font.info, glyphs, units_per_texel: 1.0 }))
+                Some((slot, HudFont { info: font.info, glyphs, units_per_texel: 1.0, adds: false }))
             }).collect();
             return Self { fonts, messages };
         }
@@ -121,7 +124,7 @@ impl HudText {
                     .filter_map(|character| Some((character, package.glyph(index, character)?)))
                     .collect();
                 let units_per_texel = 1.0 / info.scale.max(1) as f32;
-                Some((id, HudFont { info: info.clone(), glyphs, units_per_texel }))
+                Some((id, HudFont { info: info.clone(), glyphs, units_per_texel, adds: false }))
             })
             .collect();
         Self { fonts, messages }
@@ -184,7 +187,8 @@ impl HudText {
                         break;
                     }
                     let source = &glyph.rgba[(row * glyph.width + column) * 4..][..4];
-                    blend_over(&mut rgba[(y * width + x) * 4..][..4], source);
+                    let target = &mut rgba[(y * width + x) * 4..][..4];
+                    if font_data.adds { add_over(target, source) } else { blend_over(target, source) }
                 }
             }
             pen += glyph.advance;
@@ -285,7 +289,16 @@ fn ce_digits(tags: &Tags) -> Option<HudFont> {
     }
     glyphs.remove(&' ');
     let info = FontInfo { name: path, ascent, descent: 0, scale: texels };
-    Some(HudFont { info, glyphs, units_per_texel: 1.0 / texels as f32 })
+    Some(HudFont { info, glyphs, units_per_texel: 1.0 / texels as f32, adds: true })
+}
+
+/// `source` added to `target` where its alpha leaves it, as Halo CE blends
+/// its sprites (One, InvSrcAlpha).
+fn add_over(target: &mut [u8], source: &[u8]) {
+    let left = 1.0 - f32::from(source[3]) / 255.0;
+    for (under, over) in target.iter_mut().zip(source) {
+        *under = (f32::from(*over) + f32::from(*under) * left).round().min(255.0) as u8;
+    }
 }
 
 /// `source` laid over `target`, both straight-alpha RGBA.
@@ -353,5 +366,14 @@ mod tests {
         let mut target = [0, 0, 0, 0];
         blend_over(&mut target, &[255, 128, 0, 255]);
         assert_eq!(target, [255, 128, 0, 255]);
+    }
+
+    #[test]
+    fn a_digits_glow_is_kept_where_its_alpha_is_nothing() {
+        let mut target = [10, 0, 0, 100];
+        add_over(&mut target, &[20, 30, 0, 0]);
+        assert_eq!(target, [30, 30, 0, 100]);
+        add_over(&mut target, &[1, 2, 3, 255]);
+        assert_eq!(target, [1, 2, 3, 255]);
     }
 }

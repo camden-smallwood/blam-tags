@@ -13,7 +13,7 @@ use crate::effects::effects::times::ONE_TICK;
 use crate::effects::particles::emitter::{Emitter, EmitterScales, ParticleTrigger, particle_radius};
 use crate::effects::particles::look::ParticleLook;
 use crate::effects::particles::property::LodScaling;
-use crate::effects::particles::rules::{POSTPROCESS_EPSILON, ParticleRules, ParticleUpdate, any_flag};
+use crate::effects::particles::rules::{POSTPROCESS_EPSILON, ParticleRules, any_flag};
 use crate::effects::particles::sim::SystemSeeding;
 use crate::effects::particles_halo2::read_h2_system_parts;
 use crate::effects::sort_bias::SortBias;
@@ -199,6 +199,15 @@ pub struct Offscreen {
     pub releases: bool,
 }
 
+impl Offscreen {
+    /// Whether it pulses off the screen under the level's throttle
+    /// (`none_offscreen`: its `disable particles continue offscreen`; Halo 4
+    /// 0x1409C1250).
+    pub(crate) fn goes_on(self, none_offscreen: bool) -> bool {
+        self.continues && (self.ignores_throttles || !none_offscreen)
+    }
+}
+
 /// A system's `lod always 1.0`, and what older layouts label it.
 const LOD_ALWAYS_ONE: [&str; 3] = ["lod always 1.0", "ignore lod (render always)", "lod always 1"];
 
@@ -226,7 +235,8 @@ impl Offscreen {
 }
 
 /// A system's `far fade range` and `far fade cutoff` as Halo 4's
-/// `c_particle_system_definition::postprocess_block_proc` (X 0x83825B20)
+/// `c_particle_system_definition::postprocess_block_proc` (X 0x83825B20; MCC
+/// Sapien 0x140A53360, Halo 2 Anniversary's 0x140A51C40)
 /// leaves them for `SetMaterialRenderState`'s
 /// `vsRenderState.fade.farRange_farCutoff`: the range at least 1e-4, a
 /// cutoff under 1e-4 taken as 10000 (no fade).
@@ -406,14 +416,10 @@ impl ParticleSystemDefinition {
     /// Where a view's portals test a part of it that stands at `location`.
     /// Nothing for an `expensive visibility` system: Halo 2's Sapien
     /// (0x786680) tests its sphere against the whole view (0x7F07D0), not
-    /// against its cluster's region (0x6737D0, 0x790190).
+    /// against its cluster's region (0x6737D0, 0x790190). One outside the map
+    /// is passed over either way (0x786D30).
     pub fn walk_location(&self, location: PartLocation) -> PartLocation {
-        if self.expensive_visibility { PartLocation::Unknown } else { location }
-    }
-
-    /// Whether all its particles are moved by the card in the game.
-    pub fn runs_on_gpu(&self) -> bool {
-        self.emitters.iter().all(|emitter| emitter.update == ParticleUpdate::Gpu)
+        if self.expensive_visibility && location != PartLocation::Outside { PartLocation::Unknown } else { location }
     }
 
     /// A weather effect's system (`effect_new_weather` sets
@@ -527,6 +533,7 @@ mod expensive_visibility_tests {
         assert_eq!(plain.walk_location(PartLocation::Outside), PartLocation::Outside);
         let expensive = ParticleSystemDefinition { expensive_visibility: true, ..plain };
         assert_eq!(expensive.walk_location(cluster), PartLocation::Unknown);
+        assert_eq!(expensive.walk_location(PartLocation::Outside), PartLocation::Outside, "0x786D30 asks for a cluster first");
     }
 }
 

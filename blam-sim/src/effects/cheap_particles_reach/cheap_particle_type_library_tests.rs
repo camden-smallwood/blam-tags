@@ -1,5 +1,4 @@
-//! The type library's compile, Halo 4's turbulence types, and the libraries
-//! the kits ship.
+//! The type library's compile and the libraries the kits ship.
 
 use std::sync::Arc;
 
@@ -44,21 +43,8 @@ fn a_type_compiles_to_its_five_rows() {
     let compiled = other.compiled(9, 14, false);
     assert_eq!(compiled.rows[COLLISION][3], 3.0);
     assert_eq!(compiled.rows[RENDER][0], 0.5 / 14.0, "a texture out of range is the first");
-    assert_eq!(compiled.texture, 0);
     assert_eq!(compiled.rows[RENDER][3], 0.5, "velocity facing keeps its sign");
     assert_eq!(compiled.rows[FADE][3], 10_000.0, "held to 1e-4 left");
-}
-
-/// Halo 4's turbulence type is a place in an array of eight: the layer is the
-/// type, the transform `(int)(4.0 * turbulenceType)` (the kit's
-/// `cheap_particles_update.material_shader`) only type 0's.
-#[test]
-fn halo_4_takes_its_turbulence_layer_and_transform_as_the_shader_does() {
-    let place = |kind: usize| (kind as f32 + 0.5) / MOST_TURBULENCE_TYPES as f32;
-    assert_eq!(turbulence_of(place(0)), (0, 0));
-    assert_eq!(turbulence_of(place(1)), (1, 0), "type 1 borrows type 0's transform");
-    assert_eq!(turbulence_of(place(2)), (2, 1));
-    assert_eq!(turbulence_of(place(3)), (3, 1));
 }
 
 /// That every row of every type of `library` is its compile in the type
@@ -100,6 +86,7 @@ fn kit_the_type_table_matches_the_shipped_type_texture() {
     assert_eq!(size, [256, 8]);
     assert_eq!(assert_type_texture(&library, &pixels), 300);
     assert!(library.render.is_some(), "the render texture array is named");
+    assert!(matches!(library.turbulence_map, CheapTurbulenceMap::One(_)));
 }
 
 /// With `BLAM_TEST_H4EK`: Halo 4's shipped type texture is the compile of its
@@ -116,6 +103,7 @@ fn kit_halo_4s_type_table_matches_the_shipped_type_texture() {
     let (pixels, _) = shipped_type_texture(&tags, r"fx\cheap_particles\global_type_texture");
     assert_eq!(assert_type_texture(&library, &pixels), 760);
     assert!(library.render.is_some(), "the render texture array is named");
+    assert!(matches!(library.turbulence_map, CheapTurbulenceMap::Layers(_)));
 }
 
 /// With `BLAM_TEST_HREK` and `BLAM_TEST_H4EK`: the library every cheap

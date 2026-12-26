@@ -167,6 +167,8 @@ pub(crate) struct PreparedDraw {
     /// The rows of the instances, which the shaders read by `instance_index`;
     /// for a mesh with a stream of its own instances, elements of that.
     pub instance_range: Range<u32>,
+    /// The counts of [`DrawStage::indirect`], in place of both ranges.
+    pub indirect: Option<Arc<wgpu::Buffer>>,
     /// `None`: the stage's own.
     pub stencil: Option<u32>,
     pub blend: Option<[f64; 4]>,
@@ -1415,13 +1417,13 @@ struct Groups {
     uniform_sizes: [u64; 5],
     /// Those that hold a target of the frame or a part of the ring.
     brief: Table<GroupKey, MadeGroup>,
-    /// The depth of a target, without its stencil.
-    depths: Table<wgpu::Texture, wgpu::TextureView>,
+    /// The depth of a target without its stencil, or the stencil alone.
+    aspects: Table<(wgpu::Texture, wgpu::TextureAspect), wgpu::TextureView>,
 }
 
 impl Groups {
     fn new() -> Self {
-        Self { kept: Table::new(), uniforms: Table::new(), uniform_sizes: [0; 5], brief: Table::new(), depths: Table::new() }
+        Self { kept: Table::new(), uniforms: Table::new(), uniform_sizes: [0; 5], brief: Table::new(), aspects: Table::new() }
     }
 
     fn follow_uniforms(&mut self, written: &Written) {
@@ -1469,16 +1471,17 @@ impl Groups {
         table.get(at).clone().map_err(CreateError::Invalid)
     }
 
-    fn depth_of(&mut self, target: &GpuTexture, now: u64) -> wgpu::TextureView {
-        let at = self.depths.find(&target.texture, now).unwrap_or_else(|| {
+    fn aspect_of(&mut self, target: &GpuTexture, aspect: wgpu::TextureAspect, now: u64) -> wgpu::TextureView {
+        let key = (target.texture.clone(), aspect);
+        let at = self.aspects.find(&key, now).unwrap_or_else(|| {
             let view = target.texture.create_view(&wgpu::TextureViewDescriptor {
-                label: Some("frame depth"),
-                aspect: wgpu::TextureAspect::DepthOnly,
+                label: Some("frame depth or stencil"),
+                aspect,
                 ..Default::default()
             });
-            self.depths.add(target.texture.clone(), view, now)
+            self.aspects.add(key, view, now)
         });
-        self.depths.get(at).clone()
+        self.aspects.get(at).clone()
     }
 }
 
@@ -1789,7 +1792,7 @@ impl DrawStore {
         }
         let since = app_frame.saturating_sub(KEPT_BRIEF_FRAMES);
         self.groups.brief.sweep(since, drop);
-        self.groups.depths.sweep(since, drop);
+        self.groups.aspects.sweep(since, drop);
         // Every block is made again from what it shows, so a buffer that is
         // mostly holes is not mended but begun anew.
         if self.still.rest() | self.moving.rest() {
@@ -2447,6 +2450,18 @@ struct Answer {
     texel_reads: Option<Arc<TexelReads>>,
 }
 
+/// The vertices a mesh is bound with.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Face {
+    /// Its own, for whichever instance.
+    Still,
+    /// Its own and the shapes of this instance's face behind them, for a pass
+    /// of the game.
+    Streamed(u32),
+    /// Those of this instance's face, already moved, for a shader of ours.
+    Moved(u32),
+}
+
 /// The block group of draws: its layout, what is bound of each block, and
 /// whether the material's lies among those that move.
 type BlocksKey = (u64, [u32; 4], bool);
@@ -2473,7 +2488,7 @@ struct Binder<'a> {
     indices: IndexBindings,
     meshes: Vec<MeshBuffers>,
     vertices: Vec<(wgpu::Buffer, Range<u64>)>,
-    mesh_places: HashMap<(MeshId, Option<u32>), usize, Quick>,
+    mesh_places: HashMap<(MeshId, Face), usize, Quick>,
     vertex_only: VertexOnly,
     /// By [`Bound::answer`]; an error is a text about the draws.
     answers: Vec<Result<Answer, String>>,
@@ -2553,13 +2568,13 @@ impl Binder<'_> {
         if self.need == Need::Warm {
             // Keep shared static geometry ready for camera turns. Dynamic
             // streams and bind groups belong only to a submitted frame.
-            if !meshless && !self.mesh_places.contains_key(&(id, None)) {
+            if !meshless && !self.mesh_places.contains_key(&(id, Face::Still)) {
                 let desc = &self.work.world.mesh(id).desc;
                 let streamed = self.work.dynamic.get(id).is_some_and(|made| made.indices.is_some()) && desc.streams.is_empty();
                 if vertex_only || !streamed {
                     self.caches.warm_mesh(desc, vertex_only)?;
                 }
-                self.mesh_places.insert((id, None), 0);
+                self.mesh_places.insert((id, Face::Still), 0);
             }
             let at = self.answer(drawn)?;
             let Ok(answer) = &self.answers[at] else { return Ok(None) };
@@ -2577,7 +2592,7 @@ impl Binder<'_> {
         } else {
             None
         };
-        let mesh = if meshless || vertex_only { None } else { Some(self.mesh(id, drawn.slot)?) };
+        let mesh = if meshless || vertex_only { None } else { Some(self.mesh(id, drawn.slot, drawn.planned.pass.pass.layout)?) };
         let at = self.answer(drawn)?;
         let Ok(answer) = &self.answers[at] else { return Ok(None) };
         let (layout, waits) = (Arc::clone(&answer.layout), answer.waits);
@@ -2632,6 +2647,7 @@ impl Binder<'_> {
             mesh.map_or(0..0, |mesh| mesh.vertices.clone())
         };
 
+        let indirect = self.indirect(drawn)?;
         let rows = self.rows(&layout)?;
         let (blocks, offsets, offset_count) = self.blocks(drawn, &layout)?;
         Ok(Some(PreparedDraw {
@@ -2643,6 +2659,7 @@ impl Binder<'_> {
             indices,
             index_range,
             instance_range: drawn.instances.clone(),
+            indirect,
             stencil,
             blend,
             scissor,
@@ -2653,12 +2670,29 @@ impl Binder<'_> {
         }))
     }
 
-    /// The number of the mesh's buffers.
-    fn mesh(&mut self, id: MeshId, slot: u32) -> Result<usize, CreateError> {
+    /// The buffer that says how much this draw draws, where its stage has one
+    /// for the instance.
+    fn indirect(&self, drawn: &Drawn<'_>) -> Result<Option<Arc<wgpu::Buffer>>, CreateError> {
+        let Some(counted) = self.work.draw_stage(drawn.stage).and_then(|draw| draw.indirect.as_deref()) else { return Ok(None) };
+        let Ok(at) = counted.0.binary_search_by_key(&drawn.slot, |(slot, _)| *slot) else { return Ok(None) };
+        // The shader that counts writes no first instance: it is 0.
+        if drawn.instances != (0..1) {
+            return Err(CreateError::Invalid("an indirect draw has no row of its instance".to_owned()));
+        }
+        counted.0[at].1.buffer(self.gpu).map(Some)
+    }
+
+    /// The number of the mesh's buffers for a pass that reads `layout`.
+    fn mesh(&mut self, id: MeshId, slot: u32, layout: VertexLayoutId) -> Result<usize, CreateError> {
         let desc = &self.work.world.mesh(id).desc;
         let made = self.work.dynamic.get(id);
         let facial = if made.is_none() { super::render_facial::sample(self.work.world, desc, slot) } else { None };
-        let key = (id, facial.map(|_| slot));
+        let face = match facial {
+            None => Face::Still,
+            Some(_) if desc.blendshaped_layout_id() == Some(layout) => Face::Streamed(slot),
+            Some(_) => Face::Moved(slot),
+        };
+        let key = (id, face);
         if let Some(&at) = self.mesh_places.get(&key) {
             return Ok(at);
         }
@@ -2692,8 +2726,19 @@ impl Binder<'_> {
 
         let part = |binding: &MeshBinding| (wgpu::Buffer::clone(&binding.buffer), binding.offset..binding.offset + binding.size);
         let (mut own_vertices, own_indices) = own.unzip();
-        if let Some(bytes) = facial.and_then(|sample| super::render_facial::vertices(desc, sample)) {
-            own_vertices = Some(self.uploads.write(self.gpu, RingUse::Vertex, &bytes)?);
+        let mut shapes = None;
+        match (face, facial) {
+            (Face::Moved(_), Some(sample)) => {
+                if let Some(bytes) = super::render_facial::vertices(desc, sample) {
+                    own_vertices = Some(self.uploads.write(self.gpu, RingUse::Vertex, &bytes)?);
+                }
+            }
+            (Face::Streamed(_), Some(sample)) => {
+                let bytes = super::render_facial::stream(desc, sample)
+                    .ok_or_else(|| CreateError::Invalid("its face has no shape for one of its vertices".to_owned()))?;
+                shapes = Some(self.uploads.write(self.gpu, RingUse::Vertex, &bytes)?);
+            }
+            (Face::Still | Face::Moved(_) | Face::Streamed(_), _) => {}
         }
         let (indices, first, count) = match (own_indices.flatten(), &held) {
             (Some((slice, count)), _) => ((slice.buffer, wgpu::IndexFormat::Uint32, slice.range), 0, count),
@@ -2707,6 +2752,7 @@ impl Binder<'_> {
         let first_stream = own_vertices.map(|slice| (slice.buffer, slice.range)).or_else(|| held.as_ref().map(|mesh| part(&mesh.vertices)));
         let start = self.vertices.len();
         self.vertices.extend(first_stream.into_iter().chain(held.iter().flat_map(|mesh| mesh.streams.iter().map(part))));
+        self.vertices.extend(shapes.map(|slice| (slice.buffer, slice.range)));
         if self.vertices[start..].iter().any(|(_, range)| range.is_empty()) {
             self.vertices.truncate(start);
         }
@@ -2900,7 +2946,16 @@ impl Binder<'_> {
         let Some(held) = self.compiled.target_at(stage, target).and_then(|at| targets.get(at)) else {
             return refuse("which the frame does not have");
         };
-        let view = if held.format.has_depth_aspect() { self.groups.depth_of(held, self.work.now) } else { held.view.clone() };
+        let view = if of.sampled == Sampled::Uint && held.format.is_depth_stencil_format() {
+            if !held.format.has_stencil_aspect() {
+                return refuse("whose format has no stencil");
+            }
+            self.groups.aspect_of(held, wgpu::TextureAspect::StencilOnly, self.work.now)
+        } else if held.format.has_depth_aspect() {
+            self.groups.aspect_of(held, wgpu::TextureAspect::DepthOnly, self.work.now)
+        } else {
+            held.view.clone()
+        };
         Ok((view, target_filters(self.gpu, held)))
     }
 
@@ -2933,7 +2988,7 @@ impl Binder<'_> {
                 return Err(CreateError::Invalid(format!("it reads the storage buffer {binding}, which nobody gave")));
             };
             places.push(*binding);
-            if !bound.streams {
+            if !bound.streams || data.is_filled_by_a_shader() {
                 parts.push(Part::Buffer(wgpu::Buffer::clone(&data.buffer(self.gpu)), 0, None));
                 continue;
             }
@@ -2978,7 +3033,8 @@ impl Binder<'_> {
                         let buffers = if own.layout == *PLACEHOLDER_LAYOUT {
                             Vec::new()
                         } else {
-                            self.work.world.mesh(drawn.planned.mesh).desc.buffer_descs()
+                            let desc = &self.work.world.mesh(drawn.planned.mesh).desc;
+                            if desc.blendshaped_layout_id() == Some(own.layout) { desc.blendshaped_buffer_descs() } else { desc.buffer_descs() }
                         };
                         let bind_group_layouts = layout.bind_group_layouts();
                         let stage = self.work.stage(drawn.stage).id;

@@ -75,6 +75,20 @@ impl EffectTimes {
         (since_start < pass.begins()).then(|| ((since_start - pass.start) / f64::from(pass.delay)) as f32)
     }
 
+    /// Event `event`'s age, 0 to 1, for what is drawn of it also while it does
+    /// not run: 1 once it is through, and from 0 again over the length of the
+    /// pass before while it waits for its next one. An event of no length is
+    /// always seen at 0. None before it began at all.
+    pub(super) fn kept_age(&self, event: usize, since_start: f64) -> Option<f32> {
+        let pass = self.rolls.last_begun(event, since_start)?;
+        if pass.duration <= self.rolls.draws().tick {
+            return Some(0.0);
+        }
+        let waits = self.rolls.under_way(event, since_start).filter(|next| since_start < next.begins());
+        let from = waits.map_or(pass.begins(), |next| next.start);
+        Some((((since_start - from) / f64::from(pass.duration)) as f32).min(1.0))
+    }
+
     /// Seconds into the run that event `event` begins for the first time, its
     /// delay over: none where it never does.
     pub fn begins_at(&self, event: usize) -> Option<f32> {

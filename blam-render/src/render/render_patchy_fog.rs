@@ -7,7 +7,7 @@ use blam_shade::interface::TextureKind;
 use blam_shade::shader_library::engine_shaders::HALO3_PATCHY_FOG;
 use blam_shade::uniform_writer::UniformValue;
 use blam_sim::game::game_rules::GameRules;
-use blam_sim::render::render_view::{Mat4, View};
+use blam_sim::render::render_view::View;
 use blam_sim::render_methods::render_method_forms::DefaultImage;
 use blam_sim::scenario::scenario_zone_state::LoadedLevel;
 use blam_sim::sky_atm::atmosphere::setting_weights;
@@ -73,13 +73,18 @@ impl PatchyFog {
         let (apply, prepass) = if classic {
             (halo3_pass(build, noise).map_err(LoadError::Failed)?, None)
         } else {
-            let (apply, prepass) = reach::passes(noise).map_err(LoadError::Failed)?;
-            (apply, Some(prepass))
+            match reach::passes(build, noise) {
+                Ok((apply, prepass)) => (apply, Some(prepass)),
+                Err(why) => {
+                    cx.note(format!("the patchy fog is left out: {why}"));
+                    return Ok(None);
+                }
+            }
         };
         let material = Arc::new(SortedFog { apply, prepass, sort, distance: globals.transparent_sort_distance });
         request_ahead(cx.sink, &*material);
         let material = sink.material(MaterialEntry { passes: material, origin: None, wants_scope_camera: false });
-        let mesh = if classic { halo3_quad(material) } else { reach::triangle(material) };
+        let mesh = if classic { halo3_quad(material) } else { reach::quad(material) };
         cx.sink.mesh(&mesh);
         let mesh = sink.mesh(mesh);
         // Level visibility keeps uncluttered sky rows across the cluster walk.
@@ -105,6 +110,9 @@ impl PatchyDraw {
         let rules = GameRules::of(Some(self.game)).sky;
         state.advance(&self.globals, &patchy, &camera, cx.dt, true);
         out.constants = patchy_constants(rules, &self.globals, &patchy, state, &camera);
+        if self.game != GameId::HaloReach {
+            out.quad = out.constants.as_ref().map(|_| (cx.world.instance(self.slot).mesh, halo3_vertices(view).into()));
+        }
         out.sort = out.constants.as_ref().map(|_| SortKey { layer: SortLayer(self.globals.sort_layer as u8), region: 0, z_sort: -self.globals.transparent_sort_distance });
     }
 }
@@ -221,26 +229,35 @@ fn halo3_layout() -> VertexLayout {
     VertexLayout { stride: 24, attributes: vec![attribute("POSITION0", VertexFormat::Float32x4, 0), attribute("TEXCOORD0", VertexFormat::Float32x2, 16)] }
 }
 
+/// The corners of the screen in the shader's texture coordinates.
+const HALO3_CORNERS: [[f32; 2]; 4] = [[-1.0, 1.0], [-1.0, -1.0], [1.0, -1.0], [1.0, 1.0]];
+
+/// Its vertices are each view's own ([`halo3_vertices`]); these only give the
+/// buffer its size.
 fn halo3_quad(material: MaterialId) -> MeshDesc {
-    let vertices: Vec<_> = [[-1.0f32, 1.0], [-1.0, -1.0], [1.0, -1.0], [1.0, 1.0]]
-        .into_iter().flat_map(|[x, y]| [x, y, 1.0, 1.0, x, y]).flat_map(f32::to_le_bytes).collect();
+    let vertices = vec![0u8; HALO3_CORNERS.len() * halo3_layout().stride as usize];
     let mut part = MeshPart::new(0, 6, material);
     part.kind = PartKind::Transparent;
     MeshDesc::new(halo3_layout(), vertices, vec![0u32, 1, 2, 0, 2, 3], vec![part], Aabb { min: [-1.0, -1.0, 1.0], max: [1.0; 3] })
 }
 
-fn world(view: &View) -> Mat4 {
+/// The quad over the view, one unit ahead of its eye, in the world: the shader
+/// takes the direction to a pixel from it.
+fn halo3_vertices(view: &View) -> Vec<u8> {
     let forward = view.forward;
     let right = unit_or_unchanged(cross(forward, [0.0, 0.0, 1.0]));
     let up = cross(right, forward);
     let p = &view.projection;
-    let [x, y, z] = view.position;
-    [
-        [right[0] / p[0][0], right[1] / p[0][0], right[2] / p[0][0], 0.0],
-        [up[0] / p[1][1], up[1] / p[1][1], up[2] / p[1][1], 0.0],
-        [forward[0], forward[1], forward[2], 0.0],
-        [x, y, z, 1.0],
-    ]
+    HALO3_CORNERS
+        .into_iter()
+        .flat_map(|[u, v]| {
+            let [x, y, z]: [f32; 3] = std::array::from_fn(|axis| {
+                view.position[axis] + forward[axis] + right[axis] * u / p[0][0] + up[axis] * v / p[1][1]
+            });
+            [x, y, z, 1.0, u, v]
+        })
+        .flat_map(f32::to_le_bytes)
+        .collect()
 }
 
 fn halo3_pass(cx: &MaterialBuild<'_>, noise: MaterialTexture) -> Result<Arc<ShaderPass>, String> {
@@ -252,7 +269,7 @@ fn halo3_pass(cx: &MaterialBuild<'_>, noise: MaterialTexture) -> Result<Arc<Shad
         .texture("tex_noise", noise)
         .texture("tex_scene_depth", MaterialTexture::frame(TargetRef::Depth, SamplerState::point_clamp()))
         .draw_values(&[
-            "baboon_patchy_world", "inverse_z_transform", "texcoord_basis", "attenuation_data", "eye_position", "window_pixel_bounds",
+            "inverse_z_transform", "texcoord_basis", "attenuation_data", "eye_position", "window_pixel_bounds",
             "sheet_fade_factors0", "sheet_fade_factors1", "sheet_depths0", "sheet_depths1",
             "tex_coord_transform0", "tex_coord_transform1", "tex_coord_transform2", "tex_coord_transform3",
             "tex_coord_transform4", "tex_coord_transform5", "tex_coord_transform6", "tex_coord_transform7",
@@ -261,14 +278,12 @@ fn halo3_pass(cx: &MaterialBuild<'_>, noise: MaterialTexture) -> Result<Arc<Shad
         ], Arc::new(|draw, slots| {
             let Some(view) = draw.frame.game.halo3() else { return };
             let Some(c) = &view.patchy.constants else { return };
-            let matrix = world(draw.view);
-            slots.set(0, UniformValue::Matrix(&std::array::from_fn(|i| matrix[i / 4][i % 4])));
             let inverse_z = halo3_inverse_z(draw.view.depth_to_distance());
             let rows = [inverse_z, c.texcoord_basis, c.attenuation_data, c.eye_position, [0.5; 4],
                 c.sheet_fade_factors[0], c.sheet_fade_factors[1], c.sheet_depths[0], c.sheet_depths[1]];
             let [s0, s1, s2, s3, _, s5, extra] = view.fog;
             for (index, row) in rows.into_iter().chain(c.tex_coord_transform).chain([s0, s1, s2, s3, s5, extra]).enumerate() {
-                slots.set(index + 1, UniformValue::Vec4(row));
+                slots.set(index, UniformValue::Vec4(row));
             }
         })).build()
 }
@@ -281,6 +296,22 @@ fn halo3_inverse_z([numerator_bias, numerator_scale, denominator_bias, denominat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_classic_quad_covers_the_view_one_unit_ahead() {
+        let camera = GameRules::of(Some(GameId::Halo3)).camera;
+        let view = blam_sim::camera::flying_camera::FlyingCamera::default().view(camera, [1200, 720]);
+        let vertices = halo3_vertices(&view);
+        assert_eq!(vertices.len(), halo3_quad(MaterialId(0)).vertices.bytes().len());
+        for (vertex, corner) in vertices.as_chunks::<24>().0.iter().zip(HALO3_CORNERS) {
+            let value = |at: usize| f32::from_le_bytes(std::array::from_fn(|byte| vertex[4 * at + byte]));
+            let position = [value(0), value(1), value(2)];
+            let clip = view.clip(position);
+            assert!((clip[3] - 1.0).abs() < 1e-3, "{clip:?}");
+            assert!((clip[0] / clip[3] - corner[0]).abs() < 1e-3 && (clip[1] / clip[3] - corner[1]).abs() < 1e-3, "{clip:?} at {corner:?}");
+            assert_eq!([value(3), value(4), value(5)], [1.0, corner[0], corner[1]]);
+        }
+    }
 
     #[test]
     fn the_classic_shader_decodes_both_finite_planes() {

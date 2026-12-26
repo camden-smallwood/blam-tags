@@ -301,8 +301,9 @@ pub struct CameraFxRow {
     pub force_exposure: bool,
     pub force_auto_exposure: bool,
     pub override_exposure_bounds: bool,
+    /// Replaces the inherent bloom and the intensity. No game reads the flag
+    /// `override bloom intensity`.
     pub override_inherent_bloom: bool,
-    pub override_bloom_intensity: bool,
     /// In stops, as the bounds.
     pub forced_exposure: f32,
     /// `exposure min`, `exposure max`.
@@ -356,7 +357,6 @@ impl CameraFxRow {
             force_auto_exposure: flag("force auto-exposure"),
             override_exposure_bounds: flag("override exposure bounds"),
             override_inherent_bloom: flag("override inherent bloom"),
-            override_bloom_intensity: flag("override bloom intensity"),
             forced_exposure: e.real("forced exposure"),
             exposure_bounds: (e.real("exposure min"), e.real("exposure max")),
             inherent_bloom: e.real("inherent bloom"),

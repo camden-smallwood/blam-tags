@@ -25,13 +25,22 @@ use crate::shader_library::{ShaderFault, ShaderFaultKind, ShaderFile, ShaderSour
 
 /// Where the kit has them.
 const FOLDER: &str = "shaders\\fx\\";
+/// Samplers the game sets a `MipLODBias` on: the file, the texture's slot, and
+/// the register's component the draw leaves the bias in. wgpu's samplers have
+/// none, so the sample takes it.
+const SAMPLER_BIASES: [(&str, u32, &str); 1] = [("transparent_water_reflection.psh", 0, "c1.y")];
 /// `Texture0`, or any other name ending in its register.
 const MAX_TEXTURES: u32 = 8;
-/// HLSL's `dot` of a `float4` and a `float3` drops the fourth component.
-const DOT_TRUNCATING: &str = "float hlsl_dot(vec4 a, vec3 b) { return dot(a.xyz, b); }\n";
+/// HLSL's `dot` of a `float4` and a `float3` drops the fourth component, in
+/// either order.
+const DOT_TRUNCATING: &str = "float hlsl_dot(vec4 a, vec3 b) { return dot(a.xyz, b); }\n\
+                              float hlsl_dot(vec3 a, vec4 b) { return dot(a, b.xyz); }\n";
 /// The constant a file's own alpha test compares with. The pass knows it when
 /// it is translated.
-const ALPHA_REFERENCES: [&str; 2] = ["c_alpha_ref", "alpha_ref"];
+const ALPHA_REFERENCE: &str = "c_alpha_ref";
+/// The one of `decal_shader.psh`, c1: the game sets it by the decal's layer and
+/// the view's fog, so it stays a register, and the test in the text.
+const DRAWN_ALPHA_REFERENCE: &str = "alpha_ref";
 /// The function that compares with it (`_alpha_test.h`). Its neighbors
 /// `AlphaTest_Greater00` and `AlphaTest_Greater7F` belong to their shaders.
 const REFERENCE_TEST: &str = "AlphaTest_GreaterREF";
@@ -88,7 +97,9 @@ pub fn translate_halo1(
         (Err(why), None) => return Err(fault(&whole, why)),
     };
     let reference = alpha_reference.filter(|reference| *reference > 0.0);
-    match translated(&lines, &entry, reference) {
+    let name = path[folder.len()..].to_ascii_lowercase();
+    let bias = SAMPLER_BIASES.iter().find(|(file, ..)| *file == name).map(|&(_, slot, place)| (slot, place));
+    match translated(&lines, &entry, reference, bias) {
         Ok(Some(pixel)) => Ok(pixel),
         Ok(None) => Err(ShaderFault { what: format!("{path}: {}", entry.function), why: ShaderFaultKind::NoSuchEntry }),
         Err(why) => Err(fault(&whole, why)),
@@ -557,7 +568,7 @@ impl Constants {
             let (mut constant, end) = RegisterConstant::of(&variable, Some(self.next))?;
             self.next = self.next.max(end);
             let name = variable.name.as_ref();
-            constant.value = ALPHA_REFERENCES.contains(&name).then(|| float_literal(reference.unwrap_or(0.0)));
+            constant.value = (name == ALPHA_REFERENCE).then(|| float_literal(reference.unwrap_or(0.0)));
             if constant.value.is_none() {
                 let components = &"rgba"[constant.first..constant.first + constant.width];
                 self.filled.extend((constant.base..end).map(|register| ConstantBinding {
@@ -652,10 +663,25 @@ fn name_texture_samples(body: &str, textures: &mut [DeclaredTexture]) -> String 
     out
 }
 
+/// `body` with `bias` as the last argument of each `Sample` of the texture in
+/// `slot`.
+fn with_bias(body: &str, slot: u32, bias: &str) -> String {
+    let call = format!("Texture{slot}.Sample(");
+    let mut out = body.to_owned();
+    let starts: Vec<usize> = body.match_indices(&call).map(|(at, _)| at).collect();
+    for start in starts.into_iter().rev() {
+        if let Some(close) = closing(out.as_bytes(), start + call.len() - 1) {
+            out.insert_str(close, &format!(", {bias}"));
+        }
+    }
+    out
+}
+
 /// The preprocessed statements of a file as a pixel stage that runs `entry`;
 /// `None`: it has no such function. `reference` is the alpha a pixel needs,
-/// where the pass tests one.
-fn translated(lines: &[String], entry: &Entry<'_>, reference: Option<f32>) -> Result<Option<Dx9Pixel>, String> {
+/// where the pass tests one. `bias`: a texture's slot, and what its samples
+/// take as their bias.
+fn translated(lines: &[String], entry: &Entry<'_>, reference: Option<f32>, bias: Option<(u32, &str)>) -> Result<Option<Dx9Pixel>, String> {
     let wanted = renamed(entry.function);
     let mut constants = Constants::default();
     let mut textures: Vec<DeclaredTexture> = Vec::new();
@@ -663,6 +689,7 @@ fn translated(lines: &[String], entry: &Entry<'_>, reference: Option<f32>) -> Re
     let mut code = DOT_TRUNCATING.to_owned();
     // The entry's head, as the file has it.
     let mut found = None;
+    let tests_alpha = reference.is_some() || lines.iter().any(|line| word_count(line, DRAWN_ALPHA_REFERENCE) > 0);
     let mut lines = lines.iter().map(String::as_str);
     while let Some(line) = lines.next() {
         if line.starts_with("SamplerState ") {
@@ -734,7 +761,7 @@ fn translated(lines: &[String], entry: &Entry<'_>, reference: Option<f32>) -> Re
         if function != wanted && (function == "pixel_main" || function.starts_with("main_")) {
             continue;
         }
-        if function == REFERENCE_TEST && reference.is_none() {
+        if function == REFERENCE_TEST && !tests_alpha {
             body.retain(|statement| !statement.starts_with("clip("));
         }
         // Calls pass their numbers as floats, and anything compares to one.
@@ -742,6 +769,9 @@ fn translated(lines: &[String], entry: &Entry<'_>, reference: Option<f32>) -> Re
         let _ = writeln!(code, "{} {{", translate_statement(&glsl_head));
         for statement in &mut body {
             *statement = name_texture_samples(statement, &mut textures);
+            if let Some((slot, place)) = bias {
+                *statement = with_bias(statement, slot, place);
+            }
         }
         let seen = constants.seen_by(&head, &body);
         let (returns, mut widths) = signature_widths(&head);
@@ -874,6 +904,32 @@ mod tests {
         glsl
     }
 
+    /// The game sets a bias on the water's ripples and on nothing else.
+    #[test]
+    fn the_waters_ripples_take_their_samplers_bias() {
+        const WATER: &str = "SamplerState TexS0 : register(s0);\nTexture2D Texture0 : register(t0);\n\
+            SamplerState TexS3 : register(s3);\nTextureCube Texture3 : register(t3);\n\
+            struct PS_INPUT {\n   float4 T0 : TEXCOORD0;\n};\ncbuffer _cb0 {\n   float4 c0;\n   float4 c1;\n}\n\
+            half4 main(PS_INPUT i) : SV_TARGET\n{\n\
+            half3 t0 = lerp(-128.0/127, 1.0, Texture0.Sample(TexS0, i.T0.xy).rgb);\n\
+            return Texture3.Sample(TexS3, t0.xyz) * c0;\n}\n";
+        let text = |file: &str| translate_halo1(file, WATER, "main", None, &FILES).unwrap().text;
+        let (water, other) = (text("transparent_water_reflection.psh"), text("a.psh"));
+        assert!(water.contains("texture(s0, i.T0.xy, c[1].y)"), "{water}");
+        assert!(water.contains("texture(s3, t0.xyz)"), "{water}");
+        assert!(other.contains("texture(s0, i.T0.xy)"), "{other}");
+    }
+
+    /// A square of what may be below zero (`transparent_glass_reflection_flat`).
+    #[test]
+    fn a_small_whole_power_is_a_product() {
+        let text = body("float a = pow(dot(N, E), 2) + pow(b, 2.5) + pow(b, 16) + pow(b, c);\n");
+        assert_eq!((text.matches("hlsl_pow2(").count(), text.matches("hlsl_pow(").count()), (1, 3), "{text}");
+        let pixel = translate("struct PS_INPUT {\n   float4 T0 : TEXCOORD0;\n};\nhalf4 main(PS_INPUT i) : SV_TARGET\n{\nreturn pow(i.T0, 4);\n}\n", "main", None).unwrap();
+        assert!(pixel.text.contains("vec4 hlsl_pow4(vec4 x, float power) { vec4 y = x * x; return y * y; }"), "{}", pixel.text);
+        assert!(!pixel.text.contains("hlsl_pow3("), "{}", pixel.text);
+    }
+
     #[test]
     fn a_function_is_called_with_its_arguments_and_its_constants_have_rows() {
         let pixel = translate(FIXTURE, "Shade(i, 1)", None).unwrap();
@@ -954,6 +1010,12 @@ mod tests {
         // A shader's own fixed test is no business of the pass.
         let fixed = translate(&source("AlphaTest_Greater00(c_color)"), "main", None).unwrap();
         assert!(fixed.text.contains("clip(col.a - 0.001);"), "{}", fixed.text);
+        // `decal_shader.psh`: the draw gives the reference.
+        let drawn = "#include \"_alpha_test.h\"\nfloat4 branch_control : register(c0);\nfloat alpha_ref : register(c1);\n\
+            half4 main() : COLOR0\n{\n   return AlphaTest_GreaterREF(branch_control, alpha_ref);\n}\n";
+        let drawn = translate(drawn, "main", None).unwrap();
+        assert!(drawn.text.contains("AlphaTest_GreaterREF(c[0], c[1].x)") && drawn.text.contains("clip(col.a - ref);"), "{}", drawn.text);
+        linked(&drawn).unwrap();
     }
 
     /// `transparent_water_*.psh` call a constant `c1` and a local `c0`, and
@@ -971,6 +1033,46 @@ mod tests {
         assert!(text.contains("vec4 c0= to4(vec4(0.5, 0.25, 0.125, 0.0));"), "{text}");
         assert!(text.contains("ps_c= to3(c0.rgb);") && text.contains("a= to3(ps_c * c[1].a);"), "{text}");
         linked(&pixel).unwrap();
+    }
+
+    /// `shaders\\psh\\fog.psh`, `fog_akill.psh` and `fog_screen.psh`: a scalar
+    /// for the whole color, and weights with a component too many.
+    #[test]
+    fn the_fog_screens_conversions_are_written_out() {
+        let fog = translate(
+            "SamplerState S0 : register(s0);\nTexture2D S0Tex : register(t0);\n\
+             SamplerState S1 : register(s1);\nTexture2D S1Tex : register(t1);\n\
+             struct PS_INPUT {\nfloat4 T0 : TEXCOORD0;\nfloat4 T1 : TEXCOORD1;\n};\n\
+             float4 fog_c : register(c0);\n\
+             half4 main(PS_INPUT input) : SV_TARGET\n{\n\
+             half4 tex1 = S1Tex.Sample(S1, input.T1.xy);\n\
+             clip(tex1.a - 0.001);\n\
+             half4 tex = S0Tex.Sample(S0, input.T0.xy);\n\
+             half result = 1 - lerp(fog_c.x, 1, tex.b);\n\
+             return lerp(1 - input.T0.x, result, fog_c.y);\n}\n",
+            "main",
+            None,
+        )
+        .unwrap();
+        assert!(fog.text.contains("return to4(hlsl_lerp("), "{}", fog.text);
+        assert!(fog.text.contains("clip(tex1.a - 0.001);"), "{}", fog.text);
+        assert_eq!(fog.samplers.iter().map(|binding| binding.slot).collect::<Vec<_>>(), [0, 1]);
+        linked(&fog).unwrap();
+
+        let screen = translate(
+            "SamplerState TexS0 : register(s0);\nTexture2D Texture0 : register(t0);\n\
+             struct PS_INPUT {\nfloat4 T0 : TEXCOORD0;\n};\n\
+             float4 constant_color0[2] : register(c0);\n\
+             half4 main(PS_INPUT input) : SV_TARGET\n{\n\
+             half3 T0 = Texture0.Sample(TexS0, input.T0.xy);\n\
+             T0 = dot(T0, constant_color0[0]);\n\
+             return half4(T0, 1);\n}\n",
+            "main",
+            None,
+        )
+        .unwrap();
+        assert!(screen.text.contains("hlsl_dot(T0, c[0])"), "{}", screen.text);
+        linked(&screen).unwrap();
     }
 
     /// A technique's defines: a stage of `transparent_generic_shader.psh` is

@@ -7,7 +7,8 @@
 //!   once, and its water;
 //! - the `global lighting` its objects are lit by;
 //! - the scenario's decorators (the decorators resource's when named);
-//! - every runtime decal, and per BSP which of them each cluster brings.
+//! - every runtime decal, and per BSP which of them each cluster brings;
+//! - the screen effects of the scenario that draw while no script runs.
 //!
 //! What a view works out per frame (the fog gather, the sky, the decorator
 //! cells near the camera) is in the modules this feeds:
@@ -19,6 +20,8 @@ use std::sync::Arc;
 use blam_tags::TagReferenceAt;
 
 use crate::decorators::decorators_halo2::Halo2Decorators;
+use crate::decorators::decorators_halo2::projected_decals::{ProjectedDecalMesh, projected_decal_meshes};
+use crate::effects::screen_effect_halo2::{Halo2ScreenEffect, screen_effects_at_rest};
 use crate::geometry::geometry_sampling_halo2::lightmaps_available;
 use crate::render::chocolate_mountain_definitions::ChocolateMountain;
 use crate::render::render_primitive_halo2::{Halo2LevelShader, SectionPartDraw, section_part_draws};
@@ -49,9 +52,13 @@ pub struct Halo2LevelAssembly {
     /// lighting`.
     pub global_lighting: Option<Arc<ChocolateMountain>>,
     pub decorators: Option<Arc<Halo2Decorators>>,
+    /// What the decorators' projected decals cut out of the level.
+    pub projected_decals: Vec<ProjectedDecalMesh>,
     /// Every runtime decal's mesh; [`Halo2BspAssembly::decals`] groups them
     /// by cluster.
     pub decals: Vec<Halo2DecalMesh>,
+    /// Full-screen passes, in the order they are drawn.
+    pub screen_effects: Vec<Halo2ScreenEffect>,
 }
 
 /// One active BSP's drawing data.
@@ -122,7 +129,10 @@ pub(super) fn halo2_level_assembly(job: &mut AssemblyJob<'_>) -> Result<Halo2Lev
         decals: vec![Vec::new(); bsp.structure.clusters.len()],
     });
     let mut out = Halo2LevelAssembly { bsps: bsps.collect(), fog: Halo2FogLevel::read(level, tags), ..Halo2LevelAssembly::default() };
-    job.done("fog, skies and water")?;
+    if let Some(scenario) = tags.noted(tags.skim((b"scnr", level.scenario.path.as_str()))) {
+        out.screen_effects = screen_effects_at_rest(&scenario.root(), tags);
+    }
+    job.done("fog, skies, water and screen effects")?;
 
     let shaders = structure_shaders(level, tags, job.threads);
     job.done("structure shaders")?;
@@ -137,6 +147,9 @@ pub(super) fn halo2_level_assembly(job: &mut AssemblyJob<'_>) -> Result<Halo2Lev
     out.global_lighting = level_global_lighting(level, tags);
     if steps.decorators {
         out.decorators.clone_from(&level.scenario.halo2_decorators);
+        if let Some(decorators) = &out.decorators {
+            out.projected_decals = projected_decal_meshes(level, decorators, tags);
+        }
     }
     job.done("global lighting and decorators")?;
 

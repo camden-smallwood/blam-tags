@@ -203,7 +203,11 @@ impl<P: DecoratorPass> DecoratorLayer<P> {
         let tan = view.projection[1][1].abs().max(1e-6).recip();
         let h4_scale = lod_scale(self.throttle, tan);
         let pixel_scale = (tan * 1.718_672_9).max(0.001);
-        let fov = view.fov_scale.max(0.001);
+        let halo3_range = self.throttle / view.fov_scale.max(0.001) * match game {
+            // A page shows a set by its own distances.
+            ViewLook::Halo3(view) if page.is_none() => halo3_picture_scale(view.picture),
+            _ => 1.0,
+        };
         let rule = self.builder.pass.lod_rule();
         let reach_lod = if rule == DecoratorLodRule::ReachEdge { reach_lod_scales(view, self.throttle) } else { None };
         let draw_decorators = match rule {
@@ -237,7 +241,7 @@ impl<P: DecoratorPass> DecoratorLayer<P> {
                     }
                     let distance = (0..3).map(|axis| (sphere.center[axis] - eye[axis]).powi(2)).sum::<f32>().sqrt();
                     let reach_x = (distance - sphere.radius).max(0.0) * reach_scale;
-                    let lod_view = LodView { fov, throttle: self.throttle, h4_scale, reach_x };
+                    let lod_view = LodView { halo3_range, h4_scale, reach_x };
                     let selected = page.and_then(|page| page.level).map(|level| usize::from(level).min(definition.levels.len().saturating_sub(1)));
                     // A page with the fade on asks for no level: Halo 3 and
                     // ODST then fade by the set's distances as the game does.
@@ -291,7 +295,7 @@ impl<P: DecoratorPass> DecoratorLayer<P> {
                                 DecoratorLodRule::Halo3Fade => {
                                     let lod = definition.levels[0].lod;
                                     let whole = (warm || selected.is_some()).then_some(fade);
-                                    let fade = halo3_lod_constants(lod.start, lod.end, self.throttle / fov, whole);
+                                    let fade = halo3_lod_constants(lod.start, lod.end, halo3_range, whole);
                                     batch.overrides.values.extend([
                                         row(slot, "sun_direction", sun.0), row(slot, "sun_color", sun.1), row(slot, "LOD_constants", fade),
                                     ]);
@@ -504,8 +508,8 @@ fn block_seen(cx: &FrameContext<'_>, sphere: &BoundingSphere, listed: &[ClusterR
 
 #[derive(Clone, Copy)]
 struct LodView {
-    fov: f32,
-    throttle: f32,
+    /// What Halo 3's and ODST's distances are multiplied by.
+    halo3_range: f32,
     h4_scale: f32,
     reach_x: f32,
 }
@@ -516,11 +520,11 @@ fn choose(
     lods: &DecoratorLods,
     distance: f32,
     radius: f32,
-    LodView { fov, throttle, h4_scale, reach_x }: LodView,
+    LodView { halo3_range, h4_scale, reach_x }: LodView,
 ) -> Option<(usize, f32, bool)> {
     let last = set.levels.last()?.lod;
     match rule {
-        DecoratorLodRule::Halo3Fade => (last.end <= 0.0 || distance <= decorator_cull_distance(last.end, radius, set.early_cull, throttle / fov))
+        DecoratorLodRule::Halo3Fade => (last.end <= 0.0 || distance <= decorator_cull_distance(last.end, radius, set.early_cull, halo3_range))
             .then_some((0, 1.0, false)),
         DecoratorLodRule::ReachEdge => {
             set.levels.iter().enumerate().find_map(|(index, level)| {
@@ -628,9 +632,15 @@ pub fn decorator_suns(
     out
 }
 
+/// Halo 3's and ODST's decorators reach farther in a larger picture, by its
+/// size over 1280 x 720 (Halo 3 Sapien 0x1407F4673, ODST 0x14087E6C3).
+fn halo3_picture_scale([width, height]: [u32; 2]) -> f32 {
+    (width as f32 / 1280.0).max(height as f32 / 720.0)
+}
+
 /// Halo 3's and ODST's `LOD_constants` as `(slope, offset)`: `whole` holds
 /// the level at that fade; otherwise the set fades from `start` to `end`,
-/// scaled by the throttle over the lens (`scale`).
+/// scaled by the throttle over the lens, times the picture's scale (`scale`).
 fn halo3_lod_constants(start: f32, end: f32, scale: f32, whole: Option<f32>) -> [f32; 4] {
     if let Some(fade) = whole {
         return [0.0, fade, 0.0, 0.0];
@@ -1086,6 +1096,13 @@ mod tests {
         assert!((10.0 * slope + offset - 1.0).abs() < 1e-5, "whole at the start");
         assert!((20.0 * slope + offset - 0.3).abs() < 1e-5, "0.7 gone at the end");
         assert_eq!(halo3_lod_constants(10.0, 20.0, 1.0, Some(1.0)), [0.0, 1.0, 0.0, 0.0], "control: a held level is whole");
+    }
+
+    #[test]
+    fn a_larger_halo3_picture_draws_decorators_farther() {
+        assert_eq!(halo3_picture_scale([1280, 720]), 1.0);
+        assert_eq!(halo3_picture_scale([1920, 720]), 1.5);
+        assert_eq!(halo3_picture_scale([1280, 1440]), 2.0);
     }
 
     /// The decorators draw in the wind of the frame: its gusts as they are,

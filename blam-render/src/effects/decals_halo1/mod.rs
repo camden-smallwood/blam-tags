@@ -22,7 +22,7 @@ pub mod live;
 pub use live::*;
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use blam_sim::structures::structure_runtime_decals_halo1::Halo1DecalMesh;
 
@@ -40,15 +40,20 @@ use crate::render::render_stages::{DrawOrder, DrawStage, PassFilter, Select, Sta
 use crate::render::render_visibility::VisibleSet;
 use crate::render::render_world::SimWorld;
 use crate::render::views::game_views::Halo1Game;
-use crate::render_methods::material_build::{MaterialBuild, guarded_material};
-use crate::render_methods::render_method_submit::{EntryFacts, ObjectRows, Pass, PassRows, Sharing, StorageData, ViewVariant, next_revision};
-use blam_shade::engine_constants::ConstantFamily;
+use crate::render::render_quad_batches::clip_rows;
+use crate::render::screen_postprocess_halo1::PIXEL_BANK;
+use crate::render_methods::material_build::{MaterialBuild, fault_text, guarded_result};
+use crate::render_methods::render_method_submit::{EntryFacts, Sharing, StorageData};
+use crate::render_methods::shader_pass::ShaderPass;
+use blam_shade::link_dx9::VERTEX_BANK;
+use blam_shade::shader_library::{Halo1Vertex, PassRequest};
+use blam_shade::uniform_writer::UniformWriter;
+use blam_shade::vertex_feed::FEED_BUFFER;
 use blam_shade::interface::{BlockLifetime, TextureKind};
 use blam_sim::render_methods::render_method_forms::{BitmapUse, DefaultImage};
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
 use blam_sim::structures::structure_runtime_decals_halo1::{CeDecalCache, Halo1DecalInputs, halo1_decal_inputs_add};
 use blam_tags::render_geometry::{IndexRange, VertexRange};
-use blam_shade::stage::ShaderStage;
 use crate::rasterizer::rasterizer_states::BlendKey;
 use crate::rasterizer::rasterizer_states::CompareKey;
 use crate::rasterizer::rasterizer_states::DepthBiasKey;
@@ -225,82 +230,101 @@ pub(crate) fn structure_diffuse_stencil() -> StencilKey {
     equal_stencil(0x01 | ALPHA_TESTED_DECAL_STENCIL, 0, wgpu::StencilOperation::Keep)
 }
 
+/// `decal.vsh` + `decal_shader.psh` with the textures and the state of one
+/// batch key. The registers follow the view, so each draw writes them.
 struct CeDecalMaterial {
-    revision: u64,
     layer: u8,
     blend: u8,
-    pass: PassRef,
-    texture: MaterialTexture,
+    pass: Arc<ShaderPass>,
     live: bool,
 }
 
+/// What a live batch binds until a stage brings its corners.
+static NO_CORNERS: LazyLock<StorageData> = LazyLock::new(|| StorageData::new(Arc::from([0u8; LIVE_DECAL_FLOATS * 4])));
+
 impl MaterialPasses for CeDecalMaterial {
-    fn revision(&self) -> u64 { self.revision }
-
-    fn pass(&self, entry: EntryName, _vertex: VertexKind) -> Option<PassRef> {
-        (entry == decal_entry(self.layer)).then(|| self.pass.clone())
+    fn revision(&self) -> u64 {
+        self.pass.revision()
     }
 
-    fn facts(&self, _: EntryName) -> EntryFacts {
-        EntryFacts { sharing: if self.live { Sharing::Draw } else { Sharing::Stage }, animates: false, variant: ViewVariant::default(), copies_frame: None, instanced: false }
+    fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
+        self.pass.pass(entry, vertex)
     }
 
-    fn bind(&self, _: EntryName, draw: &DrawContext<'_>, out: &mut BindingWriter<'_>) {
-        out.texture(0, &self.texture, TextureKind::D2);
-        if self.live {
-            static EMPTY: std::sync::LazyLock<StorageData> = std::sync::LazyLock::new(|| StorageData::new(Arc::from([])));
-            out.storage(0, draw.effect.map_or(&*EMPTY, |stage| &stage.storage));
+    fn facts(&self, entry: EntryName) -> EntryFacts {
+        EntryFacts { sharing: if self.live { Sharing::Draw } else { Sharing::Stage }, ..self.pass.facts(entry) }
+    }
+
+    fn bind(&self, entry: EntryName, draw: &DrawContext<'_>, out: &mut BindingWriter<'_>) {
+        self.pass.bind(entry, draw, out);
+        if let Some(stage) = draw.effect.filter(|_| self.live) {
+            out.storage(0, &stage.storage);
         }
     }
 
     fn bind_draw(&self, _: EntryName, draw: &DrawContext<'_>, out: &mut BindingWriter<'_>) {
+        let Some(block) = self.pass.interface().and_then(|interface| interface.block(BlockLifetime::Draw)) else { return };
         let density = draw.frame.game.halo1().map_or(0.0, |view| {
             view.mirror.as_ref().filter(|mirror| &mirror.view == draw.view).map_or(&view.fog, |mirror| &mirror.fog).atmospheric_density
         });
-        let matrix = draw.view.view_projection();
-        let values = [matrix[0], matrix[1], matrix[2], matrix[3], [0.0; 4], [0.0; 4], decal_branch(self.blend),
-            [decal_alpha_reference(self.layer, density), 0.0, 0.0, 0.0]];
-        out.block(BlockLifetime::Draw, 128, &mut |bytes| {
-            for (word, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(values.as_flattened()) {
-                *word = value.to_le_bytes();
+        out.block(BlockLifetime::Draw, block.size, &mut |bytes: &mut [u8]| {
+            let mut registers = UniformWriter::new(block, bytes);
+            for (at, row) in (0..).zip(clip_rows(draw.view)) {
+                registers.write_register(VERTEX_BANK, at, row);
             }
+            registers.write_register(PIXEL_BANK, 0, decal_branch(self.blend));
+            registers.write_register(PIXEL_BANK, 1, [decal_alpha_reference(self.layer, density), 0.0, 0.0, 0.0]);
         });
     }
 
     fn images(&self, visit: &mut dyn FnMut(&MaterialTexture, TextureKind)) {
-        visit(&self.texture, TextureKind::D2);
+        self.pass.images(visit);
     }
 
     fn passes(&self, visit: &mut dyn FnMut(EntryName, VertexKind, &PassRef)) {
-        visit(decal_entry(self.layer), VertexKind::World, &self.pass);
+        self.pass.passes(visit);
     }
 }
 
-fn material(
-    build: &MaterialBuild<'_>, key: &LiveDecalKey, live: bool,
-) -> MaterialEntry {
+/// The two shaders that `_rasterizer_decals_begin` (MCC `0x842880`) and
+/// `set_decal_shader` (`0x85B750`) bind.
+fn decal_request() -> PassRequest {
+    PassRequest::Halo1 {
+        vertex: Halo1Vertex::Kit("decal.vsh".to_owned()),
+        file: r"shaders\fx\decal_shader.psh".to_owned(),
+        entry: "main".to_owned(),
+        alpha_reference: None,
+    }
+}
+
+fn material(build: &MaterialBuild<'_>, key: &LiveDecalKey, live: bool) -> Result<MaterialEntry, String> {
     let sampler = SamplerState { address: [wgpu::AddressMode::ClampToEdge; 3], filter: Filter::Trilinear, anisotropy: 1, border: None, lod: [None; 2] };
     let texture = key.map.as_ref()
         .and_then(|map| build.tags.noted(build.tags.key((b"bitm", map.as_str()))))
         .and_then(|map| build.textures.get(build.tags, &BitmapUse::Tag(map), key.bitmap_index as u32, TextureKind::D2, sampler))
         .unwrap_or_else(|| build.textures.bitmap(build.tags, None, DefaultImage::White, TextureKind::D2, sampler));
-    let source: Arc<str> = Arc::from(LIVE_DECAL_WGSL);
-    let vertex = if live { "vs_decal" } else { "vs_placed" };
+    let mut translated = build.shaders.pass(&decal_request()).map_err(|fault| fault_text(&fault))?;
+    if live {
+        translated = Arc::new(LIVE_DECAL_FEED.apply(&translated)?);
+    }
     let layout = if live { crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout() } else { decal_layout() };
-    let pass = Arc::new(Pass {
-        vertex: ShaderStage::wgsl("CE decal vertex", Arc::clone(&source), vertex),
-        fragment: Some(ShaderStage::wgsl("CE decal pixel", source, "fs_decal")),
-        layout: layout.id(), interface: None, state: decal_layer_state(key.blend_function, key.layer),
-        rows: PassRows { family: ConstantFamily::Plain, object: ObjectRows::None },
-    });
-    MaterialEntry { passes: Arc::new(CeDecalMaterial { revision: next_revision(), layer: key.layer, blend: key.blend_function, pass, texture, live }), origin: None, wants_scope_camera: false }
+    let mut pass = ShaderPass::linked(build, "decal_shader.psh main".to_owned(), translated)
+        .entry(decal_entry(key.layer))
+        .layout(layout.id())
+        .state(decal_layer_state(key.blend_function, key.layer))
+        .texture("s0", texture);
+    if live {
+        pass = pass.storage(FEED_BUFFER, NO_CORNERS.clone());
+    }
+    let passes = Arc::new(CeDecalMaterial { layer: key.layer, blend: key.blend_function, pass: pass.build()?, live });
+    Ok(MaterialEntry { passes, origin: None, wants_scope_camera: false })
 }
 
-/// [`material`], or `None` with a note when making it panics: that costs the
-/// decals of `key` alone.
+/// [`material`], or `None` with a note when the kit lacks a file of it, or when
+/// making it panics: that costs the decals of `key` alone.
 fn guarded_decal_material(build: &MaterialBuild<'_>, key: &LiveDecalKey, live: bool) -> Option<MaterialEntry> {
     let bitmap = key.map.as_ref().and_then(|map| build.tags.key((b"bitm", map.as_str())).ok());
-    guarded_material(build.tags, bitmap.as_ref(), || Some(material(build, key, live)))
+    guarded_result(build.tags, bitmap.as_ref(), || material(build, key, live)).map_err(|why| build.tags.note(why)).ok()
 }
 
 /// Halo CE's placed and effect decals.
@@ -465,7 +489,7 @@ impl CeDecalLayer {
                 indices.extend(range.filter_map(|at| mesh.indices.get(at)));
             }
         }
-        (!runs.is_empty()).then(|| EffectStage::new(runs, indices, StorageData::new(bytes.into()), Arc::default(), &cx.input.view))
+        (!runs.is_empty()).then(|| EffectStage::new(runs, indices, StorageData::new(bytes.into()), Arc::default()))
     }
 }
 
@@ -577,6 +601,36 @@ mod tests {
         assert_eq!(state.depth_compare, CompareKey::new(CompareFunction::GreaterEqual));
         assert_eq!(state.bias, DepthBiasKey::new(DECAL_DEPTH_BIAS, 0.0));
         assert_eq!(state.cull, crate::rasterizer::rasterizer_states::CullKey::FRONT);
+    }
+
+    /// The kit's two files make the pass of both kinds of batch, with the names
+    /// and registers that [`CeDecalMaterial`] writes.
+    #[test]
+    fn the_kits_decal_shader_takes_both_batches() {
+        use blam_shade::hlsl::emit::Stage;
+        use blam_shade::hlsl::naga_check::naga_check;
+        use blam_shade::shader_library::{ShaderLibrary, ShaderLibraryConfig};
+        use blam_sim::render_methods::shader_files::TagShaderFiles;
+
+        let Some(kit) = blam_sim::tag_files::test_kits::kit(blam_tags::game::GameId::HaloCe) else { return };
+        let session = ShaderLibrary::new(ShaderLibraryConfig::default()).session(TagShaderFiles::new(&kit.tags()));
+        let placed = session.pass(&decal_request()).unwrap_or_else(|fault| panic!("{}", fault_text(&fault)));
+        let live = LIVE_DECAL_FEED.apply(&placed).unwrap_or_else(|why| panic!("{why}"));
+        let text = live.vertex.source().text();
+        naga_check(text, Stage::Vertex).unwrap_or_else(|why| panic!("{why}\n{text}"));
+        assert!(live.interface.attributes.is_empty() && !placed.interface.attributes.is_empty());
+        for pass in [&*placed, &live] {
+            assert_eq!(pass.interface.textures.iter().map(|texture| texture.name.as_str()).collect::<Vec<_>>(), ["s0"]);
+            let block = pass.interface.block(BlockLifetime::Draw).expect("the registers of a draw");
+            let mut bytes = vec![0u8; block.size as usize];
+            let mut registers = UniformWriter::new(block, &mut bytes);
+            for (bank, at) in [(VERTEX_BANK, 0), (VERTEX_BANK, 3), (PIXEL_BANK, 0), (PIXEL_BANK, 1)] {
+                registers.write_register(bank, at, [1.0; 4]);
+            }
+            // c1, the alpha a pixel needs, is a single float in the source.
+            let written = bytes.as_chunks::<4>().0.iter().filter(|word| f32::from_le_bytes(**word) == 1.0).count();
+            assert!((13..=16).contains(&written), "{written}");
+        }
     }
 
     /// 36-byte records: position, the `(a, r, g, b)` color bytes as RGBA,

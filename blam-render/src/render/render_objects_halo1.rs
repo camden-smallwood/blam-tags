@@ -39,7 +39,7 @@ use crate::render::render_scene::Scene;
 use crate::render::render_surface_library::SurfaceKey;
 use crate::render_methods::dressed::{Dressed, EntryRest};
 use crate::render_methods::dx9_material::{Dx9Material, Dx9Part, Dx9Place};
-use crate::render_methods::material_build::{MaterialBuild, SurfaceInputs};
+use crate::render_methods::material_build::{MaterialBuild, SurfaceInputs, shader_name};
 use crate::render_methods::material_refresh::MaterialOrigin;
 use crate::render_methods::render_method_submit::{MaterialEntry, MaterialPasses, MaterialSort, SortLayer};
 use crate::render_methods::render_method_submit_halo1::{SELF_OCCLUSION, TRANSPARENT};
@@ -141,7 +141,7 @@ impl ModelRules for CeModelRules {
         let made = match Dx9Material::for_part(cx, &shader, self.place, part, SurfaceInputs::default()) {
             Ok(made) => made,
             Err(why) => {
-                cx.tags.note(why);
+                cx.tags.note(format!("{}: {why}", shader_name(cx.tags, key.shader.as_ref())));
                 return None;
             }
         };

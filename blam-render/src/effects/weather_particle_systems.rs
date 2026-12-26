@@ -3,7 +3,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
-use blam_shade::interface::TextureKind;
 use blam_sim::effects::effects::definition::EffectDefinition;
 use blam_sim::effects::particles::sim::ParticleWorld;
 use blam_sim::effects::surroundings::Surroundings;
@@ -11,36 +10,35 @@ use blam_sim::effects::weather_particle_systems::{TileLens, WeatherOcclusion, We
 use blam_sim::render::camera_fx_settings::ExposureStops;
 use blam_sim::render::render_view::{View, view_frame_of};
 use blam_sim::scenario::scenario_zone_state::LoadedLevel;
-use blam_sim::sky_atm::atmosphere::setting_weights;
+use blam_sim::sky_atm::atmosphere::{setting_weights, settings_in_clusters};
+use blam_sim::structures::structure_bsp_constants::ClusterReference;
 use blam_tags::game::GameId;
-use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 
-use crate::effects::effect_feed::{
-    DefinitionId, DrawSlot, EffectFeed, EffectRecords, EffectStage, EffectStageDraw, EffectView, EffectViewTerms,
-    ParticleFog, RecordKind, stage_with_effects,
-};
-use crate::effects::particle_emitter_material::{ParticleMaterial, ParticleReads};
-use crate::effects::particle_system::ParticleSetFeed;
+use crate::effects::effect_feed::{DefinitionId, EffectStage, EffectViewTerms, ParticleFog, stage_with_effects};
+use crate::effects::particle_render_method::{ParticleDraw, ParticleDraws, ParticleGather, PreparedParticle, route_of};
+use crate::gpu_particle::particle_emitter_gpu_halo4::{EffectBatch, EffectRoute};
 use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
-use crate::render_methods::material_build::guarded_result;
 use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_frame_slots::Halo3Slot;
 use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList, ViewContext};
-use crate::render::render_instance::{DrawableTags, Instance, InstanceLighting, PartChoice, PickId};
 use crate::render::render_layer_filter::Layer;
-use crate::render::render_quad_batches::{quad_indices, quad_mesh};
 use crate::render::render_scene_sink::SceneSink;
-use crate::render::render_stages::{TargetRef, TargetSet};
+use crate::render::render_stages::{StageDesc, TargetRef, TargetSet};
 use crate::render::render_transparents::{TRANSPARENT_ENTRY, transparents_stage};
+use crate::render::render_view_features::FeatureGame;
 use crate::render::render_world::SimWorld;
 use crate::render::views::game_views::{Halo3Game, Halo3View, Halo3ViewState};
-use crate::render_methods::render_method_submit::{MaterialEntry, MaterialTexture};
 
 use super::weather::WeatherDraw;
 
 #[derive(Default)]
 pub(super) struct Halo3WeatherState {
     populations: Vec<Option<Population>>,
+    /// The cluster that `in_pvs` was made for.
+    start: Option<ClusterReference>,
+    /// The settings that a cluster of the camera's stored PVS row names; `None`
+    /// before the camera was in a cluster, and where there is no PVS.
+    in_pvs: Option<Vec<bool>>,
 }
 
 struct Population {
@@ -61,8 +59,7 @@ pub struct Halo3Weather {
     game: GameId,
     level: LoadedLevel,
     effects: Vec<Option<Arc<EffectDefinition>>>,
-    looks: HashMap<DefinitionId, u32>,
-    materials: Vec<Arc<ParticleMaterial>>,
+    looks: HashMap<DefinitionId, ParticleDraw>,
     snapshots: Mutex<Snapshots>,
 }
 
@@ -75,102 +72,64 @@ impl Halo3Weather {
             Ok(row.as_ref().and_then(|tag| cx.tags.noted(cx.tags.runtime::<EffectDefinition>(tag, &()))))
         })?;
         let mut looks = HashMap::new();
-        let mut materials = Vec::new();
-        let mut needs_shelter = false;
         let build = cx.materials()?;
-        let read = ParticleReads { depth: true, behind: false, fog: true };
         for effect in effects.iter().filter_map(Option::as_deref) {
             let population = ParticleWorld::weather(effect, game);
             for definition in population.definitions() {
-                needs_shelter |= definition.weather_occluded();
                 let look = &definition.look;
                 let key = DefinitionId::of(look);
-                if looks.contains_key(&key) {
+                // Weather draws among the transparents alone.
+                if looks.contains_key(&key) || route_of(&look.shader) != EffectRoute::Sorted {
                     continue;
                 }
-                let made = guarded_result(cx.tags, None, || ParticleMaterial::of(&look.shader, Some(look), game, read).map(|material| {
-                    (material.slot() == DrawSlot::Transparent).then(|| material.with_textures(build))
-                }));
-                let material = match made {
-                    Ok(Some(material)) => Arc::new(material),
-                    Ok(_) => continue,
-                    Err(error) => {
-                        cx.note(error);
-                        continue;
+                match PreparedParticle::of(build, game, look) {
+                    Ok(prepared) => {
+                        looks.insert(key, prepared.placed(sink, Layer::Weather));
                     }
-                };
-                let id = sink.material(MaterialEntry { passes: material.clone(), origin: None, wants_scope_camera: false });
-                let mesh = sink.mesh(quad_mesh(id));
-                let instance = sink.instance(Instance {
-                    mesh, transform: IDENTITY_TRANSFORM, lighting: InstanceLighting::None, cubemap: None, fade: Default::default(),
-                    cluster: None, tags: DrawableTags::PARTICLES, pick: PickId::NONE, object: None, parts: PartChoice::None, layer: Layer::Weather,
-                });
-                looks.insert(key, instance);
-                materials.push(material);
+                    Err(why) => cx.note(format!("weather particle shader: {why}")),
+                }
             }
         }
         if looks.is_empty() {
             return Ok(None);
         }
-        if needs_shelter && let Some(around) = cx.effects.surroundings() {
-            // The first query builds the collision roof table. Do it while
-            // loading, before a view can first encounter an occluded system.
-            around.sheltered([0.0; 3]);
-        }
-        Ok(Some(Self { game, level: level.clone(), effects, looks, materials, snapshots: Mutex::default() }))
+        Ok(Some(Self { game, level: level.clone(), effects, looks, snapshots: Mutex::default() }))
     }
 
     fn snapshot(&self, population: &Population, cx: &ViewContext<'_>, fog: &Halo3View, weight: f32) -> Option<Arc<EffectStage>> {
         let terms = Arc::new(EffectViewTerms {
             exposure: ExposureStops { stops: cx.exposure.stops, ..Default::default() },
             fog: ParticleFog::Halo3(fog.fog),
-            scale: cx.input.view.observer_scale,
+            vertex_fog: None,
             studio_lighting: None,
         });
-        let view = EffectView { view: &cx.input.view, time: cx.time as f32, terms: &terms, sim: &population.sim, objects: cx.world.objects };
         let world = &population.sim.effects.particles;
-        let instances: HashMap<_, _> = world.parts().filter_map(|part| {
-            let instance = *self.looks.get(&DefinitionId::of(&part.definition.look))?;
-            Some((DefinitionId::of(part.definition), instance))
-        }).collect();
-        let mut records = EffectRecords::default();
-        ParticleSetFeed::new(self.game).gather(&view, &|part| instances.contains_key(&part.look), &mut records);
-        if records.draws.is_empty() {
-            return None;
-        }
-        for particle in &mut records.particles {
-            particle.color[3] *= weight;
-        }
-        for corner in &mut records.corners {
-            corner.color[3] *= weight;
-        }
-        let (first_particle, detail_base, storage) = records.particle_storage()?;
-        let mut draws = Vec::new();
-        let mut indices = Vec::new();
-        for (ordinal, draw) in records.draws.iter().enumerate() {
-            let Some(&instance) = instances.get(&draw.look) else { continue };
-            let start = u32::try_from(indices.len()).ok()?;
-            let end = draw.base.checked_add(draw.count)?;
-            match draw.kind {
-                RecordKind::Corners => indices.extend(draw.base..end),
-                RecordKind::Particles => indices.extend(quad_indices(first_particle.checked_add(draw.base)?..first_particle.checked_add(end)?)),
+        let mut gather = ParticleGather::new(&cx.input.view, &terms);
+        let mut draws = ParticleDraws::default();
+        for part in world.parts() {
+            if let Some(look) = self.looks.get(&DefinitionId::of(&part.definition.look)) {
+                gather.add(world, &part, look, weight, &mut draws);
             }
-            let submission = EffectStageDraw::new(instance, start..u32::try_from(indices.len()).ok()?, draw.sort);
-            draws.push(match records.particle_properties(ordinal) {
-                Some(properties) => submission.with_particle(properties, detail_base),
-                None => submission,
-            });
         }
-        Some(Arc::new(EffectStage::new(draws, indices, storage, terms, &cx.input.view)))
+        let storage = gather.storage();
+        draws.stage(storage, terms)
     }
 }
 
 impl LayerOutput for Halo3Weather {
     fn rebase(&mut self, at: SceneBase) {
-        for instance in self.looks.values_mut() {
-            *instance += at.instance;
+        for look in self.looks.values_mut() {
+            look.instance += at.instance;
         }
     }
+}
+
+/// Whether the weather of a setting exists: while a cluster of the camera's PVS
+/// names it. `c_atmosphere_fog_interface::change_pvs` (Halo 3 Sapien
+/// `0x14068CB30`, ODST `0x1406C7CC0`) alone makes and deletes it, and never asks
+/// for its share: a setting with a share that no cluster names has no weather.
+fn exists(in_pvs: Option<&[bool]>, setting: usize) -> bool {
+    in_pvs.is_none_or(|named| named.get(setting).copied().unwrap_or(false))
 }
 
 fn active_rows(weights: &[(u16, f32)]) -> impl Iterator<Item = (usize, f32)> + '_ {
@@ -194,13 +153,23 @@ fn follow_camera(world: &mut ParticleWorld, view: &View, around: &dyn Surroundin
 impl FrameFeature<Halo3Game> for Halo3Weather {
     fn view(&self, cx: &ViewContext<'_>, state: &mut Halo3ViewState, out: &mut Halo3View) {
         let Some(around) = cx.sim.effects.surroundings() else { return };
-        let populations = &mut state.light.weather.gen3.populations;
+        let Halo3WeatherState { populations, start: known, in_pvs } = &mut state.light.weather.gen3;
         populations.resize_with(self.effects.len(), || None);
-        let weights = setting_weights(&self.level, cx.input.view.position, cx.visible.and_then(|visible| visible.start));
+        let start = cx.visible.and_then(|visible| visible.start);
+        if let Some(from) = start.filter(|_| start != *known) {
+            *known = start;
+            *in_pvs = self.level.portals.pvs_row(from).map(|row| settings_in_clusters(&self.level, &row, self.effects.len()));
+        }
+        let weights = setting_weights(&self.level, cx.input.view.position, start);
         let shown = cx.input.layers.shown(Layer::Weather);
         for (index, slot) in populations.iter_mut().enumerate() {
-            let active = shown && active_rows(&weights.weather).any(|(row, _)| index == row);
-            if !active && let Some(population) = slot {
+            let falls = active_rows(&weights.weather).any(|(row, _)| index == row);
+            // One that comes back is made anew, and has fallen for a while by
+            // the time its share rises from nothing.
+            if !exists(in_pvs.as_deref(), index) {
+                *slot = None;
+            }
+            if !(shown && falls) && let Some(population) = slot {
                 population.active = false;
                 population.snapshot = None;
             }
@@ -210,7 +179,7 @@ impl FrameFeature<Halo3Game> for Halo3Weather {
         }
         let mut finished = Vec::new();
         for (row, weight) in active_rows(&weights.weather) {
-            let Some(effect) = self.effects.get(row).and_then(Option::as_deref) else { continue };
+            let Some(effect) = self.effects.get(row).and_then(Option::as_deref).filter(|_| exists(in_pvs.as_deref(), row)) else { continue };
             let population = populations[row].get_or_insert_with(|| {
                 let mut sim = SimWorld::default();
                 sim.effects.particles = ParticleWorld::weather(effect, self.game);
@@ -252,16 +221,21 @@ impl FrameFeature<Halo3Game> for Halo3Weather {
         if visible.peek().is_none() {
             return;
         }
-        let targets = TargetSet { color: vec![TargetRef::Hdr, TargetRef::Frame(TargetId::Dark)], depth: Some(TargetRef::Depth), inputs: vec![] };
-        let stage = visible.fold(transparents_stage(StageId::Weather, targets, TRANSPARENT_ENTRY), stage_with_effects);
-        out.push(Halo3Slot::Transparents, stage);
+        out.push(Halo3Slot::Transparents, visible.fold(weather_stage(), stage_with_effects));
     }
 
-    fn images(&self, _: &FrameContext<'_>, visit: &mut dyn FnMut(MaterialTexture, TextureKind)) {
-        for material in &self.materials {
-            material.visit_images(visit);
+    /// Every look: the camera's cluster chooses which of them fall.
+    fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo3Game>) {
+        let (batch, storage) = EffectBatch::warm(self.looks.values().map(|look| look.instance));
+        if let Some(effects) = batch.stage_with(storage, Arc::new(Halo3Game::effect_terms(cx))) {
+            out.push(Halo3Slot::Transparents, stage_with_effects(weather_stage(), effects));
         }
     }
+}
+
+fn weather_stage() -> StageDesc {
+    let targets = TargetSet { color: vec![TargetRef::Hdr, TargetRef::Frame(TargetId::Dark)], depth: Some(TargetRef::Depth), inputs: vec![] };
+    transparents_stage(StageId::Weather, targets, TRANSPARENT_ENTRY)
 }
 
 #[cfg(test)]
@@ -272,5 +246,14 @@ mod tests {
     fn weather_keeps_palette_order_and_omits_zero_share_rows() {
         let weights = [(2, 0.0), (4, 0.25), (7, -1.0), (8, 0.75)];
         assert_eq!(active_rows(&weights).collect::<Vec<_>>(), [(4, 0.25), (8, 0.75)]);
+    }
+
+    #[test]
+    fn weather_exists_while_a_cluster_in_the_pvs_names_it() {
+        let in_pvs = Some(&[true, false][..]);
+        assert!(exists(in_pvs, 0), "it waits behind the next portal");
+        assert!(!exists(in_pvs, 1), "its share of the air does not ask");
+        assert!(!exists(in_pvs, 7));
+        assert!(exists(None, 1), "no PVS tells");
     }
 }

@@ -25,6 +25,7 @@ use crate::devices::devices::DeviceDefinition;
 use crate::effects::cheap_particles_reach::CheapEmitterDefinition;
 use crate::effects::effects::definition::AttachedEffects;
 use crate::effects::effects::projectiles::ProjectileDefinition;
+use crate::effects::particles::jetwash::JetwashDefinition;
 use crate::effects::screen_effect::ScreenEffectDefinition;
 use crate::game::game_rules::GameRules;
 use crate::items::equipment::EquipmentDefinition;
@@ -92,6 +93,11 @@ pub struct ObjectDefinition {
     pub cull_bounds: ObjectBounds,
     /// The sphere a moving light tests.
     pub light_receive_bounds: ObjectBounds,
+    /// `attach to clusters by dynamic sphere` of Halo 2, Halo 3 and ODST: the
+    /// object is listed in clusters, and tested by views, by
+    /// [`Self::light_receive_bounds`] (Halo 2 Sapien 0x9C7870, Halo 3 Sapien
+    /// 0x140946DA0).
+    pub attaches_by_light_sphere: bool,
     pub default_variant: String,
     /// In the tag's order, what they take from their parents merged in, every
     /// permutation with its probability. Empty in Halo CE, where a variant is
@@ -111,9 +117,13 @@ pub struct ObjectDefinition {
     pub change_colors: ChangeColors,
     pub attachments: Vec<ObjectAttachment>,
     pub functions: Option<Arc<ObjectFunctions>>,
+    /// Reach on: what its engines' and muzzles' blasts throw up.
+    pub jetwash: Vec<Arc<JetwashDefinition>>,
     pub shadow: ObjectShadow,
     /// It moves before the others in a tick (`early mover`).
     pub early_mover: bool,
+    /// Scenery's `use complex activation`: active with any cluster it reaches.
+    pub complex_activation: bool,
     pub lighting: ObjectLightingFlags,
     pub collision: Option<TagReference>,
     pub physics: Option<TagReference>,
@@ -218,16 +228,26 @@ pub struct CamoRules {
     /// The tag with the look, where that is not in the object's shaders.
     pub tag: Option<TagReference>,
     pub amount: FunctionName,
+    /// Halo 2: a model with `active camo always on` wears this much, whatever
+    /// the function says.
+    pub always: Option<f32>,
 }
 
 impl CamoRules {
-    fn of(game: GameId) -> Self {
+    /// `None`: it has no camouflage of its own. Halo 2 gives one to bipeds and
+    /// vehicles, and to any object whose model is always camouflaged (MCC
+    /// Sapien 0x81D150).
+    fn read(game: GameId, kind: ObjectType, model: Option<&TagStruct<'_>>) -> Option<Self> {
+        let always = game == GameId::Halo2 && model.is_some_and(|model| model.has_flag("flags", "active camo always on"));
+        if game == GameId::Halo2 && !always && !matches!(kind, ObjectType::Biped | ObjectType::Vehicle) {
+            return None;
+        }
         let in_globals = match game {
             GameId::HaloCe | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp => true,
             GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::CampaignEvolved | GameId::Halo5 => false,
         };
         let globals = || TagReference { group: Some(u32::from_be_bytes(*b"matg")), path: r"globals\globals".to_owned() };
-        Self { tag: in_globals.then(globals), amount: FunctionName::of("active_camouflage") }
+        Some(Self { tag: in_globals.then(globals), amount: FunctionName::of("active_camouflage"), always: always.then_some(0.99) })
     }
 }
 
@@ -384,6 +404,12 @@ impl ModelTag {
     }
 }
 
+/// Scenery's own `flags`, which are not its object's. Halo 3 has no such option.
+fn complex_activation(kind: ObjectType, own: &TagStruct<'_>) -> bool {
+    kind == ObjectType::Scenery
+        && own.field("flags").and_then(|field| field.flag("use complex activation")).is_some_and(|flag| flag.is_set())
+}
+
 impl RuntimeTag for ObjectDefinition {
     type Params = ();
     const LAYER: u8 = layer::OBJECT;
@@ -466,7 +492,7 @@ impl RuntimeTag for ObjectDefinition {
         let hung = Hung::read(cx, &object, game);
         let attachments = read_attachments(&object, game);
         let change_colors = ChangeColors::read(&root, game);
-        let camo = shown.map(|_| CamoRules::of(game));
+        let camo = shown.and_then(|_| CamoRules::read(game, kind, model_root));
         let function_names = function_names(cx, &attachments, &change_colors, camo.as_ref());
         let tag = own_reference(cx);
 
@@ -483,6 +509,7 @@ impl RuntimeTag for ObjectDefinition {
             lighting_bounds: bounds(BoundsUse::Lighting),
             cull_bounds: bounds(BoundsUse::Culling),
             light_receive_bounds: bounds(BoundsUse::DynamicLight),
+            attaches_by_light_sphere: object.has_flag("flags", "attach to clusters by dynamic sphere"),
             default_variant: object.string_id("default model variant").to_owned(),
             variants: model_tag.0.as_ref().map_or_else(Vec::new, |tag| read_model_variants(tag)),
             unknown_variant_takes_default: match game {
@@ -500,8 +527,10 @@ impl RuntimeTag for ObjectDefinition {
             change_colors,
             attachments,
             functions: ObjectFunctions::read(&root, model_root, game).map(Arc::new),
+            jetwash: JetwashDefinition::read_all(&object),
             shadow: ObjectShadow::read(kind, &root, &object, model_root, game),
             early_mover: object.has_flag("flags", "early mover"),
+            complex_activation: complex_activation(kind, &root),
             lighting,
             collision,
             physics,

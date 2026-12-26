@@ -115,11 +115,11 @@ impl Halo2LevelFlares {
         self.lights.push(light);
     }
 
-    /// Whether an effect located in `cluster` with no object stays awake
+    /// Whether an effect on an object, located in `cluster`, stays awake
     /// whatever the camera's PVS: `effect_update` (H2 Sapien 0x7014C0) asks
     /// 0x81D870 at 0x70152C whether the cluster owns the sky the camera's
-    /// cluster sees and, with no parent object (+0x48 NONE, 0x701538), leaves
-    /// the effect awake at 0x7015C3.
+    /// cluster sees and, when the effect has an object (+0x48 is not NONE,
+    /// 0x701536 to 0x70153C), leaves the effect awake.
     pub fn owns_visible_sky(&self, cluster: ClusterReference, camera: Option<ClusterReference>) -> bool {
         self.assembly.halo2().is_some_and(|own| own.fog.owns_visible_sky(cluster, camera))
     }

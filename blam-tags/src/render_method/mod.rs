@@ -85,7 +85,7 @@ pub use cbuffer::{
 };
 pub use dialect::Gen3Dialect;
 pub use types::*;
-pub use version_update::SHADER_VERSION;
+pub use version_update::{SHADER_VERSION, color_by_angle, specular_power};
 
 /// `bitmap_flags` bits of a render-method bitmap parameter: each says the
 /// shader sets that sampler field itself rather than taking it from the

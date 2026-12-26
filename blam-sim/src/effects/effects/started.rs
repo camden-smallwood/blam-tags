@@ -21,8 +21,9 @@
 //! what began in the last step.
 
 use crate::devices::devices::{DeviceDefinition, DeviceRest};
+use crate::effects::classic_effects::ActiveClusters;
 use crate::effects::effect_rules::EffectRules;
-use crate::effects::effect_world::{CarriedNow, PartKey};
+use crate::effects::effect_world::{CarriedNow, PartKey, PartLocation};
 use crate::effects::effects::definition::{
     CreateIn, EffectDefinition, EffectPart, EffectPartKind, EffectSetup, EffectTrigger, EventEffect, PartFacing, PartRun,
 };
@@ -31,6 +32,7 @@ use crate::effects::effects::projectiles::ProjectileDefinition;
 use crate::effects::effects::rolls::{EffectDraws, RolledPass};
 use crate::effects::effects::times::{EffectTimes, effect_seed, synchronized_value};
 use crate::effects::surroundings::Surroundings;
+use crate::effects::trail_world::TrailDefinition;
 use crate::game::game_rules::GameRules;
 use crate::game::world_clock::{
     DeviceMotionEdge, DevicePowerEdge, Discontinuity, StepEvent, StepEventKind, Tick, TickTime, device_motion_edge, device_power_edge,
@@ -43,12 +45,15 @@ use crate::objects::object_functions::names::{FunctionName, FunctionValue, Funct
 use crate::objects::object_functions::shield::{ShieldEvent, ShieldState};
 use crate::objects::object_functions::state::OnSpan;
 use crate::objects::object_markers::{Follow, MarkerAt};
-use crate::objects::object_placement::{LevelObjects, ObjectIndex, ObjectOrigin};
+use crate::objects::object_placement::{LevelObjects, ObjectIndex, ObjectOrigin, ObjectType};
 use crate::objects::object_states::{ObjectMoment, ObjectStates};
 use crate::physics::point_physics::Medium;
+use crate::scenario::scenario_fog_halo2::OwnedSkies;
 use crate::sound::sound_scene::strip_tag_extension;
+use crate::structures::cluster_partitions::{MAXIMUM_CLUSTERS_PER_OBJECT, casts_lightmap_shadow, object_clusters_in_sphere};
 use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::tag_files::Tags;
+use crate::visibility::visibility_collection::PortalGraph;
 use blam_tags::game::GameId;
 use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 use blam_tags::math::real_math::{length, minus};
@@ -92,6 +97,21 @@ pub struct StartedEffect {
     /// Position in the list of [`PlacedEffect`]s given to
     /// [`StartedEffects::new`]; `None`: on an object.
     pub placed: Option<u32>,
+}
+
+impl StartedEffect {
+    /// How long the game keeps it once it has ended, in seconds: a free effect
+    /// for its `death_delay`, one on an object for `runtime
+    /// local_space_death_delay`, which nothing sets; then the update that
+    /// deletes it (Halo 4 Sapien 0x14064C280, 0x140653940, Halo 2 Anniversary
+    /// 0x14064A160, 0x140651820).
+    fn kept_when_ended(&self) -> f64 {
+        let delay = match self.host {
+            EffectHost::World { .. } => self.definition.death_delay[0],
+            EffectHost::Object(_) | EffectHost::Flight { .. } => 0.0,
+        };
+        f64::from(delay) + ONE_TICK
+    }
 }
 
 /// An effect of the scenario that no object carries.
@@ -332,6 +352,10 @@ struct Run {
     change_color: Option<u8>,
     slot: u32,
     attached: bool,
+    /// Halo CE and Halo 2: no view's PVS has its cluster ([`sleeps`]).
+    asleep: bool,
+    /// It plays until it is stopped, and so runs on while it is hidden.
+    loops: bool,
     /// Effects it is within.
     depth: u8,
     /// By location; none until a step has looked them up.
@@ -392,6 +416,32 @@ impl PartAt<'_> {
         self.run.times.age(self.event, time - self.run.began)
     }
 
+    /// The age its lens flares are drawn at: [`Self::age`], and with
+    /// [`flares_when_stopped`](crate::effects::effects::definition::EffectFlags::flares_when_stopped)
+    /// one also when its event is through or its effect has ended, whose events
+    /// then stand still (Halo 4 Sapien 0x140653940, Halo 2 Anniversary
+    /// 0x140651820). An effect that runs its events in turn holds only the one
+    /// it came to last.
+    pub fn flare_age(&self, time: f64) -> Option<f32> {
+        let run = self.run;
+        let flags = &run.definition.flags;
+        if !flags.flares_when_stopped {
+            return self.age(time);
+        }
+        let ended = run.ended.filter(|&ended| ended <= time);
+        if ended.is_some_and(|ended| time - ended > run.kept_when_ended() - EXIT_SLACK) {
+            return None;
+        }
+        let at = ended.unwrap_or(time) - run.began;
+        let since = run.times.since_begun(self.event, at)?;
+        let left = !flags.parallel_events
+            && (0..run.definition.events.len()).filter(|&other| other != self.event).any(|other| {
+                run.times.delay_progress(other, at).is_some()
+                    || run.times.since_begun(other, at).is_some_and(|began| (began, self.event) < (since, other))
+            });
+        if left { None } else { run.times.kept_age(self.event, at) }
+    }
+
     /// Seconds since its event last began, for what outlives the event.
     pub fn since_begun(&self, time: f64) -> Option<f64> {
         self.run.times.since_begun(self.event, time - self.run.began)
@@ -425,6 +475,19 @@ pub struct StartedEffects {
     flights: BTreeMap<u32, [f32; 12]>,
     /// What tells water from air; without it all is air.
     around: Option<Arc<dyn Surroundings>>,
+    /// From Halo 3 on: the clusters whose objects are active
+    /// ([`Self::set_active_clusters`]).
+    active: ActiveClusters,
+    /// The roots that are active whatever the clusters are.
+    always_active: BTreeSet<ObjectIndex>,
+    /// Halo CE and Halo 2: the clusters whose effects are awake
+    /// ([`Self::set_awake_clusters`]).
+    awake: ActiveClusters,
+    /// Halo 2: the clusters that own a sky the views see
+    /// ([`Self::set_owned_skies`]).
+    skies: OwnedSkies,
+    /// The level's portals, which tell the clusters an object reaches.
+    portals: Option<Arc<PortalGraph>>,
 }
 
 /// The time a step covers, in seconds on the world clock.
@@ -777,6 +840,139 @@ impl StartedEffects {
         self.around = Some(around);
     }
 
+    /// The clusters that are active for any view of a level; `None`, as in an
+    /// object preview, leaves every object active. The attached effects of an
+    /// object outside them stop, and begin anew when it is active again.
+    pub fn set_active_clusters(&mut self, clusters: Option<&[ClusterReference]>) {
+        match clusters {
+            Some(clusters) => self.active.set(clusters),
+            None => self.active.clear(),
+        }
+    }
+
+    /// Halo CE and Halo 2: the clusters of a level in the stored PVS of any
+    /// view; `None`: all of them. An effect elsewhere sleeps: an attached one
+    /// makes nothing until it is back in them, though its time goes on, and any
+    /// other is over (Halo CE Sapien 0x4D4D30, Halo 2 Sapien 0x7014C0). What
+    /// either made before lives on.
+    pub fn set_awake_clusters(&mut self, clusters: Option<&[ClusterReference]>) {
+        self.awake.set_level(clusters);
+    }
+
+    /// Halo 2: the clusters that own a sky the views see. An effect on an object
+    /// there never sleeps (0x7014C0), and its places go with that sky
+    /// (0x6FB990, 0x6FE300).
+    pub fn set_owned_skies(&mut self, skies: OwnedSkies) {
+        self.skies = skies;
+    }
+
+    /// What [`Self::set_owned_skies`] was given last.
+    pub fn owned_skies(&self) -> &OwnedSkies {
+        &self.skies
+    }
+
+    /// Whether the views' clusters leave an effect in `cluster` awake.
+    pub fn awake_in(&self, cluster: ClusterReference) -> bool {
+        self.awake.admits(Some(cluster))
+    }
+
+    /// Whether the views' clusters put `id` to sleep in the last step.
+    pub(crate) fn is_asleep(&self, id: RunId) -> bool {
+        self.run(id).is_some_and(|run| run.asleep)
+    }
+
+    /// The mask of [`Self::set_active_clusters`], which is the views' PVS too.
+    pub(crate) fn active_clusters(&self) -> &ActiveClusters {
+        &self.active
+    }
+
+    /// Root objects whose activity their own cluster does not tell
+    /// ([`always_active_roots`](crate::visibility::visibility_doors_level::always_active_roots)).
+    pub fn set_always_active(&mut self, roots: BTreeSet<ObjectIndex>) {
+        self.always_active = roots;
+    }
+
+    /// Whether `run` is in no view's PVS: `effect_update_visibility` then marks
+    /// it invisible, and `effects_submit_cheap_attachments` passes over it, with
+    /// its cheap emitters, cheap lights, camouflage and shields, and an effect
+    /// that does not loop is deleted (Halo 3 Sapien 0x1404FB1C0, Reach
+    /// 0x1405C49D0, 0x1405C84B0, Halo 4 0x140653A90, 0x140648D50).
+    pub fn hides(&self, run: &StartedEffect, states: &ObjectStates) -> bool {
+        if self.active.admits_all() || run.definition.flags.through_walls {
+            return false;
+        }
+        let at = |frame: &[f32; 12]| {
+            self.around.as_ref().map_or(PartLocation::Unknown, |around| PartLocation::found(around.cluster([frame[9], frame[10], frame[11]])))
+        };
+        let location = match &run.host {
+            EffectHost::Object(on) => self.location_on(on.object, states),
+            EffectHost::World { cluster: Some(cluster), .. } => PartLocation::Cluster(*cluster),
+            EffectHost::World { frame, cluster: None } => at(frame),
+            EffectHost::Flight { projectile } => self.flights.get(projectile).map_or(PartLocation::Unknown, at),
+        };
+        !self.active.admits_location(location)
+    }
+
+    /// Where the light volumes, beams and contrails of an effect on `object`
+    /// stand for the PVS. Their submits ask whether the effect runs and never
+    /// whether it is hidden (Reach 0x1405BFEB0), and an effect runs while its
+    /// root is active: those of a root that is active out of its own cluster's
+    /// PVS have nothing to test.
+    pub(crate) fn strip_location(&self, object: ObjectIndex, states: &ObjectStates) -> PartLocation {
+        let root = states.objects().get(object).map_or(object, |placed| placed.root);
+        if self.always_active.contains(&root) { PartLocation::Unknown } else { self.location_on(object, states) }
+    }
+
+    pub fn set_portals(&mut self, portals: Arc<PortalGraph>) {
+        self.portals = Some(portals);
+    }
+
+    /// Where an effect on `object` stands: at its root's location and, where
+    /// that cluster is not active, in the first active one of those the root
+    /// reaches (Halo 3 Sapien 0x1404F6DA0, ODST 0x14055E890, Reach 0x1405C0130).
+    pub fn location_on(&self, object: ObjectIndex, states: &ObjectStates) -> PartLocation {
+        let own = states.effect_location(object);
+        let PartLocation::Cluster(cluster) = own else { return own };
+        if self.active.admits(Some(cluster)) {
+            return own;
+        }
+        let root = states.objects().get(object).map_or(object, |placed| placed.root);
+        let reached = self.reached(states, root, cluster).into_iter().find(|&reached| self.active.admits(Some(reached)));
+        reached.map_or(own, PartLocation::Cluster)
+    }
+
+    /// The clusters that `root`, which stands in `start`, is listed in.
+    fn reached(&self, states: &ObjectStates, root: ObjectIndex, start: ClusterReference) -> Vec<ClusterReference> {
+        let Some(portals) = self.portals.as_deref() else { return Vec::new() };
+        let casts = casts_lightmap_shadow(states.objects(), root);
+        object_clusters_in_sphere(portals, start, states.attached_sphere(root), casts, MAXIMUM_CLUSTERS_PER_OBJECT)
+    }
+
+    /// Whether the object that `hanger` hangs on is active: the root's own
+    /// cluster is (`object_should_be_active`: Halo 3 Sapien 0x1409578B0, ODST
+    /// 0x1409F3880, Reach 0x14108E3E0, Halo 4 0x14121EFC0, Halo 2 Anniversary
+    /// 0x1411DB560), one in no cluster never. Scenery with `use complex
+    /// activation` is as soon as any cluster it reaches is (ODST 0x140A69010).
+    ///
+    /// Other rules hold for a sky and for sound scenery, which is active in
+    /// every cluster it is heard in: they count as active here. So does what
+    /// flies in a flock, whose row does not follow it.
+    fn is_active(&self, hanger: &Hanger, states: &ObjectStates) -> bool {
+        if self.active.admits_all() || hanger.opened.definition.flags.on_hidden_objects {
+            return true;
+        }
+        let objects = states.objects();
+        let root = objects.get(hanger.at.object).map_or(hanger.at.object, |object| object.root);
+        let own_rule = self.always_active.contains(&root)
+            || objects.get(root).is_none_or(|object| {
+                matches!(object.origin, ObjectOrigin::Sky { .. } | ObjectOrigin::Made | ObjectOrigin::Opened) || object.kind == ObjectType::SoundScenery
+            });
+        let cluster = states.row(root).cluster;
+        own_rule || self.active.admits(cluster)
+            || objects.definition_of(root).is_some_and(|definition| definition.complex_activation)
+                && cluster.is_some_and(|start| self.reached(states, root, start).into_iter().any(|reached| self.active.admits(Some(reached))))
+    }
+
     /// Every effect that can start, and what every projectile that can fly
     /// carries, each once and always in the same order.
     pub(crate) fn opened(&self) -> impl Iterator<Item = &Arc<EffectDefinition>> {
@@ -881,6 +1077,12 @@ impl StartedEffects {
     /// streams from ([`synchronized_value`]).
     pub(crate) fn synchronized_value(&self, id: RunId) -> u32 {
         self.run(id).map_or(0, |run| synchronized_value(run.opened.setup.fixed_seed, run.effect.times.seed()))
+    }
+
+    /// Whether an attachment of an object made `id`, and not a shot, a device
+    /// or a hand, whatever it stands on.
+    pub(in crate::effects) fn is_attached(&self, id: RunId) -> bool {
+        self.run(id).is_some_and(|run| run.attached)
     }
 
     fn run(&self, id: RunId) -> Option<&Run> {
@@ -992,7 +1194,7 @@ impl StartedEffects {
 
     /// Where a place of `run` is now.
     pub(crate) fn frame(&self, run: &StartedEffect, place: &PlaceAt, states: &ObjectStates) -> [f32; 12] {
-        frame_of(&run.host, place, &self.flights, states)
+        frame_of(&run.host, place, &self.flights, states, &self.skies)
     }
 
     /// What `part` is worked out by, now.
@@ -1085,6 +1287,8 @@ impl StartedEffects {
             change_color,
             slot,
             attached,
+            asleep: false,
+            loops: looping,
             depth,
             places: None,
             reported: None,
@@ -1096,8 +1300,12 @@ impl StartedEffects {
 
     /// Starts and stops the effect of `hanger` by what its object says now.
     fn hold(&mut self, hanger: &mut Hanger, states: &ObjectStates, range: &Range) {
-        let row = states.row(hanger.at.object);
-        if !row.shown {
+        // `object_deactivate` stops an object's attached effects and
+        // `object_activate` starts them again: as new effects, which draw their
+        // own numbers and play their first events once more. What the old one
+        // let go of lives out its time.
+        let sleeps = matches!(hanger.hung, Hung::Attachment { .. }) && !self.is_active(hanger, states);
+        if sleeps || !states.row(hanger.at.object).shown {
             if let Some(run) = hanger.run {
                 self.stop(run, range.from);
             }
@@ -1314,13 +1522,24 @@ impl StartedEffects {
     fn report(&mut self, states: &ObjectStates, range: &Range) {
         let around = self.around.clone();
         let mut at = 0;
-        while let Some(run) = self.runs.get_mut(at) {
+        while let Some(hidden) = self.runs.get(at).map(|run| run.over.is_none() && !run.loops && self.hides(&run.effect, states)) {
+            let run = &mut self.runs[at];
             if run.over.is_none() {
+                run.asleep = sleeps(&run.effect, (&self.awake, &self.skies), states, &self.flights, around.as_deref());
+                // `effect_update` deletes an effect that does not loop as it is
+                // hidden, one just made too, which has begun its first event by
+                // then (Halo 3 Sapien 0x1404FB1C0 and the end of 0x1404F8380,
+                // ODST 0x140562DF0, Reach 0x1405C49D0 after 0x1405C4210 in
+                // 0x1405C1590, Halo 4 0x140653A90).
+                if hidden || run.asleep && !run.attached && run.effect.placed.is_none() {
+                    run.stop(range.from);
+                }
                 let mut report = Report {
                     range,
                     states,
                     around: around.as_deref(),
                     flights: &self.flights,
+                    skies: &self.skies,
                     found: &mut self.found,
                     onsets: &mut self.onsets,
                     nested: Vec::new(),
@@ -1379,6 +1598,49 @@ fn read_inputs(
     (values, color)
 }
 
+/// Whether a Halo CE or Halo 2 effect stands where the PVS of no view reaches,
+/// by the cluster of its location: that of its object's root, or its own. One
+/// that is in no cluster sleeps too.
+///
+/// A Halo 2 effect on an object (its `+48h` is not NONE, 0x701538) whose location
+/// is in a cluster that owns a visible sky is awake whatever the PVS
+/// (0x70152C to 0x70153C).
+fn sleeps(
+    effect: &StartedEffect,
+    (awake, skies): (&ActiveClusters, &OwnedSkies),
+    states: &ObjectStates,
+    flights: &BTreeMap<u32, [f32; 12]>,
+    around: Option<&dyn Surroundings>,
+) -> bool {
+    if !matches!(effect.definition.game, GameId::HaloCe | GameId::Halo2) || awake.admits_all() {
+        return false;
+    }
+    let found = |frame: &[f32; 12]| around.map_or(PartLocation::Unknown, |around| PartLocation::found(around.cluster([frame[9], frame[10], frame[11]])));
+    let location = match &effect.host {
+        EffectHost::Object(at) => states.effect_location(at.object),
+        EffectHost::World { cluster: Some(cluster), .. } => PartLocation::Cluster(*cluster),
+        EffectHost::World { frame, cluster: None } => found(frame),
+        EffectHost::Flight { projectile } => flights.get(projectile).map_or(PartLocation::Unknown, found),
+    };
+    let on_object = matches!(effect.host, EffectHost::Object(_));
+    if on_object && location.cluster().is_some_and(|cluster| skies.owns(cluster)) {
+        return false;
+    }
+    !awake.admits_location(location)
+}
+
+/// What Halo 2 works out from an event for as long as that runs, and does not
+/// make as it begins: particle systems (0x6FFEF0), lens flares, light volumes
+/// and liquids (0x6FCDD0), and beams (0x6FCC20). They are back as soon as their
+/// effect wakes.
+fn is_held_halo2(part: &EffectPart) -> bool {
+    match &part.kind {
+        EffectPartKind::Volume(_) | EffectPartKind::Liquid(_) | EffectPartKind::Flare(_) => true,
+        EffectPartKind::Trail(trail) => matches!(**trail, TrailDefinition::Halo2Beam(_)),
+        _ => part.is_system(),
+    }
+}
+
 /// When a hanger's function, on now, came on.
 fn came_on(hanger: &Hanger, fresh: bool, states: &ObjectStates, range: &Range, span: Option<OnSpan>) -> f64 {
     let settled = range.to - PRE_ROLL;
@@ -1424,8 +1686,14 @@ impl WeaponWatch {
     }
 }
 
-fn frame_of(host: &EffectHost, place: &PlaceAt, flights: &BTreeMap<u32, [f32; 12]>, states: &ObjectStates) -> [f32; 12] {
-    match place {
+/// Where a place of an effect on `host` is. Halo 2 carries that of an effect on
+/// an object along with the sky that the effect's cluster owns, by the object's
+/// own position and not its root's: when it builds the location (0x6FB990) and
+/// whenever it asks for the marker (0x6FE300), both through 0x81DA20.
+fn frame_of(
+    host: &EffectHost, place: &PlaceAt, flights: &BTreeMap<u32, [f32; 12]>, states: &ObjectStates, skies: &OwnedSkies,
+) -> [f32; 12] {
+    let frame = match place {
         PlaceAt::Object(at) => states.marker(at),
         PlaceAt::Host { local, follow } => {
             let frame = match host {
@@ -1435,7 +1703,10 @@ fn frame_of(host: &EffectHost, place: &PlaceAt, flights: &BTreeMap<u32, [f32; 12
             };
             on_host(&frame, local, *follow)
         }
-    }
+    };
+    let EffectHost::Object(at) = host else { return frame };
+    let sky = states.effect_location(at.object).cluster().and_then(|cluster| skies.place(cluster));
+    sky.map_or(frame, |sky| sky.carrying(states.own_position(at.object)).frame(&frame))
 }
 
 impl Hanger {
@@ -1453,6 +1724,7 @@ struct Report<'a> {
     states: &'a ObjectStates,
     around: Option<&'a dyn Surroundings>,
     flights: &'a BTreeMap<u32, [f32; 12]>,
+    skies: &'a OwnedSkies,
     found: &'a mut Vec<(f64, StepEvent)>,
     onsets: &'a mut Vec<Onset>,
     /// Parts that name another effect: event, position, when.
@@ -1500,7 +1772,11 @@ impl Run {
     /// The parts event `event` made as it last began.
     fn parts_of<'a>(&'a self, event: usize, made: &'a Made) -> impl Iterator<Item = PartAt<'a>> {
         let parts = self.effect.definition.events.get(event).map(|event| event.parts.as_slice()).unwrap_or_default();
-        let runs = parts.iter().zip(&made.parts).enumerate().filter(|(_, (_, made))| **made);
+        // Halo 2 draws none of these of an effect that sleeps (0x701F00). Its
+        // particle systems stay, and only let nothing go.
+        let asleep = self.asleep && self.effect.definition.game == GameId::Halo2;
+        let hidden = move |part: &EffectPart| asleep && is_held_halo2(part) && !part.is_system();
+        let runs = parts.iter().zip(&made.parts).enumerate().filter(move |(_, (part, made))| **made && !hidden(part));
         runs.flat_map(move |(slot, (part, _))| {
             let own = part_frame(&part.place);
             let ends = &self.opened.setup.ends;
@@ -1713,7 +1989,7 @@ impl Run {
         let mut left = Vec::new();
         for (slot, part) in tag.parts.iter().enumerate() {
             let places = self.places_at(part.location);
-            let frame = |place: &PlaceAt| frame_of(&self.effect.host, place, cx.flights, cx.states);
+            let frame = |place: &PlaceAt| frame_of(&self.effect.host, place, cx.flights, cx.states, cx.skies);
             let medium = match part.conditions.create_in {
                 CreateIn::AirOnly | CreateIn::WaterOnly => {
                     let place = places.first().map(frame);
@@ -1730,6 +2006,9 @@ impl Run {
             } else {
                 part.conditions.runs(&PartRun { medium, ..PartRun::OUTSIDE })
             };
+            // One that sleeps makes nothing as its event begins, and does not
+            // make up for it later (Halo CE 0x4D6600, Halo 2 0x6FDB10).
+            let runs = runs && (!self.asleep || definition.game == GameId::Halo2 && is_held_halo2(part));
             if runs && part.detached {
                 let own = part_frame(&part.place);
                 let offset = matches!(part.kind, EffectPartKind::Light(_))
@@ -1774,7 +2053,7 @@ impl Run {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::animations::clip_poses::ObjectClips;
     use crate::effects::effects::definition::{EffectEvent, EffectFlags};
@@ -1891,6 +2170,7 @@ mod tests {
     use crate::effects::cheap_particles_reach::{CheapEmitterDefinition, CheapTexels};
     use crate::effects::effects::definition::{CameraMode, EffectLocation, PartConditions, PartPlacement, PartScales, ViolenceMode};
     use crate::objects::object_markers::{MarkerRule, MarkerUse};
+    use crate::objects::object_placement::{LevelObject, test_placed_object};
     use blam_tags::TagFunction;
     use blam_tags::tag_function::BlobFunction;
 
@@ -1944,6 +2224,7 @@ mod tests {
             angular_velocity: [0.0; 2],
             cone_angle: 0.0,
             radius: [0.0; 2],
+            priority: crate::effects::effect_globals::EffectPriority::default(),
         }
     }
 
@@ -1962,7 +2243,320 @@ mod tests {
         (started, clock, at)
     }
 
+    const HOME: ClusterReference = ClusterReference { bsp: 0, cluster: 0 };
+    const AWAY: ClusterReference = ClusterReference { bsp: 0, cluster: 1 };
+
+    /// An effect with a burst at its start and nothing for 100 seconds after,
+    /// attached to an object of `origin` in cluster [`HOME`], stepped once.
+    fn attached(origin: ObjectOrigin, on_hidden_objects: bool, active: Option<&[ClusterReference]>) -> (StartedEffects, WorldClock, ObjectStates) {
+        let game = GameId::Halo4;
+        let mut effect = opened(game, r"fx\burst", vec![([0.0; 2], [100.0; 2], Vec::new())]);
+        let definition = Arc::get_mut(&mut effect).and_then(|effect| Arc::get_mut(&mut effect.definition)).expect("nobody else holds it");
+        definition.flags.on_hidden_objects = on_hidden_objects;
+        let object = LevelObject { origin, definition: None, model: None, cluster: Some(HOME), ..test_placed_object(0, "", IDENTITY_TRANSFORM) };
+        let objects = LevelObjects { game, objects: vec![object], ..LevelObjects::default() };
+        let states = ObjectStates::new(Arc::new(objects), &ObjectClips::new(&documents(game, Vec::new()).tags()));
+        let mut started = library(&[&effect]);
+        started.hangers.push(Hanger {
+            wearer: ObjectIndex(0),
+            at: MarkerAt { object: ObjectIndex(0), marker: None, node: 0, local: IDENTITY_TRANSFORM, follow: Follow::Node },
+            marker: Arc::from(""),
+            opened: effect,
+            scales: UNSCALED,
+            change_color: None,
+            policy: AttachmentPolicy::default(),
+            trigger: EffectTrigger::Attachment,
+            hung: Hung::Attachment { forced: false },
+            slot: 0,
+            fresh: true,
+            run: None,
+            marked: false,
+            leaving: false,
+            gone: false,
+        });
+        started.set_active_clusters(active);
+        let mut clock = WorldClock::for_game(game);
+        clock.seek(Tick(600));
+        step_with(&mut started, &states, &mut clock, 0);
+        (started, clock, states)
+    }
+
+    fn step_with(started: &mut StartedEffects, states: &ObjectStates, clock: &mut WorldClock, ticks: u64) {
+        let step = clock.advance_ticks(ticks);
+        started.step(states, &ObjectMoment { time: clock.seconds(), dt: step.seconds() as f32, step, eyes: &[] });
+    }
+
+    fn running(started: &StartedEffects) -> Vec<RunId> {
+        started.iter().filter(|run| run.ended.is_none()).map(|run| run.id).collect()
+    }
+
+    const PLACED: ObjectOrigin = ObjectOrigin::Placed { created: 0, placement: 0 };
+
+    /// Out of the active clusters it stops where it is; back in them a new one
+    /// begins there and then, with its burst.
+    #[test]
+    fn an_attached_effect_starts_again_when_its_object_is_active_again() {
+        let (mut started, mut clock, states) = attached(PLACED, false, Some(&[HOME, AWAY]));
+        let [first] = running(&started)[..] else { panic!("one runs") };
+        step_with(&mut started, &states, &mut clock, 3);
+        assert_eq!(running(&started), [first]);
+        assert!(started.onsets().is_empty(), "its burst is long over");
+
+        let left = clock.seconds();
+        started.set_active_clusters(Some(&[AWAY]));
+        step_with(&mut started, &states, &mut clock, 3);
+        assert_eq!(started.get(first).and_then(|run| run.ended), Some(left), "it is kept for what it let go of");
+        step_with(&mut started, &states, &mut clock, 3);
+        assert!(running(&started).is_empty());
+
+        let back = clock.seconds();
+        started.set_active_clusters(Some(&[HOME]));
+        step_with(&mut started, &states, &mut clock, 3);
+        let [second] = running(&started)[..] else { panic!("one runs") };
+        assert_ne!(second, first);
+        assert_eq!(started.get(second).map(|run| run.began), Some(back));
+        assert!(started.onsets().iter().any(|onset| onset.run == second && onset.event == 0), "its burst");
+        step_with(&mut started, &states, &mut clock, 3);
+        assert_eq!(running(&started), [second]);
+    }
+
+    /// A looping effect of Reach with one part of `kind`, in a cluster that
+    /// some view's PVS has or none has, and the time of the last step.
+    pub(crate) fn started_in_view(kind: EffectPartKind, in_view: bool) -> (StartedEffects, f64) {
+        let game = GameId::HaloReach;
+        let effect = opened(game, r"fx\part", vec![([0.0; 2], [100.0; 2], vec![part(0, kind, PartConditions::default())])]);
+        let (mut started, mut clock, at) = opened_world(game, &[&effect]);
+        let host = EffectHost::World { frame: IDENTITY_TRANSFORM, cluster: Some(HOME) };
+        started.begin(Start { looping: true, ..Start::once(&effect, host, EffectTrigger::Named, PLAYED_SLOT, at) });
+        let active = [if in_view { HOME } else { AWAY }];
+        started.set_active_clusters(Some(&active));
+        step(&mut started, &mut clock, 3);
+        (started, clock.seconds())
+    }
+
+    /// A door's beams are drawn while it is active, whatever its own cluster;
+    /// the control: any other object's go by their cluster.
+    #[test]
+    fn the_strips_of_an_always_active_root_have_no_pvs_to_test() {
+        let (mut started, _, states) = attached(PLACED, false, None);
+        assert_eq!(started.strip_location(ObjectIndex(0), &states), PartLocation::Cluster(HOME));
+        started.set_always_active(BTreeSet::from([ObjectIndex(0)]));
+        assert_eq!(started.strip_location(ObjectIndex(0), &states), PartLocation::Unknown);
+    }
+
+    /// `effect_update` deletes an effect that doesn't loop once the PVS of every
+    /// view hides it (Halo 3 Sapien 0x1404FB1C0); one that loops, or that
+    /// penetrates walls, runs on.
+    #[test]
+    fn an_effect_that_does_not_loop_ends_when_it_is_hidden() {
+        let runs_on = |pvs: Option<&[ClusterReference]>, cluster, through_walls, looping| {
+            let mut effect = opened(GameId::Halo3, r"fx\once", vec![([0.0; 2], [100.0; 2], Vec::new())]);
+            let definition = Arc::get_mut(&mut effect).and_then(|effect| Arc::get_mut(&mut effect.definition)).expect("nobody else holds it");
+            definition.flags.through_walls = through_walls;
+            let (mut started, mut clock, at) = opened_world(GameId::Halo3, &[&effect]);
+            let host = EffectHost::World { frame: IDENTITY_TRANSFORM, cluster };
+            let id = started.begin(Start { looping, ..Start::once(&effect, host, EffectTrigger::Attachment, 0, at) });
+            step(&mut started, &mut clock, 3);
+            assert_eq!(running(&started), [id]);
+            started.set_active_clusters(pvs);
+            step(&mut started, &mut clock, 3);
+            !running(&started).is_empty()
+        };
+        let away: Option<&[ClusterReference]> = Some(&[AWAY]);
+        assert!(!runs_on(away, Some(HOME), false, false));
+        assert!(runs_on(away, Some(AWAY), false, false), "in view");
+        assert!(runs_on(None, Some(HOME), false, false), "a preview has no mask");
+        assert!(runs_on(away, Some(HOME), true, false), "through walls");
+        assert!(runs_on(away, Some(HOME), false, true), "looping");
+    }
+
+    /// One made where no view sees it has begun its first event by the time it
+    /// is deleted.
+    #[test]
+    fn an_effect_made_hidden_begins_its_first_event() {
+        let effect = opened(GameId::Halo3, r"fx\once", vec![([0.0; 2], [100.0; 2], Vec::new())]);
+        let (mut started, mut clock, at) = opened_world(GameId::Halo3, &[&effect]);
+        started.set_active_clusters(Some(&[AWAY]));
+        let host = EffectHost::World { frame: IDENTITY_TRANSFORM, cluster: Some(HOME) };
+        let id = started.begin(Start::once(&effect, host, EffectTrigger::Attachment, 0, at));
+        step(&mut started, &mut clock, 3);
+        assert!(started.onsets().iter().any(|onset| onset.run == id && onset.event == 0));
+        assert!(running(&started).is_empty());
+    }
+
+    /// Scenery with `use complex activation` is active with any cluster it
+    /// reaches (ODST Sapien 0x140A69010), and an effect whose object's own
+    /// cluster is not active stands in the one that is (0x14055E890).
+    #[test]
+    fn large_scenery_is_active_in_every_cluster_it_reaches() {
+        use crate::objects::object_definitions::ObjectDefinition;
+        use crate::visibility::visibility_collection::{BspPortals, ClusterPortals, Portal, PortalFlags};
+        use blam_tags::TagFile;
+        use blam_tags::math::{RealPlane3d, RealPoint3d};
+        let game = GameId::Halo3Odst;
+        // A portal through the object, between its own cluster and the next.
+        let portals = || {
+            let corner = |y: f32, z: f32| RealPoint3d { x: 0.0, y, z };
+            let portal = Portal {
+                back: 0,
+                front: 1,
+                plane: RealPlane3d { i: 1.0, j: 0.0, k: 0.0, d: 0.0 },
+                vertices: vec![corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0)],
+                flags: PortalFlags::default(),
+                centroid: corner(0.0, 0.0),
+                radius: 2f32.sqrt(),
+            };
+            let cluster = ClusterPortals { portals: vec![0], ..ClusterPortals::default() };
+            let bsp = BspPortals { index: 0, portals: vec![portal], clusters: vec![cluster; 2], ..BspPortals::default() };
+            Arc::new(PortalGraph { bsps: vec![bsp], ..PortalGraph::default() })
+        };
+        let runs_on = |complex: bool| {
+            let mut tag = TagFile::new(blam_tags::test_kits::definition("halo3odst_mcc/scenery.json")).expect("a definition");
+            if complex {
+                let mut root = tag.root_mut();
+                let mut flags = root.field_path_mut("flags").expect("the scenery's flags");
+                flags.flag_mut("use complex activation").expect("the option").set(true).expect("set");
+            }
+            let kit = documents(game, vec![(b"scen", "tower", tag)]);
+            let definition = kit.tags().runtime::<ObjectDefinition>((b"scen", "tower"), &()).unwrap_or_else(|error| panic!("{error}"));
+            assert_eq!(definition.complex_activation, complex);
+            let (mut started, mut clock, _) = attached(PLACED, false, None);
+            let object = LevelObject { kind: ObjectType::Scenery, model: None, cluster: Some(HOME), ..test_placed_object(0, "", IDENTITY_TRANSFORM) };
+            let objects = LevelObjects { game, objects: vec![object], definitions: vec![definition], ..LevelObjects::default() };
+            let states = ObjectStates::new(Arc::new(objects), &ObjectClips::new(&kit.tags()));
+            let before = running(&started);
+            started.set_portals(portals());
+            started.set_active_clusters(Some(&[AWAY]));
+            assert_eq!(started.location_on(ObjectIndex(0), &states), PartLocation::Cluster(AWAY));
+            step_with(&mut started, &states, &mut clock, 3);
+            assert_eq!(before.len(), 1);
+            running(&started) == before
+        };
+        assert!(runs_on(true));
+        assert!(!runs_on(false), "by its own cluster alone");
+    }
+
+    /// What is active wherever the camera is: every object of a preview, a sky,
+    /// a root the level names, and an effect that plays on hidden objects.
+    #[test]
+    fn what_no_cluster_puts_to_sleep_runs_on() {
+        let stays = |origin, on_hidden_objects, active: Option<&[ClusterReference]>, named: bool| {
+            let (mut started, mut clock, states) = attached(origin, on_hidden_objects, None);
+            let before = running(&started);
+            started.set_active_clusters(active);
+            if named {
+                started.set_always_active(BTreeSet::from([ObjectIndex(0)]));
+            }
+            step_with(&mut started, &states, &mut clock, 3);
+            assert_eq!(before.len(), 1);
+            running(&started) == before
+        };
+        let away: Option<&[ClusterReference]> = Some(&[AWAY]);
+        assert!(!stays(PLACED, false, away, false), "the control");
+        assert!(!stays(PLACED, false, Some(&[]), false), "no cluster is active");
+        assert!(stays(PLACED, false, None, false), "a preview has no mask");
+        assert!(stays(ObjectOrigin::Opened, false, None, false));
+        assert!(stays(ObjectOrigin::Sky { index: 0 }, false, away, false));
+        assert!(stays(PLACED, false, away, true));
+        assert!(stays(PLACED, true, away, false));
+    }
+
+    /// A free effect stopped halfway through its event keeps the lens flares of
+    /// one flagged `draw lens flares when stopped` where they stood, for its
+    /// death delay and a tick; one on an object for the tick alone. Without the
+    /// flag they go at once.
+    #[test]
+    fn a_stopped_effect_keeps_its_flares_while_the_game_keeps_it() {
+        let kept = |flagged: bool| {
+            let mut effect = opened(GameId::Halo4, r"fx\flare", vec![([0.0; 2], [2.0; 2], vec![part(0, EffectPartKind::CheapEmitter(Arc::new(cheap_emitter())), PartConditions::default())])]);
+            let definition = Arc::get_mut(&mut effect).and_then(|effect| Arc::get_mut(&mut effect.definition)).expect("nobody else holds it");
+            definition.flags.flares_when_stopped = flagged;
+            definition.death_delay = [0.1; 2];
+            let (mut started, mut clock, at) = opened_world(GameId::Halo4, &[&effect]);
+            let run = started.play(&effect.definition.tag, NOWHERE, EffectTrigger::Named, UNSCALED, at).expect("it is in the library");
+            step(&mut started, &mut clock, 60);
+            let stopped = clock.seconds();
+            started.stop(run, stopped);
+            step(&mut started, &mut clock, 1);
+            let ages = {
+                let found = started.parts().next().expect("its part");
+                [0.0, 0.1, 0.13].map(|after| found.flare_age(stopped + after))
+            };
+            let mut worn = started.get(run).expect("it is kept").clone();
+            worn.host = EffectHost::Flight { projectile: 0 };
+            (ages, worn.kept_when_ended(), (stopped - at) as f32 / 2.0)
+        };
+        let ([first, last, gone], worn, age) = kept(true);
+        assert!(first.is_some_and(|first| (first - age).abs() < 1e-3), "{first:?} {age}");
+        assert_eq!(last, first, "it stands still");
+        assert_eq!(gone, None);
+        assert_eq!(worn, ONE_TICK, "on something else than the world");
+        assert_eq!(kept(false).0, [None; 3], "the control: no flag");
+    }
+
+    /// An event of a flagged effect that is through stays at its full age, one
+    /// of no length at 0, beside the event that still runs; run in turn, only
+    /// the event it came to last is there.
+    #[test]
+    fn a_flagged_effect_draws_the_flares_of_an_event_that_is_through() {
+        let ages = |parallel: bool| {
+            let event = |seconds: f32| ([0.0; 2], [seconds; 2], vec![part(0, EffectPartKind::CheapEmitter(Arc::new(cheap_emitter())), PartConditions::default())]);
+            let made = opened(GameId::Halo4, r"fx\flare", vec![event(0.0), event(0.25), event(4.0)]);
+            let mut effect = Arc::into_inner(made).expect("nobody else holds it");
+            let definition = Arc::get_mut(&mut effect.definition).expect("nobody else holds it");
+            definition.flags = EffectFlags { flares_when_stopped: true, parallel_events: parallel, ..definition.flags };
+            effect.draws = Arc::new(EffectDraws::of(&effect.definition, &effect.setup));
+            let effect = Arc::new(effect);
+            let (mut started, mut clock, at) = opened_world(GameId::Halo4, &[&effect]);
+            started.play(&effect.definition.tag, NOWHERE, EffectTrigger::Named, UNSCALED, at).expect("it is in the library");
+            step(&mut started, &mut clock, 60);
+            let time = clock.seconds();
+            started.parts().map(|part| (part.event, part.flare_age(time), part.age(time).is_some())).collect::<Vec<_>>()
+        };
+        let parallel = ages(true);
+        assert_eq!(parallel.len(), 3, "{parallel:?}");
+        assert_eq!([parallel[0].1, parallel[1].1], [Some(0.0), Some(1.0)]);
+        assert!(!parallel[0].2 && !parallel[1].2, "the control: neither runs");
+        assert!(parallel[2].1.is_some_and(|age| (0.2..0.3).contains(&age)), "{parallel:?}");
+        let in_turn = ages(false);
+        assert_eq!(in_turn.iter().filter(|(_, age, _)| age.is_some()).map(|(event, ..)| *event).collect::<Vec<_>>(), [2]);
+    }
+
     const NOWHERE: EffectHost = EffectHost::World { frame: IDENTITY_TRANSFORM, cluster: None };
+
+    /// An effect that the PVS of every view hides submits nothing; the controls:
+    /// one in the PVS, one that penetrates walls, and any where there is no mask.
+    #[test]
+    fn a_hidden_effect_submits_no_cheap_emitter_or_light() {
+        let submits = |active: Option<&[ClusterReference]>, through_walls: bool| {
+            let mut effect = opened(GameId::Halo4, r"fx\cheap", vec![([0.0; 2], [100.0; 2], Vec::new())]);
+            let definition = Arc::get_mut(&mut effect).and_then(|effect| Arc::get_mut(&mut effect.definition)).expect("nobody else holds it");
+            definition.flags.through_walls = through_walls;
+            let (mut started, _, at) = opened_world(GameId::Halo4, &[&effect]);
+            let host = EffectHost::World { frame: IDENTITY_TRANSFORM, cluster: Some(HOME) };
+            let id = started.play(&effect.definition.tag, host, EffectTrigger::Named, UNSCALED, at).expect("the effect is opened");
+            started.set_active_clusters(active);
+            let (_, _, states) = attached(ObjectOrigin::Made, false, None);
+            !started.hides(started.get(id).expect("it runs"), &states)
+        };
+        assert!(!submits(Some(&[AWAY]), false));
+        assert!(submits(Some(&[HOME]), false), "in the PVS");
+        assert!(submits(Some(&[AWAY]), true), "through walls");
+        assert!(submits(None, false), "no mask");
+    }
+
+    /// A looping effect of `game` with one part of `kind`, in a cluster that the
+    /// PVS of some view has or none has, and the time of its last step.
+    pub(crate) fn part_in_view(game: GameId, kind: EffectPartKind, in_view: bool) -> (StartedEffects, f64) {
+        let effect = opened(game, r"fx\cheap", vec![([0.0; 2], [100.0; 2], vec![part(0, kind, PartConditions::default())])]);
+        let (mut started, mut clock, at) = opened_world(game, &[&effect]);
+        let host = EffectHost::World { frame: IDENTITY_TRANSFORM, cluster: Some(HOME) };
+        started.begin(Start { looping: true, ..Start::once(&effect, host, EffectTrigger::Named, 0, at) });
+        let active = [if in_view { HOME } else { AWAY }];
+        started.set_active_clusters(Some(&active));
+        step(&mut started, &mut clock, 3);
+        (started, clock.seconds())
+    }
 
     /// A cheap particle emitter that does nothing of note.
     fn cheap_emitter() -> CheapEmitterDefinition {
@@ -1978,6 +2572,7 @@ mod tests {
             range: FunctionName::NONE,
             lod: [0.0; 2],
             parameters: [[0.0; 4]; 5],
+            lifetime: 1.0,
             lighting: [0.0; 4],
             position: texels(),
             velocity: texels(),
@@ -2050,6 +2645,81 @@ mod tests {
         }
     }
 
+    /// Halo CE 0x4D4D30, Halo 2 0x7014C0: out of the views' clusters an
+    /// attached effect keeps its time and makes nothing as an event begins, not
+    /// later either; but Halo 2's beams and particle systems, which an event
+    /// holds as long as it runs, are back with it. An effect that no attachment
+    /// made is over.
+    #[test]
+    fn an_effect_out_of_the_views_clusters_makes_nothing() {
+        use crate::effects::strips::H2BeamDefinition;
+        // An event begins at half a second and runs on. By half that again the
+        // effect may have come into view.
+        let made = |game: GameId, attached: bool, before: &[ClusterReference], then: &[ClusterReference]| {
+            let named = |group: &[u8; 4]| EffectPartKind::Other(TagReference { group: Some(u32::from_be_bytes(*group)), path: r"fx\part".to_owned() });
+            let beam = EffectPartKind::Trail(Arc::new(TrailDefinition::Halo2Beam(H2BeamDefinition::for_test())));
+            let parts = [named(b"snd!"), beam, named(b"prt3")];
+            let parts = (0..).zip(parts).map(|(index, kind)| part(index, kind, PartConditions::default())).collect();
+            let effect = opened(game, r"fx\sleeper", vec![([0.5; 2], [10.0; 2], parts)]);
+            let (mut started, mut clock, at) = opened_world(game, &[&effect]);
+            let host = EffectHost::World { frame: IDENTITY_TRANSFORM, cluster: Some(HOME) };
+            let id = started.begin(Start { attached, ..Start::once(&effect, host, EffectTrigger::Attachment, 0, at) });
+            let there = |started: &StartedEffects| started.parts().map(|part| part.part.index).collect::<Vec<u16>>();
+            started.set_awake_clusters(Some(before));
+            while clock.seconds() < at + 1.0 {
+                step(&mut started, &mut clock, 1);
+            }
+            let first = there(&started);
+            started.set_awake_clusters(Some(then));
+            step(&mut started, &mut clock, 3);
+            let runs = started.get(id).is_some_and(|run| run.ended.is_none());
+            (first, there(&started), runs)
+        };
+        for game in [GameId::HaloCe, GameId::Halo2] {
+            assert_eq!(made(game, true, &[HOME], &[HOME]), (vec![0, 1, 2], vec![0, 1, 2], true), "{game}: the control");
+            assert!(!made(game, false, &[AWAY], &[HOME]).2, "{game}: over for good");
+            assert!(made(game, false, &[HOME], &[HOME]).2, "{game}: the control");
+        }
+        assert_eq!(made(GameId::HaloCe, true, &[AWAY], &[HOME]), (vec![], vec![], true));
+        assert_eq!(made(GameId::HaloCe, true, &[HOME], &[AWAY]), (vec![0, 1, 2], vec![0, 1, 2], true), "what it made lives on");
+        assert_eq!(made(GameId::Halo2, true, &[AWAY], &[HOME]), (vec![2], vec![1, 2], true));
+        assert_eq!(made(GameId::Halo2, true, &[HOME], &[AWAY]), (vec![0, 1, 2], vec![0, 2], true), "its beam is hidden");
+        assert_eq!(made(GameId::Halo3, true, &[AWAY], &[AWAY]).0, [0, 1, 2], "later games have their own rule");
+    }
+
+    /// Halo 2 0x7014C0 at 0x70152C to 0x70153C: out of the PVS, but in the cluster
+    /// that owns the visible sky, an effect on an object is awake and one on none
+    /// sleeps. Its places go with the sky, by the object's own position (0x6FE300).
+    #[test]
+    fn an_effect_on_an_object_of_the_sky_is_awake_and_goes_with_it() {
+        use crate::scenario::scenario_fog_halo2::{Halo2FogLevel, Halo2Sky};
+        use blam_tags::math::matrix_math::translation;
+        let game = GameId::Halo2;
+        let sound = TagReference { group: Some(u32::from_be_bytes(*b"snd!")), path: r"fx\part".to_owned() };
+        let made = part(0, EffectPartKind::Other(sound), PartConditions::default());
+        let effect = opened(game, r"fx\meteors", vec![([0.05; 2], [10.0; 2], vec![made])]);
+        let object = LevelObject { definition: None, model: None, cluster: Some(AWAY), ..test_placed_object(0, "", translation([4.0, 5.0, 6.0])) };
+        let objects = LevelObjects { game, objects: vec![object], ..LevelObjects::default() };
+        let states = ObjectStates::new(Arc::new(objects), &ObjectClips::new(&documents(game, Vec::new()).tags()));
+        let level = Halo2FogLevel::owning(Halo2Sky { render_model_scale: 50.0, movement_scale: 0.5, ..Halo2Sky::default() });
+        let on_object = EffectHost::Object(MarkerAt {
+            object: ObjectIndex(0), marker: None, node: 0, local: IDENTITY_TRANSFORM, follow: Follow::Node,
+        });
+        let on_none = EffectHost::World { frame: IDENTITY_TRANSFORM, cluster: Some(AWAY) };
+        let made = |host: EffectHost, camera: Option<ClusterReference>| {
+            let (mut started, mut clock, at) = opened_world(game, &[&effect]);
+            started.set_awake_clusters(Some(&[HOME]));
+            started.set_owned_skies(OwnedSkies::seen_by(&level, [([2.0, 4.0, 8.0], camera)]));
+            started.begin(Start { attached: true, ..Start::once(&effect, host, EffectTrigger::Attachment, 0, at) });
+            step_with(&mut started, &states, &mut clock, 6);
+            started.parts().map(|part| started.now(&part, &states).frame).next()
+        };
+        let frame = made(on_object.clone(), Some(HOME)).expect("it is awake");
+        assert_eq!(frame, [50.0, 0.0, 0.0, 0.0, 50.0, 0.0, 0.0, 0.0, 50.0, 1.0, 2.0, 4.0]);
+        assert!(made(on_object, None).is_none(), "no camera sees the sky");
+        assert!(made(on_none, Some(HOME)).is_none(), "an effect on no object sleeps");
+    }
+
     /// H2 MCC Sapien 0x6FDCF1: a Halo 2 light that stays where it was made
     /// and asks to face down looks down, its forward `global_down3d` and its
     /// up `global_forward3d`, where it was made; one that asks nothing keeps
@@ -2107,7 +2777,6 @@ mod tests {
     #[test]
     fn a_beams_far_end_is_placed_by_its_own_location() {
         use crate::objects::object_definitions::ModelMarker;
-        use crate::objects::object_placement::test_placed_object;
         use blam_tags::math::matrix_math::translation;
         let turned = [0.0, -1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 10.0, 20.0, 30.0];
         let marker = |name: &str, at: [f32; 3]| ModelMarker {

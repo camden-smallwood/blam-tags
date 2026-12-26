@@ -7,10 +7,11 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use blam_shade::interface::TextureKind;
-use blam_sim::effects::{effect_world::{PartKey, PartLocation}, sort_bias::SortBias};
+use blam_sim::effects::{effect_world::{PartKey, PartLocation}, particles::sim::seen_from_cluster, sort_bias::SortBias};
 use blam_sim::objects::object_placement::ObjectIndex;
 use blam_sim::objects::object_states::ObjectStates;
 use blam_sim::render::camera_fx_settings::ExposureStops;
+use blam_sim::render::render_fog_halo1::FogVertexConstants;
 use blam_sim::render::render_view::View;
 use blam_sim::sky_atm::{atmosphere::AtmosphereConstants, atmosphere_fog_halo4::FogTables};
 use blam_sim::structures::cluster_partitions::engine_point;
@@ -19,59 +20,33 @@ use blam_sim::visibility::visibility_collection::PortalGraph;
 use blam_tags::game::GameId;
 use blam_tags::math::real_math::{BoundingSphere, SphereTest, sphere_test};
 
-use crate::gpu_particle::particle_emitter_gpu_halo4::NativeEffectDraw;
+use crate::gpu_particle::contrail_gpu::{H2StreamMaterial, halo2_static_stages};
+use crate::gpu_particle::particle_emitter_gpu_halo4::{NativeEffectDraw, storage_of};
 use crate::main::preview_load::{LayerOutput, SceneBase};
 use crate::render::render_frame_ids::{StageId, TargetId};
-use crate::render::render_frame_slots::{Halo1Slot, Halo2Slot, Halo3Slot, Halo4Slot, ReachSlot};
+use crate::render::render_frame_slots::{Halo2Slot, Halo3Slot};
 use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList};
 use crate::render::render_instance::{DrawableTags, Instance, InstanceLighting, PartChoice, PickId};
 use crate::render::render_layer_filter::Layer;
 use crate::render::render_lights_reach::carrier_shown;
-use crate::render::render_quad_batches::{QuadProgram, QuadSource, QuadsNow, quad_indices, quad_mesh};
+use crate::render::render_quad_batches::{QuadProgram, QuadSource, quad_indices, quad_mesh};
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_mesh::SortPlane;
 use crate::render::render_sort::{SortKey, back_to_front, back_to_front_split};
 use crate::render::render_stages::{CopyBefore, CopyWhen, DrawOrder, DrawStage, Read, Select, StageDesc, StageKind, TargetRef, TargetSet};
 use crate::render::render_transparents::{TRANSPARENT_ENTRY, transparents_stage};
-use crate::render::render_view_features::FeatureGame;
+use crate::render::render_view_features::{FeatureGame, H2FogView};
+use crate::render::render_visibility::VisibleLevel;
 use crate::render::render_world::SimWorld;
 use crate::render::views::render_view_frame::{GameView, ViewInput};
 use crate::render::views::game_views::{Halo1Game, Halo2Game, Halo3Game, Halo4Game, ReachGame};
 use crate::render_methods::render_method_submit::{MaterialEntry, MaterialPasses, MaterialSort, MaterialTexture, SortLayer, StorageData};
 
-use super::particle_emitter::{ParticleViewConstants, SOLID_PARTICLE_ENTRY};
-use super::particle_emitter_material::ParticleMaterial;
-use super::effects::packed_storage_with_details;
-
 pub use super::particle_emitter::ReachParticleFog;
 
 pub trait EffectFeed: Send + Sync {
-    fn parts(&self, _sim: &SimWorld, _out: &mut Vec<FeedPart>) {}
-
-    fn records(&self, _part: &FeedPart, _view: &EffectView<'_>, _out: &mut EffectRecords) -> u32 {
-        0
-    }
-
-    fn gather(&self, view: &EffectView<'_>, seen: &dyn Fn(&FeedPart) -> bool, out: &mut EffectRecords) {
-        let mut parts = Vec::new();
-        self.parts(view.sim, &mut parts);
-        for part in parts.into_iter().filter(seen) {
-            let particles = out.particles.len();
-            let corners = out.corners.len();
-            let count = self.records(&part, view, out);
-            let (kind, base) = match (out.particles.len() - particles, out.corners.len() - corners) {
-                (added, 0) if added != 0 && added == count as usize => (RecordKind::Particles, particles),
-                (0, added) if added != 0 && added == count as usize => (RecordKind::Corners, corners),
-                _ => {
-                    out.particles.truncate(particles);
-                    out.corners.truncate(corners);
-                    continue;
-                }
-            };
-            let Ok(base) = u32::try_from(base) else { break };
-            out.draws.push(EffectDraw { look: part.look.clone(), element: part.element, kind, base, count, sort: Some(part.sort(view.view)) });
-        }
-    }
+    /// Adds the corners and draws of every part that `seen` keeps.
+    fn gather(&self, view: &EffectView<'_>, seen: &dyn Fn(&FeedPart) -> bool, out: &mut EffectRecords);
 }
 
 pub struct FeedPart {
@@ -120,11 +95,14 @@ pub(crate) fn carried_shown(input: &ViewInput, objects: &ObjectStates, object: O
 /// (Halo 3 0x1404FC917, ODST 0x140564587, Reach 0x1405C5B94, Halo 4
 /// 0x14065309F, Halo 2 Anniversary 0x140650F7F).
 ///
-/// Not modeled: profiles a contrail or trailing tracer already left fade out
-/// in the game after the row loses them, and here go at once; the clusters
-/// that AI and scripts add to `cluster_activation`; and Halo 4's and Halo 2
-/// Anniversary's `play even on hidden objects`, whose effects are not stopped
-/// (0x140653151, 0x140651031), so what they made while visible stays.
+/// What a contrail of Halo 3, ODST or Reach left behind has nothing to test: no
+/// submit asks where its effect stands by now.
+///
+/// Not modeled: profiles a trailing tracer already left fade out in the game
+/// after the row loses them, and here go at once; the clusters that AI and
+/// scripts add to `cluster_activation`; and Halo 4's and Halo 2 Anniversary's
+/// `play even on hidden objects`, whose effects are not stopped (0x140653151,
+/// 0x140651031), so what they made while visible stays.
 pub(crate) fn in_stored_pvs(cx: &FrameContext<'_>, location: PartLocation) -> Option<bool> {
     kept_by_stored_pvs(cx.game, location)
 }
@@ -180,17 +158,20 @@ impl FeedPart {
 
 pub struct EffectView<'a> {
     pub view: &'a View,
-    pub time: f32,
     pub terms: &'a EffectViewTerms,
     pub sim: &'a SimWorld,
     pub objects: &'a ObjectStates,
+    pub visible: &'a VisibleLevel,
+    /// Whether the view draws an instance of an object.
+    pub draws: &'a dyn Fn(ObjectIndex) -> bool,
 }
 
 #[derive(Default, Clone)]
 pub struct EffectViewTerms {
     pub exposure: ExposureStops,
     pub fog: ParticleFog,
-    pub scale: f32,
+    /// Halo CE: the fog its `effect` shaders take at the corners.
+    pub vertex_fog: Option<FogVertexConstants>,
     /// On an object page whose light is set (Light Follows Camera, or off):
     /// the lighting constants a lit particle with no sample of its own takes
     /// (`studio_particle_lighting`). `None` keeps the default probe.
@@ -201,7 +182,7 @@ pub struct EffectViewTerms {
 pub enum ParticleFog {
     #[default]
     None,
-    Halo2([[f32; 4]; 4]),
+    Halo2(Arc<H2FogView>),
     Halo3(AtmosphereConstants),
     Reach(ReachParticleFog),
     Halo4(Arc<FogTables>),
@@ -209,10 +190,8 @@ pub enum ParticleFog {
 
 #[derive(Default)]
 pub struct EffectRecords {
-    pub particles: Vec<ParticleRecord>,
     pub corners: Vec<CornerRecord>,
     pub draws: Vec<EffectDraw>,
-    pub(super) corner_details: Vec<ParticleCornerDetail>,
     particle_draws: Vec<(usize, ParticleDrawProperties)>,
 }
 
@@ -221,32 +200,25 @@ impl EffectRecords {
         self.particle_draws.push((self.draws.len(), properties));
         self.draws.push(draw);
     }
-
-    pub(super) fn particle_storage(&self) -> Option<(u32, u32, StorageData)> {
-        packed_storage_with_details(&self.corners, &self.particles, &self.corner_details)
-    }
-
-    pub(super) fn particle_properties(&self, ordinal: usize) -> Option<&ParticleDrawProperties> {
-        let at = self.particle_draws.binary_search_by_key(&ordinal, |&(at, _)| at).ok()?;
-        Some(&self.particle_draws[at].1)
-    }
 }
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ParticleDrawProperties {
     pub center: Option<[f32; 3]>,
     pub bucketed: bool,
-    pub scroll: [f32; 2],
-    pub lighting: Option<[[f32; 4]; 10]>,
-    /// At gather: first detail record and the matching corner index. At
-    /// submission: first detail word in storage and the matching corner.
-    pub details: Option<[u32; 2]>,
+    /// The color of a Halo 2 particle's model, a constant of its shader.
+    pub tint: Option<[f32; 4]>,
+    /// Of a Halo 2 system whose cluster isn't in the view's planar fog.
+    pub outside_planar_fog: bool,
 }
 
+/// How a draw's corners make its triangles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordKind {
-    Particles,
-    Corners,
+    /// Four corners each ([`quad_indices`]).
+    Quads,
+    /// A list.
+    Triangles,
 }
 
 pub struct EffectDraw {
@@ -258,23 +230,7 @@ pub struct EffectDraw {
     pub sort: Option<SortKey>,
 }
 
-/// Offsets are in 32-bit words; the vertex program reads a scalar array.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct ParticleRecord {
-    pub center: [f32; 3],       // 0
-    pub rotation: f32,          // 3, radians
-    pub axis: [f32; 3],         // 4
-    pub size: f32,              // 7
-    pub aspect: f32,            // 8
-    pub frames: u32,            // 9: frame, next frame, blend and mirrors
-    pub near: [f32; 2],         // 10: inverse range and cutoff
-    pub color: [f32; 4],        // 12
-    pub registration: [f32; 2], // 16
-    pub black_point: f32,       // 18
-    pub palette: f32,           // 19
-}
-
+/// Offsets are in 32-bit words; the vertex programs read a scalar array.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct CornerRecord {
@@ -284,19 +240,6 @@ pub struct CornerRecord {
     pub black_point: f32,  // 9
     pub fade: f32,         // 10
     pub palette: f32,      // 11
-}
-
-/// Only free particle geometry needs these interpolants. The common 48-byte
-/// corner still belongs to sprites, widgets and trail feeds as well.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-pub(super) struct ParticleCornerDetail {
-    pub next_sprite: [f32; 2], // 0
-    pub billboard: [f32; 2],   // 2
-    pub lean: [[f32; 3]; 2],   // 4
-    pub normal: [f32; 3],      // 10
-    pub add: [f32; 3],         // 13
-    pub frame_blend: f32,      // 16
 }
 
 /// A running part and its load-time material share this allocation.
@@ -331,9 +274,13 @@ impl Hash for DefinitionId {
 
 #[derive(Clone)]
 pub enum EffectMaterial {
-    Particles(Arc<ParticleMaterial>),
     Quads(Arc<QuadSource>),
-    Halo2Beam(Arc<crate::gpu_particle::contrail_gpu::H2BeamMaterial>),
+    /// One turn of a Halo 2 shader of the effect's own; the turns of a look
+    /// all draw the same corners.
+    Halo2Stream(Arc<H2StreamMaterial>),
+    /// Quads of corners through the kit's own vertex and pixel shader, one
+    /// material for each element of a look.
+    Kit(Arc<dyn MaterialPasses>),
 }
 
 #[derive(Debug, Clone)]
@@ -355,16 +302,6 @@ impl EffectStageDraw {
         self
     }
 
-    pub(super) fn with_particle(mut self, properties: &ParticleDrawProperties, detail_base: u32) -> Self {
-        self.particle = properties.clone();
-        if let Some([first, corner]) = properties.details {
-            let stride = (size_of::<ParticleCornerDetail>() / 4) as u32;
-            self.particle.details = first.checked_mul(stride)
-                .and_then(|offset| detail_base.checked_add(offset)).map(|word| [word, corner]);
-        }
-        self
-    }
-
     pub(crate) fn sort_center(&self) -> Option<[f32; 3]> {
         self.particle.center
     }
@@ -382,19 +319,17 @@ pub struct EffectStage {
     pub indices: Vec<u32>,
     pub storage: StorageData,
     pub terms: Arc<EffectViewTerms>,
-    pub(crate) view: Arc<ParticleViewConstants>,
-    pub(crate) distortion_depth_test: bool,
 }
 
 impl EffectStage {
-    pub fn new(draws: Vec<EffectStageDraw>, indices: Vec<u32>, storage: StorageData, terms: Arc<EffectViewTerms>, view: &View) -> Self {
-        Self { draws, indices, storage, terms, view: Arc::new(ParticleViewConstants::new(view)), distortion_depth_test: false }
+    pub fn new(draws: Vec<EffectStageDraw>, indices: Vec<u32>, storage: StorageData, terms: Arc<EffectViewTerms>) -> Self {
+        Self { draws, indices, storage, terms }
     }
 }
 
 impl std::fmt::Debug for EffectViewTerms {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("EffectViewTerms").field("scale", &self.scale).finish_non_exhaustive()
+        f.debug_struct("EffectViewTerms").field("exposure", &self.exposure).finish_non_exhaustive()
     }
 }
 
@@ -402,14 +337,6 @@ impl std::fmt::Debug for EffectViewTerms {
 struct Look {
     material: EffectMaterial,
     instance: u32,
-    slot: DrawSlot,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DrawSlot {
-    Transparent,
-    Solid,
-    Distortion,
 }
 
 #[derive(Clone)]
@@ -423,28 +350,17 @@ pub struct EffectLayer {
 impl EffectLayer {
     pub fn new(sink: &mut SceneSink, feeds: Vec<Box<dyn EffectFeed>>, looks: Vec<(DefinitionId, EffectMaterial)>) -> Self {
         let mut layer = Self { feeds: feeds.into_iter().map(Arc::from).collect(), looks: HashMap::new(), order: Vec::new() };
-        let mut quads = QuadProgram::reading_corners(Arc::new(|draw, _| {
-            draw.effect.map(|effect| QuadsNow { quads: effect.storage.clone(), weight: 1.0 })
-        }));
-        let mut particle_materials = HashMap::new();
+        let mut quads = QuadProgram::reading_corners();
         let mut instances = HashMap::new();
         for (key, material) in looks {
-            let (id, slot) = match &material {
-                EffectMaterial::Particles(passes) => (
-                    *particle_materials.entry(Arc::as_ptr(passes)).or_insert_with(|| {
-                        sink.material(MaterialEntry { passes: passes.clone(), origin: None, wants_scope_camera: false })
-                    }),
-                    passes.slot(),
-                ),
+            let id = match &material {
                 EffectMaterial::Quads(source) => {
                     let key = quads.key(sink, source);
                     let Some(id) = quads.material(key) else { continue };
-                    (id, DrawSlot::Transparent)
+                    id
                 }
-                EffectMaterial::Halo2Beam(passes) => (
-                    sink.material(MaterialEntry { passes: passes.clone(), origin: None, wants_scope_camera: false }),
-                    DrawSlot::Transparent,
-                ),
+                EffectMaterial::Halo2Stream(passes) => sink.material(MaterialEntry { passes: passes.clone(), origin: None, wants_scope_camera: false }),
+                EffectMaterial::Kit(passes) => sink.material(MaterialEntry { passes: passes.clone(), origin: None, wants_scope_camera: false }),
             };
             let instance = *instances.entry(id).or_insert_with(|| {
                 let mesh = sink.mesh(quad_mesh(id));
@@ -464,7 +380,7 @@ impl EffectLayer {
             });
             let elements = layer.looks.entry(key.clone()).or_default();
             layer.order.push((key, elements.len()));
-            elements.push(Look { material, instance, slot });
+            elements.push(Look { material, instance });
         }
         layer
     }
@@ -473,12 +389,13 @@ impl EffectLayer {
         self.looks.get(&draw.look)?.get(usize::from(draw.element))
     }
 
-    fn gather<G: FeatureGame>(&self, cx: &FrameContext<'_>, slot: impl Fn(DrawSlot) -> bool) -> (EffectRecords, Arc<EffectViewTerms>) {
+    fn gather<G: FeatureGame>(&self, cx: &FrameContext<'_>) -> (EffectRecords, Arc<EffectViewTerms>) {
         let terms = Arc::new(G::effect_terms(cx));
-        let view = EffectView { view: &cx.input.view, time: cx.time, terms: &terms, sim: cx.sim, objects: cx.world.objects };
+        let draws = |object: ObjectIndex| cx.visible.set.instances.iter().chain(&cx.visible.set.with_sky).any(|&(slot, _)| cx.world.instance(slot).object == Some(object));
+        let view = EffectView { view: &cx.input.view, terms: &terms, sim: cx.sim, objects: cx.world.objects, visible: cx.visible, draws: &draws };
         let frustum = view.view.frustum();
         let seen = |part: &FeedPart| {
-            if !self.looks.get(&part.look).is_some_and(|looks| looks.iter().any(|look| slot(look.slot))) {
+            if !self.looks.contains_key(&part.look) {
                 return false;
             }
             if !carried_shown(cx.input, cx.world.objects, part.object) {
@@ -491,6 +408,12 @@ impl EffectLayer {
             if let Some(kept) = in_stored_pvs(cx, part.location) {
                 return kept;
             }
+            if cx.world.objects.objects().game == GameId::Halo2 {
+                return match (&cx.visible.walk, part.bounds) {
+                    (Some(walk), Some(bounds)) => seen_from_cluster(&walk.region, part.location, &bounds).unwrap_or(true),
+                    _ => true,
+                };
+            }
             if let (Some(walk), Some(bounds), Some(_)) = (&cx.visible.walk, part.bounds, part.location.cluster()) {
                 // A sphere can cross a portal even if its own cluster is absent.
                 return cx.visible.clusters.iter().any(|cluster| walk.region.test_sphere(*cluster, engine_point(bounds.center), bounds.radius));
@@ -501,136 +424,84 @@ impl EffectLayer {
         for feed in &self.feeds {
             feed.gather(&view, &seen, &mut records);
         }
-        // Keep draw ordinals: the particle sidecar is keyed by the original
-        // draw index. Pack filters the draws for the requested slots.
         (records, terms)
     }
 
-    fn pack<'a>(&'a self, gathered: EffectRecords, terms: Arc<EffectViewTerms>, view: &View) -> impl Iterator<Item = (DrawSlot, Arc<EffectStage>)> + use<'a> {
-        let EffectRecords { corners, particles, draws, particle_draws, corner_details } = gathered;
-        let storage = packed_storage_with_details(&corners, &particles, &corner_details);
-        let view = Arc::new(ParticleViewConstants::new(view));
-        [DrawSlot::Transparent, DrawSlot::Solid, DrawSlot::Distortion].into_iter().filter_map(move |slot| {
-            let (particle_base, detail_base, storage) = storage.as_ref()?;
-            let mut submissions = Vec::new();
-            let mut indices = Vec::new();
-            let mut particle_draws = particle_draws.iter().peekable();
-            for (ordinal, draw) in draws.iter().enumerate() {
-                let properties = particle_draws.next_if(|(at, _)| *at == ordinal).map(|(_, properties)| properties);
-                let Some(look) = self.look(draw).filter(|look| look.slot == slot) else { continue };
-                let Some(end) = draw.base.checked_add(draw.count) else { continue };
-                if draw.count == 0 {
-                    continue;
+    fn pack(&self, gathered: EffectRecords, terms: Arc<EffectViewTerms>) -> Option<Arc<EffectStage>> {
+        let EffectRecords { corners, draws, particle_draws } = gathered;
+        let mut submissions = Vec::new();
+        let mut indices = Vec::new();
+        // Keyed by the draw's place in `draws`.
+        let mut particle_draws = particle_draws.iter().peekable();
+        for (ordinal, draw) in draws.iter().enumerate() {
+            let properties = particle_draws.next_if(|(at, _)| *at == ordinal).map(|(_, properties)| properties);
+            let Some(look) = self.look(draw) else { continue };
+            let Some(end) = draw.base.checked_add(draw.count).filter(|&end| end as usize <= corners.len()) else { continue };
+            let Ok(start) = u32::try_from(indices.len()) else { break };
+            match draw.kind {
+                RecordKind::Quads if draw.count.is_multiple_of(4) => {
+                    indices.extend(quad_indices(0..draw.count / 4).map(|index| index + draw.base));
                 }
-                let range = draw.base..end;
-                let Ok(start) = u32::try_from(indices.len()) else { break };
-                match (&look.material, draw.kind) {
-                    (EffectMaterial::Quads(_) | EffectMaterial::Halo2Beam(_), RecordKind::Corners)
-                        if end as usize <= corners.len() && draw.count.is_multiple_of(4) =>
-                    {
-                        indices.extend(quad_indices(0..draw.count / 4).map(|index| index + draw.base));
-                    }
-                    (EffectMaterial::Particles(_), RecordKind::Corners) if end as usize <= corners.len() => indices.extend(range),
-                    (EffectMaterial::Particles(_), RecordKind::Particles) if end as usize <= particles.len() => {
-                        let (Some(first), Some(last)) = (particle_base.checked_add(range.start), particle_base.checked_add(range.end)) else { continue };
-                        if last > u32::MAX / 4 {
-                            continue;
-                        }
-                        indices.extend(quad_indices(first..last));
-                    }
-                    (EffectMaterial::Particles(_) | EffectMaterial::Quads(_) | EffectMaterial::Halo2Beam(_), RecordKind::Particles | RecordKind::Corners) => continue,
-                }
-                let Ok(end) = u32::try_from(indices.len()) else { break };
-                if matches!(&look.material, EffectMaterial::Halo2Beam(_)) {
-                    // Every turn of a beam's shader draws the same quad.
-                    submissions.extend(self.looks[&draw.look].iter().map(|turn| {
-                        let mut submission = EffectStageDraw::new(turn.instance, start..end, draw.sort);
-                        if let Some(properties) = properties {
-                            submission.particle = properties.clone();
-                        }
-                        submission
-                    }));
-                    continue;
-                }
-                let submission = EffectStageDraw::new(look.instance, start..end, draw.sort);
-                let submission = match properties {
-                    Some(properties) => submission.with_particle(properties, *detail_base),
-                    None => submission,
-                };
-                submissions.push(submission);
+                RecordKind::Triangles if draw.count.is_multiple_of(3) => indices.extend(draw.base..end),
+                RecordKind::Quads | RecordKind::Triangles => continue,
             }
-            (!submissions.is_empty()).then(|| (slot, Arc::new(EffectStage {
-                draws: submissions,
-                indices,
-                storage: storage.clone(),
-                terms: terms.clone(),
-                view: view.clone(),
-                distortion_depth_test: false,
-            })))
-        })
-    }
-
-    pub(crate) fn distortion<G: FeatureGame>(&self, cx: &FrameContext<'_>) -> Option<Arc<EffectStage>> {
-        let (records, terms) = self.gather::<G>(cx, |slot| slot == DrawSlot::Distortion);
-        self.pack(records, terms, &cx.input.view).find_map(|(slot, stage)| (slot == DrawSlot::Distortion).then_some(stage))
-    }
-
-    fn stages<G: FeatureGame>(
-        &self,
-        cx: &FrameContext<'_>,
-        out: &mut StageList<G>,
-        solid: G::Slot,
-        mut more: impl FnMut(&Arc<EffectStage>, &mut StageList<G>),
-    ) {
-        let (records, terms) = self.gather::<G>(cx, |slot| slot != DrawSlot::Distortion);
-        if records.draws.is_empty() {
-            return;
-        }
-        for (slot, effects) in self.pack(records, terms, &cx.input.view) {
-            more(&effects, out);
-            if slot == DrawSlot::Distortion {
+            let Ok(end) = u32::try_from(indices.len()) else { break };
+            if start == end {
                 continue;
             }
-            out.push(if slot == DrawSlot::Solid { solid } else { G::TRANSPARENTS }, color_stage(cx.world.assets.game, slot, effects));
+            let submission = |look: &Look| {
+                let mut submission = EffectStageDraw::new(look.instance, start..end, draw.sort);
+                if let Some(properties) = properties {
+                    submission.particle = properties.clone();
+                }
+                submission
+            };
+            if matches!(&look.material, EffectMaterial::Halo2Stream(_)) {
+                // Every turn of the shader draws the same corners.
+                submissions.extend(self.looks[&draw.look].iter().map(submission));
+            } else {
+                submissions.push(submission(look));
+            }
+        }
+        (!submissions.is_empty()).then(|| Arc::new(EffectStage::new(submissions, indices, storage_of(&corners), terms)))
+    }
+
+    fn stages<G: FeatureGame>(&self, cx: &FrameContext<'_>, out: &mut StageList<G>, more: impl FnOnce(&EffectStage, &mut StageList<G>)) {
+        let (records, terms) = self.gather::<G>(cx);
+        if let Some(effects) = self.pack(records, terms) {
+            more(&effects, out);
+            out.push(G::TRANSPARENTS, color_stage(cx.world.assets.game, effects));
         }
     }
 
-    fn instances_in(&self, slot: DrawSlot) -> impl Iterator<Item = u32> + '_ {
-        self.order.iter().filter_map(move |(key, element)| {
-            let look = &self.looks[key][*element];
-            (look.slot == slot).then_some(look.instance)
-        })
+    fn instances(&self) -> impl Iterator<Item = u32> + '_ {
+        self.order.iter().map(|(key, element)| self.looks[key][*element].instance)
     }
 
     fn images(&self, visit: &mut dyn FnMut(MaterialTexture, TextureKind)) {
         for (key, element) in &self.order {
             match &self.looks[key][*element].material {
-                EffectMaterial::Particles(material) => material.visit_images(visit),
                 EffectMaterial::Quads(quad) => {
                     visit(quad.image.clone(), TextureKind::D2);
                     if let Some(second) = &quad.second {
                         visit(second.clone(), TextureKind::D2);
                     }
                 }
-                EffectMaterial::Halo2Beam(material) => material.images(&mut |texture, kind| visit(texture.clone(), kind)),
+                EffectMaterial::Halo2Stream(material) => material.images(&mut |texture, kind| visit(texture.clone(), kind)),
+                EffectMaterial::Kit(material) => material.images(&mut |texture, kind| visit(texture.clone(), kind)),
             }
         }
     }
 }
 
-fn color_stage(game: Option<GameId>, slot: DrawSlot, effects: Arc<EffectStage>) -> StageDesc {
+fn color_stage(game: Option<GameId>, effects: Arc<EffectStage>) -> StageDesc {
     let color = match game {
         Some(GameId::Halo3 | GameId::Halo3Odst) => vec![TargetRef::Hdr, TargetRef::Frame(TargetId::Dark)],
         Some(GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp) => vec![TargetRef::Hdr],
         Some(GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5) | None => vec![TargetRef::Ldr],
     };
     let targets = TargetSet { color, depth: Some(TargetRef::Depth), inputs: Vec::new() };
-    let stage = if slot == DrawSlot::Solid {
-        StageDesc {
-            targets,
-            ..StageDesc::draw(StageId::SolidParticles, DrawStage { entry: SOLID_PARTICLE_ENTRY, order: DrawOrder::FrontToBack, ..DrawStage::default() })
-        }
-    } else if game == Some(GameId::Halo2) {
+    let stage = if game == Some(GameId::Halo2) {
         // Halo 2 effects test depth in the sorted queue. Their distortion
         // shaders sample the picture copy, with no scene-depth lookup.
         StageDesc {
@@ -640,11 +511,7 @@ fn color_stage(game: Option<GameId>, slot: DrawSlot, effects: Arc<EffectStage>) 
     } else {
         transparents_stage(StageId::Transparents, targets, TRANSPARENT_ENTRY)
     };
-    let fog_table = matches!(&effects.terms.fog, ParticleFog::Reach(_));
     let mut stage = stage_with_effects(stage, effects);
-    if fog_table {
-        stage.reads.push((TargetRef::Frame(TargetId::FogTable), Read::Sample));
-    }
     if game == Some(GameId::Halo2)
         && let StageKind::Draw(draw) = &mut stage.kind
     {
@@ -657,13 +524,8 @@ fn color_stage(game: Option<GameId>, slot: DrawSlot, effects: Arc<EffectStage>) 
 }
 
 /// Warming resolves and binds the real passes without recording draws.
-/// Every loaded instance can share one triangle and one buffer big enough
-/// for either the corner or the billboard program.
-pub(crate) fn warm_effect_batch(
-    view: &View,
-    terms: Arc<EffectViewTerms>,
-    instances: impl IntoIterator<Item = u32>,
-) -> Option<Arc<EffectStage>> {
+/// Every loaded instance can share one triangle and its three corners.
+fn warm_effect_batch(terms: Arc<EffectViewTerms>, instances: impl IntoIterator<Item = u32>) -> Option<Arc<EffectStage>> {
     let mut seen = HashSet::new();
     let draws: Vec<_> = instances.into_iter().filter(|&instance| seen.insert(instance))
         .map(|instance| EffectStageDraw::new(instance, 0..3, None)).collect();
@@ -671,7 +533,7 @@ pub(crate) fn warm_effect_batch(
         return None;
     }
     let storage = StorageData::new(Arc::from([0u8; 3 * size_of::<CornerRecord>()]));
-    Some(Arc::new(EffectStage::new(draws, vec![0, 1, 2], storage, terms, view)))
+    Some(Arc::new(EffectStage::new(draws, vec![0, 1, 2], storage, terms)))
 }
 
 /// Reach Sapien 0x140BB51C0 and 0x140BB72B0. Particle candidates enter a
@@ -777,10 +639,10 @@ impl LayerOutput for EffectLayer {
 }
 
 macro_rules! feature {
-    ($($game:ty => $solid:expr),+ $(,)?) => {$(
+    ($($game:ty),+ $(,)?) => {$(
         impl FrameFeature<$game> for EffectLayer {
             fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<$game>) {
-                self.stages::<$game>(cx, out, $solid, |_, _| {});
+                self.stages::<$game>(cx, out, |_, _| {});
             }
 
             fn images(&self, _cx: &FrameContext<'_>, visit: &mut dyn FnMut(MaterialTexture, TextureKind)) {
@@ -790,23 +652,16 @@ macro_rules! feature {
     )+};
 }
 
-feature!(
-    Halo1Game => Halo1Slot::EffectScenery,
-    ReachGame => ReachSlot::SolidParticles,
-    Halo4Game => Halo4Slot::SolidParticles,
-);
+feature!(Halo1Game, ReachGame, Halo4Game);
 
 impl FrameFeature<Halo3Game> for EffectLayer {
     fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo3Game>) {
-        self.stages::<Halo3Game>(cx, out, Halo3Slot::SolidParticles, |_, _| {});
+        self.stages::<Halo3Game>(cx, out, |_, _| {});
     }
 
     fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo3Game>) {
-        let terms = Arc::new(Halo3Game::effect_terms(cx));
-        for (route, slot) in [(DrawSlot::Solid, Halo3Slot::SolidParticles), (DrawSlot::Transparent, Halo3Slot::Transparents)] {
-            if let Some(batch) = warm_effect_batch(&cx.input.view, terms.clone(), self.instances_in(route)) {
-                out.push(slot, color_stage(cx.world.assets.game, route, batch));
-            }
+        if let Some(batch) = warm_effect_batch(Arc::new(Halo3Game::effect_terms(cx)), self.instances()) {
+            out.push(Halo3Slot::Transparents, color_stage(cx.world.assets.game, batch));
         }
     }
 
@@ -817,20 +672,15 @@ impl FrameFeature<Halo3Game> for EffectLayer {
 
 impl FrameFeature<Halo2Game> for EffectLayer {
     fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo2Game>) {
-        self.stages::<Halo2Game>(cx, out, Halo2Slot::Particles, |batch, out| {
-            crate::gpu_particle::contrail_gpu::halo2_beam_static_stages(cx, batch, out);
-        });
+        self.stages::<Halo2Game>(cx, out, |batch, out| halo2_static_stages(cx, batch, out));
     }
 
     fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo2Game>) {
         // An emitter outside the opening view may have no live particles
         // until the camera approaches it. Include every loaded material.
-        let terms = Arc::new(Halo2Game::effect_terms(cx));
-        for (route, slot) in [(DrawSlot::Solid, Halo2Slot::Particles), (DrawSlot::Transparent, Halo2Slot::Transparents)] {
-            if let Some(batch) = warm_effect_batch(&cx.input.view, terms.clone(), self.instances_in(route)) {
-                crate::gpu_particle::contrail_gpu::halo2_beam_static_stages(cx, &batch, out);
-                out.push(slot, color_stage(cx.world.assets.game, route, batch));
-            }
+        if let Some(batch) = warm_effect_batch(Arc::new(Halo2Game::effect_terms(cx)), self.instances()) {
+            halo2_static_stages(cx, &batch, out);
+            out.push(Halo2Slot::Transparents, color_stage(cx.world.assets.game, batch));
         }
     }
 
@@ -842,39 +692,6 @@ impl FrameFeature<Halo2Game> for EffectLayer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blam_sim::effects::particles::SpriteShader;
-    use blam_tags::render_method::AlphaBlendMode;
-    use super::super::particle_emitter_material::ParticleReads;
-
-    #[test]
-    fn warm_halo3_batches_use_loaded_looks_without_live_parts() {
-        let mut sink = SceneSink::default();
-        let plane = |blend, distortion| {
-            let shader = Arc::new(SpriteShader { distortion, ..SpriteShader::plain(blend) });
-            let passes = ParticleMaterial::of(&shader, None, GameId::Halo3, ParticleReads::default()).expect("particle material");
-            (DefinitionId::of(&shader), EffectMaterial::Particles(Arc::new(passes)))
-        };
-        let layer = EffectLayer::new(&mut sink, Vec::new(), vec![
-            plane(AlphaBlendMode::AlphaBlend, None),
-            plane(AlphaBlendMode::Opaque, None),
-            plane(AlphaBlendMode::Additive, Some(1.0)),
-        ]);
-        assert!(layer.feeds.is_empty());
-        for (route, expected_instance, expected_stage) in [
-            (DrawSlot::Transparent, 0, StageId::Transparents),
-            (DrawSlot::Solid, 1, StageId::SolidParticles),
-        ] {
-            let batch = warm_effect_batch(&View::default(), Arc::default(), layer.instances_in(route)).expect("loaded look");
-            assert_eq!(batch.draws.len(), 1);
-            assert_eq!(batch.draws[0].instance, expected_instance);
-            assert_eq!(batch.draws[0].indices, 0..3);
-            let stage = color_stage(Some(GameId::Halo3), route, batch);
-            assert_eq!(stage.id, expected_stage);
-            assert_eq!(stage.targets.color, [TargetRef::Hdr, TargetRef::Frame(TargetId::Dark)]);
-            assert_eq!(stage.depth_read_only, route == DrawSlot::Transparent);
-        }
-        assert_eq!(layer.instances_in(DrawSlot::Distortion).collect::<Vec<_>>(), [2]);
-    }
 
     #[test]
     fn definition_identity_is_the_shared_allocation() {
@@ -885,8 +702,6 @@ mod tests {
 
     #[test]
     fn shader_records_are_tightly_packed() {
-        assert_eq!(size_of::<ParticleRecord>(), 80);
-        assert_eq!(std::mem::offset_of!(ParticleRecord, color), 48);
         assert_eq!(size_of::<CornerRecord>(), 48);
         assert_eq!(std::mem::offset_of!(CornerRecord, fade), 40);
     }

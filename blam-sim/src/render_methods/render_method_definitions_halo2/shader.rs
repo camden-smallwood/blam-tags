@@ -14,7 +14,7 @@ use super::{Dx9ParameterValue, Dx9Pass, H2ShaderSwitches, H2ShaderTemplate, H2Te
 use crate::objects::object_functions::names::FunctionName;
 use crate::render::parameter_animation::{Dx9Animation, Dx9AnimationKind, animation_function};
 use crate::render::render_layers_dx9::{DX9_LAYER_COUNT, Dx9Layer};
-use crate::render::render_primitive_halo2::{LAYER_TRANSPARENT, render_layer_of, shader_sort_layer};
+use crate::render::render_primitive_halo2::{LAST_SORT_LAYER, LAYER_TRANSPARENT, render_layer_of, shader_sort_layer};
 use crate::render_methods::render_state_dx9::Dx9DepthBias;
 use crate::tag_files::Tags;
 use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
@@ -235,6 +235,8 @@ struct ShaderValues {
     image_animations: BTreeMap<String, Dx9Animation>,
     depth_bias: Dx9DepthBias,
     switches: H2ShaderSwitches,
+    /// [`ShaderFields::implementation`].
+    implementation: Option<usize>,
 }
 
 /// What an animation property drives, by its `type`. The rotation axes drive
@@ -330,6 +332,7 @@ fn shader_values_in(root: TagStruct<'_>, listed: &ListedParameters<'_>, fields: 
             specular_type: root.int("specular type") as i32,
             lightmap_type: root.int("lightmap type") as i32,
         },
+        implementation: fields.implementation,
     };
     for parameter in listed.iter() {
         if values.template.contains_key(&*parameter.name) {
@@ -446,7 +449,7 @@ fn layer_passes(layer: Dx9Layer, passes: &[LevelPass<'_>], values: &ShaderValues
         .filter(|entry| entry.render_layer == render_layer)
         .map(|entry| {
             let pass = entry.pass.as_ref()?;
-            let mut pass = pass.with_parameters(entry.path, layer.implementation(), &values.parameters, &values.template)?;
+            let mut pass = pass.with_parameters(entry.path, values.implementation.unwrap_or(layer.implementation()), &values.parameters, &values.template)?;
             // What the shader says of a parameter goes to the passes that read it.
             let reads = |name: &String| {
                 pass.textures.iter().any(|texture| texture.parameter == *name) || pass.parameters.iter().any(|(parameter, _)| parameter == name)
@@ -570,17 +573,30 @@ struct ShaderFields {
     /// to 0x818960 as they are, so only what the compiler refuses is left out
     /// ([`H2TemplateParameter::takes_animation_after`]).
     load_step: bool,
+    /// The implementation of every pass, where the draw names one of its own
+    /// instead of its layer's ([`Dx9Layer::implementation`]).
+    implementation: Option<usize>,
 }
 
 impl ShaderFields {
-    const SHADER: Self = Self { template: "template", parameters: "parameters", camouflage: true, load_step: true };
-    const PARTICLE: Self = Self { template: "shader template", parameters: "shader parameters", camouflage: false, load_step: false };
+    const SHADER: Self = Self { template: "template", parameters: "parameters", camouflage: true, load_step: true, implementation: None };
+    /// A sprite's draw takes implementation 0 (Sapien `0xA975F1`).
+    const PARTICLE: Self =
+        Self { template: "shader template", parameters: "shader parameters", camouflage: false, load_step: false, implementation: Some(0) };
+    /// A particle model's draw takes implementation 1 (Sapien `0x6461E6`).
+    const PARTICLE_MODEL: Self = Self { camouflage: false, implementation: Some(1), ..Self::SHADER };
 }
 
 /// A Halo 2 sprite `.particle`'s shader: its template's passes with its own
 /// `shader parameters`, as a shader's are made ([`ShaderFields`]).
 pub fn particle_shader_halo2(cx: &BuildContext<'_>, root: TagStruct<'_>) -> Result<Halo2Shader, TagLoadError> {
     shader_postprocess_with(cx, root, ShaderFields::PARTICLE)
+}
+
+/// The `shader` of a Halo 2 particle model as the model draws it
+/// ([`ShaderFields::PARTICLE_MODEL`]).
+pub fn particle_model_shader_halo2(cx: &BuildContext<'_>, shader: TagReferenceAt<'_>) -> Result<Halo2Shader, TagLoadError> {
+    shader_postprocess_with(cx, cx.tag(shader)?.root(), ShaderFields::PARTICLE_MODEL)
 }
 
 /// `shader_postprocess` (Sapien 0x80B7C0) with what the compiler makes of its
@@ -648,7 +664,9 @@ fn shader_postprocess_with(cx: &BuildContext<'_>, root: TagStruct<'_>, fields: S
         levels: levels.into(),
         flags,
         group: cx.key().group,
-        sort_layer: shader_sort_layer(root),
+        // A `.particle` has no such flags, and the engine sorts every
+        // particle in the last layer.
+        sort_layer: if fields.load_step { shader_sort_layer(root) } else { LAST_SORT_LAYER },
         available_layers,
         missing: missing.lines.into(),
     })
@@ -853,6 +871,7 @@ mod tests {
             let mut pass = new("shader_pass");
             add_parameter(&mut pass, "brightness", kind);
             add(&mut pass, "implementations");
+            set(&mut pass, "implementations[0]/vertex shader", reference(*b"vrtx", "test_vertex_shader"));
             passes.push(entry("overlay", place as u16, Some(Arc::new(H2ShaderPass::read(pass.root())))));
         }
         let layers = layer_passes(Dx9Layer::Overlay, &passes, &values);
@@ -920,6 +939,7 @@ mod tests {
         let mut tag = new("shader_pass");
         for (at, depth) in depths.iter().enumerate() {
             add(&mut tag, "implementations");
+            set(&mut tag, &format!("implementations[{at}]/vertex shader"), reference(*b"vrtx", "test_vertex_shader"));
             add(&mut tag, &format!("implementations[{at}]/depth state"));
             set_option(&mut tag, &format!("implementations[{at}]/depth"), depth);
             set(&mut tag, &format!("implementations[{at}]/depth state[0]/depth bias"), TagFieldData::Real(-0.5));
@@ -1123,6 +1143,22 @@ mod tests {
         ] {
             let read = kit_shader(&tags, path).lighting.specular_brightness;
             assert!((read - brightness).abs() < 1e-6, "{path}: {read} is not {brightness}");
+        }
+    }
+
+    /// The arms of zanzibar's awnings (`matte_grey`): their lightmap pass names
+    /// no vertex shader at the implementation for objects, whose pixel shader
+    /// is a white stub, so an object of a level draws nothing there. The other
+    /// implementations are whole.
+    #[test]
+    fn an_implementation_without_a_vertex_shader_draws_nothing() {
+        let Some(tags) = halo2_kit() else { return };
+        let shader = kit_shader(&tags, r"scenarios\shaders\human\urban\metals\matte_grey");
+        let layers = &shader.levels[0].layers;
+        let drawn = |layer: Dx9Layer| layers[layer as usize].iter().filter(|pass| pass.draws_geometry()).count();
+        assert_eq!((layers[Dx9Layer::ObjectLightmap as usize].len(), drawn(Dx9Layer::ObjectLightmap)), (1, 0));
+        for layer in [Dx9Layer::LightmapPerPixel, Dx9Layer::LightmapPerVertex, Dx9Layer::Lightmap] {
+            assert_eq!(drawn(layer), 1, "{layer:?}");
         }
     }
 

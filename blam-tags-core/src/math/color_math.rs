@@ -11,6 +11,22 @@ pub fn clamp_unit_to_u8(value: f32) -> u8 {
     (clamped * 255.0 + 0.5) as u8
 }
 
+/// Halo 2's `real_rgb_color_to_pixel32` (MCC Sapien `0x5C7E40`, tag_test
+/// `0x4B7E50`), as its red, green and blue bytes: each channel times 255 on
+/// the x87 stack (exact there, so in an `f64`), stored by `fistp` in the
+/// default rounding (to nearest, ties to even), and its low byte kept
+/// (`and 0FFh`). A channel past 0 to 1 (which the function's
+/// `assert_valid_real_rgb_color` complains of) wraps round rather than holding
+/// at the end. A product past what an `i32` holds is stored as the integer
+/// indefinite, 0x80000000, whose low byte is 0.
+pub fn rgb_color_to_pixel32_halo2(color: [f32; 3]) -> [u8; 3] {
+    color.map(|channel| {
+        let scaled = (f64::from(channel) * 255.0).round_ties_even();
+        let stored = if (-2_147_483_648.0..2_147_483_648.0).contains(&scaled) { scaled as i32 } else { i32::MIN };
+        stored as u8
+    })
+}
+
 /// `rgb_colors_interpolate`'s flags, from a tag's two options: whether to
 /// blend in HSV (the game's bit 0), and whether the long way round the hue
 /// wheel (bit 1, which only counts in HSV).
@@ -220,6 +236,15 @@ mod tests {
 
     const HSV: RgbInterpolation = RgbInterpolation { hsv: true, long_way: false };
     const LONG: RgbInterpolation = RgbInterpolation { hsv: true, long_way: true };
+
+    /// 0.5 is 127.5, a tie, so 128; 0.3 as an `f32` is a hair over 76.5, so
+    /// 77 (an `f32` product would round to the tie, and so to 76).
+    #[test]
+    fn halo_2_color_bytes_round_to_even_and_wrap() {
+        assert_eq!(rgb_color_to_pixel32_halo2([0.0, 0.5, 1.0]), [0, 128, 255]);
+        assert_eq!(rgb_color_to_pixel32_halo2([0.3, 1.5, -0.5]), [77, 126, 128]);
+        assert_eq!(rgb_color_to_pixel32_halo2([f32::NAN, f32::INFINITY, 1e30]), [0; 3]);
+    }
 
     #[test]
     fn ce_colors_blend_the_short_way_round_the_hue() {

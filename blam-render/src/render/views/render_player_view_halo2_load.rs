@@ -38,8 +38,8 @@ use crate::render::render_water_halo2::Halo2Water;
 use crate::render::render_weather_halo2::Halo2Weather;
 use crate::render::render_world::WorldKind;
 use crate::render::screen_picture_end::PictureEnd;
-use crate::render::screen_postprocess_halo2::{BlobQuad, Halo2Bloom, depth_digits_pass};
-use crate::render_methods::render_method_submit::MaterialPasses;
+use crate::render::screen_effects_halo2::Halo2ScreenEffects;
+use crate::render::screen_postprocess_halo2::Halo2Bloom;
 use crate::render::views::render_player_view_halo2::{FrameParts, Halo2Features, Halo2Frame};
 
 /// The loader of Halo 2.
@@ -99,26 +99,23 @@ impl GameLoad for Halo2Load {
 
         // Shadows and the end of the picture draw what the layers made, so
         // their rows come after all of them.
-        let (shields, shadows, bloom, sun_glow, end, depth_digits) = SceneSink::over(scene, |sink| {
+        let (shields, shadows, bloom, screen_effects, sun_glow, end) = SceneSink::over(scene, |sink| {
             let shields = objects.as_ref().map(|objects| ShieldLayer::build(cx, sink, &Halo2ShieldRules, objects)).transpose()?;
             let shadows = Halo2Shadows::load(cx, sink)?;
             let bloom = Halo2Bloom::load(cx, sink)?;
+            let screen_effects = Halo2ScreenEffects::load(cx, sink)?;
             let sun_glow = SunGlow::load(cx, sink)?;
             let end = PictureEnd::load(cx, sink)?;
-            let pass: Arc<dyn MaterialPasses> = depth_digits_pass().map_err(LoadError::Failed)?;
-            let layer = match cx.kind {
-                WorldKind::Level => Layer::Fog,
-                WorldKind::Object => Layer::Objects,
-            };
-            let depth_digits = BlobQuad::new(sink, layer, vec![pass]);
-            Ok((shields, shadows, bloom, sun_glow, end, depth_digits))
+            Ok((shields, shadows, bloom, screen_effects, sun_glow, end))
         })?;
 
+        let mut decorators = outputs.take::<Halo2DecoratorLayer>(DECORATORS);
+        let decorator_cells = decorators.as_mut().zip(cx.level).map(|(layer, level)| layer.take_cells(level));
         let mut features = Halo2Features::default();
         features.push(Some(Layer::Sky), skies.as_mut().and_then(|layer| layer.cloth.take()));
         features.push(Some(Layer::Objects), objects.as_mut().and_then(|layer| layer.cloth.take()));
         features.push(Some(Layer::Decals), outputs.take::<Halo2DecalLayer>(DECALS));
-        features.push(Some(Layer::Decorators), outputs.take::<Halo2DecoratorLayer>(DECORATORS));
+        features.push(Some(Layer::Decorators), decorators);
         features.push(Some(Layer::Shadows), shadows);
         features.push(Some(Layer::Lights), outputs.take::<Halo2Lights>(LIGHTS));
         features.push(Some(Layer::Fog), outputs.take::<Halo2Fog>(FOG));
@@ -129,6 +126,7 @@ impl GameLoad for Halo2Load {
         features.push(Some(Layer::Flares), outputs.take::<FlareFeature>(FLARES));
         features.push(Some(Layer::Flares), sun_glow);
         features.push(Some(Layer::Post), bloom);
+        features.push(Some(Layer::Post), screen_effects);
         // It draws while everything can be hidden: without it there is no
         // picture.
         features.push(None, Some(end));
@@ -136,7 +134,7 @@ impl GameLoad for Halo2Load {
 
         let editor = objects.as_ref().map(|objects| Box::new(LevelEditor::new(GameId::Halo2, objects, None)) as Box<dyn WorldEditor>);
         let assembly = cx.level.map(|level| Arc::clone(&level.assembly));
-        let parts = FrameParts { assembly, probes: probes(cx), objects, skies, shields, features, editor, depth_digits };
+        let parts = FrameParts { assembly, probes: probes(cx), objects, skies, shields, decorator_cells, features, editor };
         Ok(Box::new(Halo2Frame::new(parts, scene, cx.states, cx.tags)))
     }
 }
@@ -168,7 +166,7 @@ fn objects(cx: &LoadCx<'_>, sky: bool) -> Result<ScenePart, LoadError> {
 /// Particles, contrails and light volumes are all quads of one layer here, which
 /// distort the picture where they draw.
 fn effects(cx: &LoadCx<'_>, sink: &mut SceneSink) -> Result<Option<EffectLayer>, LoadError> {
-    effect_features(cx, sink).map(|features| features.particles)
+    effect_features(cx, sink).map(|features| features.classic)
 }
 
 #[cfg(test)]

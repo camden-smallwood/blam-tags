@@ -3,7 +3,9 @@
 //! die with their effect.
 
 use super::*;
+use crate::effects::particles::emitter::worked_radius;
 use crate::effects::particles::property::ParticleState;
+use crate::effects::particles::rules::{EmitterRadius, FrictionParameter};
 use crate::tag_files::test_kits::kit;
 use blam_tags::{TagFieldData, TagFile};
 
@@ -205,11 +207,9 @@ fn a_size_scale_under_the_epsilon_counts_as_one() {
 /// y 2.6 × 0.25, and a new particle's place is scaled by 0.25
 /// (`spawn_particle`, X 0x82A74FC8). The control: the same system read with no
 /// share of the effect's sizes 2.6 and spawns unscaled. Its radius is
-/// `calc_bounding_radius`'s (X 0x83823978) 0.25 × (√2/2 · 0.25 × 3 × 1 × 2.6
-/// plus 8 × 1e-4), not the tag's 0.1656 estimate nor its override of 2, which
-/// Halo 4 Sapien never reads (the load writes the worked radius at +2Ch,
-/// 0x1406B55DD to 0x140A536A0, and `submit` adds +2Ch, 0x140A5F88F; the
-/// override is +30h). With `BLAM_TEST_H3EK`, a Halo 3
+/// the tag's override of 2, unscaled (Halo 4 Sapien 0x1406B5E34); without one
+/// it would be `calc_bounding_radius`'s (X 0x83823978) 0.25 × (√2/2 · 0.25 × 3
+/// × 1 × 2.6 plus 8 × 1e-4). With `BLAM_TEST_H3EK`, a Halo 3
 /// effect (no such field: riverworld's man cannon) has a share of 1.
 #[test]
 fn kit_halo4_systems_take_their_effects_global_size_scale() {
@@ -233,10 +233,10 @@ fn kit_halo4_systems_take_their_effects_global_size_scale() {
     let (size, spawn) = terms(&read(1.0));
     assert!((size - 2.6).abs() < 1e-5, "the control: no share, size factor {size}");
     assert_eq!(spawn, 1.0, "the control: no share, an unscaled spawn");
-    let radius = shared.emitters[0].bounding_radius;
+    assert_eq!(shared.emitters[0].bounding_radius, 2.0, "the tag's override, unscaled");
+    let scales = EmitterScales { effect: share, system: share, particle: std::f32::consts::FRAC_1_SQRT_2 };
+    let radius = worked_radius(system.elements("emitters")[0], &shared.emitters[0], scales, EmitterRadius::Scaled, FrictionParameter::ById);
     assert!((radius - 0.25 * (std::f32::consts::FRAC_1_SQRT_2 * 0.25 * 3.0 * 2.6 + 8.0e-4)).abs() < 1e-3, "{radius}");
-    assert!((radius - 0.1656).abs() > 0.1, "the control: not the stored estimate");
-    assert_eq!(system.elements("emitters")[0].real("bounding radius override"), 2.0, "the control: the tag's override, not read");
     if let Some(h3) = crate::tag_files::test_kits::kit(GameId::Halo3) {
         let tags = h3.tags();
         let effect = tags.tag((b"effe", r"levels\multi\riverworld\fx\man_cannon\man_cannon")).expect("the man cannon");

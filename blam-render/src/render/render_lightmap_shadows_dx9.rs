@@ -1,37 +1,62 @@
-//! Halo 2's shadow and gel programs over existing material entries.
+//! Halo 2's shadow and gel passes over existing material entries.
+//!
+//! The game draws them with two passes of the kit, by one implementation
+//! each time (Sapien `0x814B70` for the casters, `0x814860` for the receivers):
+//!
+//! | Pass | Implementation | Drawn for |
+//! |---|---|---|
+//! | `shadow_generate` | 0 | an object's lightmap shadow |
+//! | | 1, 2 | a light's casters: models, the level |
+//! | `shadow_apply_combined` | 0, 1 | a light that casts, far from the eye and near it (`0x813FA0`) |
+//! | | 2 | a light that casts nothing |
+//! | | 4 | an object's lightmap shadow |
+//!
+//! Implementation 1 of the second is 0 with a map that is lit outside its edge.
+//! What a light's flags keep from casting still receives its shadow: they take a
+//! part out of the casters' layer alone (`0x81F630`). The one part that receives
+//! none is of a first person object (`0x670E70`), which no preview has.
+//!
+//! [`KitShadow`] is one of them: the kit's pixel shader behind the kit's vertex
+//! shader. The self shadow of an object page's own light is no pass of the game
+//! and stays ours (`studio_map`, `studio_mask`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
-use blam_shade::engine_constants::DRAW_WGSL;
+use blam_shade::engine_constants::{ConstantFamily, DRAW_WGSL, PassScope};
 use blam_shade::interface::TextureKind;
-use blam_shade::stage::ShaderStage;
+use blam_shade::link_dx9::link_dx9;
+use blam_shade::shader_library::{ContentHash, Halo2Vertex, ShaderFile, ShaderSources, SourceError, SourceText, TranslatedPass};
+use blam_shade::stage::{ShaderStage, StageSource};
+use blam_shade::translate::translate_halo2::translate_halo2;
 use blam_shade::uniform_writer::UniformValue;
 use blam_sim::render::render_layers_dx9::Dx9Layer;
+use blam_sim::render::render_lightmap_shadows_halo2::Halo2ShadowRegisters;
 use blam_sim::render::render_lights_dx9::SHADOW_BIAS;
 use blam_sim::render::render_primitive_halo2::render_layer_of;
 use blam_sim::render::render_view::View;
 use blam_sim::render_methods::render_method_forms::{BitmapUse, ExternTexture};
+use blam_sim::render_methods::shader_files::TagShaderFiles;
 use blam_tags::{TagKey, game::GameId};
 
 use crate::cache::texture_table::TextureTable;
 use crate::main::preview_load::LoadCx;
 use crate::rasterizer::rasterizer_dynamic_buffer::BindingWriter;
-use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
-use crate::rasterizer::rasterizer_states::{BlendKey, CompareKey, CullKey, PassState, VertexLayoutId};
+use crate::rasterizer::rasterizer_sampler_state_cache::{Filter, SamplerState};
+use crate::rasterizer::rasterizer_states::{BlendKey, CompareKey, CullKey, DepthBiasKey, PassState, VertexLayoutId};
 use crate::rasterizer::rasterizer_vertex_definitions::location;
 use crate::rasterizer::rasterizer_wgsl::TO_CLIP_WGSL;
 use crate::render::render_frame_ids::TargetId;
 use crate::render::render_instance::DrawableTags;
 use crate::render::render_mesh::{MeshDesc, PartKind, SortPlane};
 use crate::render::render_scene_sink::SceneSink;
-use crate::render::render_shadow_pass::SHADOW_GENERATE;
-use crate::render::render_stages::TargetRef;
+use crate::render::render_shadow_pass::{SHADOW_GENERATE, is_posed};
+use crate::render::render_stages::{DrawOverrides, OverrideValue, StageDesc, StageKind, TargetRef};
 use crate::render::render_world::WorldRef;
 use crate::render_methods::dressed::Dressed;
 use crate::render_methods::dx9_material::{Dx9Material, layer_entry};
-use crate::render_methods::material_build::{MaterialBuild, request_ahead};
+use crate::render_methods::material_build::{MaterialBuild, fault_text, request_ahead};
 use crate::render_methods::render_method_submit::{
     DrawContext, EntryFacts, EntryName, MaterialEntry, MaterialPasses, MaterialSort, MaterialTexture, PassRef, VertexKind, next_revision,
 };
@@ -40,6 +65,7 @@ use crate::render_methods::shader_pass::{DrawSlots, ShaderPass};
 pub(super) const LAMP_MAP: TargetRef = TargetRef::Frame(TargetId::LightShadowMap);
 pub(super) const LAMP_CASTER: EntryName = EntryName("h2 lamp caster");
 pub(super) const LAMP_MASK: EntryName = EntryName("h2 lamp mask");
+pub(super) const LAMP_MASK_NEAR: EntryName = EntryName("h2 lamp mask near");
 const PROJECTED_MAP: TargetRef = TargetRef::Frame(TargetId::ShadowMapBlur);
 
 /// Only the extra entries are changed. In particular the source material keeps
@@ -49,6 +75,7 @@ pub(crate) struct ShadowEntries {
     pub(crate) inner: Arc<dyn MaterialPasses>,
     programs: Programs,
     projected: bool,
+    generates: bool,
     fallback_caster: bool,
 }
 
@@ -60,14 +87,14 @@ impl ShadowEntries {
         // A part the game leaves out of the map gets no caster of its own
         // either: one an edit adds is drawn by this entry ([`generates_shadow`]).
         let generates = generates_shadow(inner.as_ref()).unwrap_or(false);
-        Some(Self { revision: next_revision(), inner, programs, projected, fallback_caster: generates && !native_caster })
+        Some(Self { revision: next_revision(), inner, programs, projected, generates, fallback_caster: generates && !native_caster })
     }
 
     /// Reuses the layout's programs while taking the edited shader's own
     /// passes and current receiver flags.
     pub(crate) fn around(&self, inner: Arc<dyn MaterialPasses>) -> Option<(Arc<dyn MaterialPasses>, bool)> {
         let next = Self::new(inner, self.programs.clone())?;
-        let changed_entries = next.projected != self.projected || next.fallback_caster != self.fallback_caster;
+        let changed_entries = next.projected != self.projected || next.generates != self.generates || next.fallback_caster != self.fallback_caster;
         Some((Arc::new(next), changed_entries))
     }
 
@@ -76,23 +103,27 @@ impl ShadowEntries {
     }
 
     fn extra(&self, entry: EntryName) -> Option<&ShaderPass> {
-        if entry == LAMP_CASTER {
-            Some(&self.programs.caster)
+        let programs = &self.programs;
+        let program = if entry == LAMP_CASTER && self.generates {
+            &programs.caster
         } else if entry == layer_entry(Dx9Layer::GelMask) {
-            Some(&self.programs.gel)
+            &programs.gel
         } else if entry == LAMP_MASK {
-            Some(&self.programs.shadowed_gel)
+            &programs.shadowed_gel
+        } else if entry == LAMP_MASK_NEAR {
+            &programs.shadowed_gel_near
         } else if entry == layer_entry(Dx9Layer::ShadowCaster) {
-            Some(&self.programs.studio_map)
+            &programs.studio_map
         } else if entry == layer_entry(Dx9Layer::ShadowMask) {
-            Some(&self.programs.studio_mask)
+            &programs.studio_mask
         } else if entry == layer_entry(Dx9Layer::ShadowApply) && self.projected {
-            Some(&self.programs.projected)
+            &programs.projected
         } else if entry == SHADOW_GENERATE && self.fallback_caster {
-            Some(&self.programs.projected_caster)
+            &programs.projected_caster
         } else {
-            None
-        }
+            return None;
+        };
+        program.as_deref()
     }
 
     fn for_entry(&self, entry: EntryName) -> &dyn MaterialPasses {
@@ -115,9 +146,11 @@ impl ShadowEntries {
 
     fn extras(&self) -> impl Iterator<Item = &ShaderPass> {
         let passes = &self.programs;
-        [&*passes.caster, &*passes.gel, &*passes.shadowed_gel, &*passes.studio_map, &*passes.studio_mask].into_iter()
-            .chain(self.projected.then_some(&*passes.projected))
-            .chain(self.fallback_caster.then_some(&*passes.projected_caster))
+        [&passes.gel, &passes.shadowed_gel, &passes.shadowed_gel_near, &passes.studio_map, &passes.studio_mask].into_iter()
+            .chain(self.generates.then_some(&passes.caster))
+            .chain(self.projected.then_some(&passes.projected))
+            .chain(self.fallback_caster.then_some(&passes.projected_caster))
+            .filter_map(|pass| pass.as_deref())
     }
 }
 
@@ -158,56 +191,87 @@ impl MaterialPasses for ShadowEntries {
     fn view_sort(&self, view: &View) -> Option<([f32; 3], SortPlane)> { self.inner.view_sort(view) }
 }
 
+/// `None`: the kit does not have the pass, which was said when it was asked for.
 #[derive(Clone)]
 struct Programs {
-    caster: Arc<ShaderPass>,
-    gel: Arc<ShaderPass>,
-    shadowed_gel: Arc<ShaderPass>,
-    projected: Arc<ShaderPass>,
-    projected_caster: Arc<ShaderPass>,
-    studio_map: Arc<ShaderPass>,
-    studio_mask: Arc<ShaderPass>,
+    caster: Option<Arc<ShaderPass>>,
+    gel: Option<Arc<ShaderPass>>,
+    shadowed_gel: Option<Arc<ShaderPass>>,
+    shadowed_gel_near: Option<Arc<ShaderPass>>,
+    projected: Option<Arc<ShaderPass>>,
+    projected_caster: Option<Arc<ShaderPass>>,
+    studio_map: Option<Arc<ShaderPass>>,
+    studio_mask: Option<Arc<ShaderPass>>,
     near_tag: Option<TagKey>,
 }
 
-/// Installs the programs once per vertex layout over the merged scene. The
+/// What a set of programs is made for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Receiver {
+    layout: VertexLayoutId,
+    /// Which of a vertex shader's codes places its vertices.
+    vertices: VertexKind,
+    /// Whether it is the level's own, not an object.
+    of_level: bool,
+    /// Of its caster into a light's map.
+    bias: DepthBiasKey,
+}
+
+impl Receiver {
+    /// The surface is drawn with depth `Equal` after its own stage wrote it, so
+    /// the vertices take the code that stage does: the level's instances the
+    /// `rigid` one (`render_structure_halo2`), objects the `skinned` one.
+    fn of(material: &Dx9Material, layout: VertexLayoutId, tags: DrawableTags) -> Self {
+        let mut vertices = if tags.intersects(DrawableTags::INSTANCE) { VertexKind::Rigid } else { VertexKind::World };
+        let mut own = DepthBiasKey::NONE;
+        material.passes(&mut |entry, kind, pass| {
+            if kind != VertexKind::World {
+                vertices = kind;
+            }
+            if entry == layer_entry(Dx9Layer::ShadowCaster) {
+                own = pass.state.bias;
+            }
+        });
+        Self { layout, vertices, of_level: !tags.intersects(DrawableTags::OBJECT), bias: lamp_bias(own) }
+    }
+}
+
+/// Installs the programs once per [`Receiver`] over the merged scene. The
 /// source instances keep their own slots and receiver part lists.
 pub(super) fn install(cx: &LoadCx<'_>, sink: &mut SceneSink) {
     let Ok(build) = cx.materials() else { return };
     let scene = &mut sink.scene;
     let receivers = DrawableTags::STRUCTURE.union(DrawableTags::INSTANCE).union(DrawableTags::OBJECT);
     let meshes = scene.instances.iter().filter(|row| row.tags.intersects(receivers))
-        .filter_map(|row| scene.meshes.get(row.mesh.0 as usize)).map(|entry| &entry.desc);
+        .filter_map(|row| Some((&scene.meshes.get(row.mesh.0 as usize)?.desc, row.tags)));
     install_entries(build, meshes, sink.base.material, &mut scene.materials);
 }
 
 /// Edits and preview completion build only the geometry they did not have.
-/// Install before publishing the edit; its meshes already name final ids.
+/// Install before publishing the edit; its meshes already name final ids. An
+/// edit makes objects, none of the level's own surfaces.
 pub(crate) fn install_edit(cx: &MaterialBuild<'_>, added: &mut SceneSink) {
     if cx.game == GameId::Halo2 {
         let scene = &mut added.scene;
-        install_entries(cx, scene.meshes.iter().map(|entry| &entry.desc), added.base.material, &mut scene.materials);
+        install_entries(cx, scene.meshes.iter().map(|entry| (&entry.desc, DrawableTags::OBJECT)), added.base.material, &mut scene.materials);
     }
 }
 
+/// `meshes`: each with what an instance of it is.
 fn install_entries<'a>(
-    cx: &MaterialBuild<'_>, meshes: impl Iterator<Item = &'a MeshDesc>, base: u32, entries: &mut [MaterialEntry],
+    cx: &MaterialBuild<'_>, meshes: impl Iterator<Item = (&'a MeshDesc, DrawableTags)>, base: u32, entries: &mut [MaterialEntry],
 ) {
     let mut materials = BTreeMap::new();
-    for mesh in meshes {
-        let has = |semantic| {
-            let at = location(semantic);
-            std::iter::once(&mesh.layout).chain(mesh.streams.iter().map(|stream| &stream.layout))
-                .any(|layout| layout.attributes.iter().any(|attribute| attribute.location == at))
-        };
-        if !has("NORMAL0") {
+    for (mesh, tags) in meshes {
+        let normal = location("NORMAL0");
+        let mut layouts = std::iter::once(&mesh.layout).chain(mesh.streams.iter().map(|stream| &stream.layout));
+        if !layouts.any(|layout| layout.attributes.iter().any(|attribute| attribute.location == normal)) {
             continue;
         }
-        let posed = !mesh.nodes.is_empty() && has("BLENDWEIGHT0") && has("BLENDINDICES0");
         let layout = mesh.layout_id();
         for part in mesh.parts.iter().filter(|part| part.kind == PartKind::Opaque) {
             if let Some(slot) = part.material.0.checked_sub(base) {
-                materials.entry(slot as usize).or_insert((layout, posed));
+                materials.entry(slot as usize).or_insert((layout, tags));
             }
         }
     }
@@ -218,21 +282,18 @@ fn install_entries<'a>(
     let near = near_tag.as_ref().and_then(|key| cx.textures.get(cx.tags, &BitmapUse::Tag(key.clone()), 0, TextureKind::D2, SamplerState::LINEAR_CLAMP))
         .unwrap_or_else(|| TextureTable::constant(TextureKind::D2, [0, 0, 0, 255], SamplerState::LINEAR_CLAMP));
     let mut programs = HashMap::new();
-    for (id, key) in materials {
+    let mut left_out = BTreeSet::new();
+    for (id, (layout, tags)) in materials {
         let Some(material) = entries.get_mut(id) else { continue };
-        if dx9(material.passes.as_ref()).is_none() {
-            continue;
+        let Some(key) = dx9(material.passes.as_ref()).map(|surface| Receiver::of(surface, layout, tags)) else { continue };
+        let passes = programs.entry(key).or_insert_with(|| Programs::make(cx, key, &near, near_tag.clone(), &mut left_out));
+        if let Some(entries) = ShadowEntries::new(material.passes.clone(), passes.clone()) {
+            request_ahead(cx.sink, &entries);
+            material.passes = Arc::new(entries);
         }
-        let passes = programs.entry(key).or_insert_with(|| Programs::make(key.0, key.1, near.clone(), near_tag.clone()));
-        match passes {
-            Ok(passes) => {
-                if let Some(entries) = ShadowEntries::new(material.passes.clone(), passes.clone()) {
-                    request_ahead(cx.sink, &entries);
-                    material.passes = Arc::new(entries);
-                }
-            }
-            Err(error) => cx.tags.note(error.clone()),
-        }
+    }
+    for why in left_out {
+        cx.tags.note(why);
     }
 }
 
@@ -281,15 +342,26 @@ fn layers_generate(layers: u32) -> bool {
 }
 
 const POSE_ROWS: usize = 384;
+/// `u_bones` of a surface's stage: three rows for each of 64 nodes.
+const SURFACE_POSE_ROWS: usize = 192;
 
+/// The nodes as the surface's own stage gets them (`Dx9Source::Nodes`): none
+/// without a pose, and nothing for a node the pose does not have. The stages
+/// draw a mesh by its placement alone if the first node has nothing.
 fn pose_rows(draw: &DrawContext<'_>) -> [[f32; 4]; POSE_ROWS] {
-    const IDENTITY: [[f32; 4]; 3] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
-    let pose = draw.world.object_of(draw.instance).and_then(|object| object.pose.as_deref());
-    let nodes = &draw.world.mesh(draw.mesh).desc.nodes;
     let mut rows = [[0.0; 4]; POSE_ROWS];
-    for (node, target) in rows.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-        let offset = nodes.get(node).filter(|&&index| index != u16::MAX).map(|&index| usize::from(index) * 3);
-        target.copy_from_slice(offset.and_then(|offset| pose?.get(offset..offset + 3)).unwrap_or(&IDENTITY));
+    let Some(pose) = draw.world.object_of(draw.instance).and_then(|object| object.pose.as_deref()) else { return rows };
+    let nodes = &draw.world.mesh(draw.mesh).desc.nodes;
+    if nodes.is_empty() {
+        for (target, from) in rows.iter_mut().zip(pose) {
+            *target = *from;
+        }
+    }
+    for (node, target) in nodes.iter().zip(rows.as_chunks_mut::<3>().0) {
+        let start = usize::from(*node) * 3;
+        if let Some(from) = pose.get(start..start + 3) {
+            target.copy_from_slice(from);
+        }
     }
     rows
 }
@@ -304,96 +376,319 @@ fn read_overrides(draw: &DrawContext<'_>, slots: &mut DrawSlots<'_>, first_slot:
 }
 
 impl Programs {
-    fn make(layout: VertexLayoutId, posed: bool, near: MaterialTexture, near_tag: Option<TagKey>) -> Result<Self, String> {
-        let vertex = vertex_source(posed, false);
-        let vertex = ShaderStage::wgsl("halo 2 shadow receiver", vertex, "vs_receiver");
-        let mut caster = ShaderPass::wgsl(vertex.clone(), None, &[]).entry(LAMP_CASTER).layout(layout).state(PassState::depth_only());
-        let black = ShaderStage::wgsl("halo 2 projected shadow caster", r"
-@fragment fn fs_silhouette() -> @location(0) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
-", "fs_silhouette");
-        let mut projected_caster = ShaderPass::wgsl(vertex.clone(), Some(black), &[])
-            .entry(SHADOW_GENERATE).layout(layout).state(PassState::opaque());
-        if posed {
-            let write = Arc::new(|draw: &DrawContext<'_>, slots: &mut DrawSlots<'_>| slots.set(0, UniformValue::Rows(&pose_rows(draw))));
-            caster = caster.draw_values(&["nodes"], write.clone());
-            projected_caster = projected_caster.draw_values(&["nodes"], write);
-        }
-        let blend = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Dst, dst_factor: wgpu::BlendFactor::Zero, operation: wgpu::BlendOperation::Add };
-        let test = PassState { depth_write: false, depth_compare: CompareKey::new(wgpu::CompareFunction::Equal), cull: CullKey::NONE, ..PassState::opaque() };
-        let rgb = (wgpu::ColorWrites::RED | wgpu::ColorWrites::GREEN | wgpu::ColorWrites::BLUE).bits() as u8;
-        let (studio_map, studio_mask) = dx9_shadow_passes(layout, posed, vertex.clone(), &test)?;
-        let projected = ShaderPass::wgsl(vertex.clone(), Some(ShaderStage::wgsl("halo 2 projected shadow", PROJECTED_WGSL, "fs_shadow")), &[TextureKind::D2, TextureKind::D2])
-            .entry(layer_entry(Dx9Layer::ShadowApply)).layout(layout)
-            .state(PassState { write_mask: [rgb, 0, 0, 0], blend: [BlendKey::new(Some(wgpu::BlendState { color: blend, alpha: blend })); 4], ..test })
-            .texture("map", MaterialTexture::frame(PROJECTED_MAP, SamplerState::LINEAR_CLAMP)).texture("near", near);
-        let projected_names: &'static [&str] = if posed { &["u_shadow", "shadow_fade", "nodes"] } else { &["u_shadow", "shadow_fade"] };
-        let projected = projected.draw_values(projected_names, Arc::new(move |draw, slots| {
-            read_overrides(draw, slots, 0, &projected_names[..2]);
-            if posed { slots.set(2, UniformValue::Rows(&pose_rows(draw))); }
-        })).build()?;
-        let mask = |shadowed| {
-            let source = format!("{GEL_WGSL}{}", if shadowed { LAMP_WGSL } else { UNLIT_GEL_WGSL });
-            let entry = if shadowed { LAMP_MASK } else { layer_entry(Dx9Layer::GelMask) };
-            let kinds: &'static [TextureKind] = if shadowed { &[TextureKind::D2, TextureKind::D2] } else { &[TextureKind::D2] };
-            let mut pass = ShaderPass::wgsl(vertex.clone(), Some(ShaderStage::wgsl("halo 2 projected light mask", source, "fs_mask")), kinds)
-                .entry(entry).layout(layout)
-                .state(PassState { write_mask: [wgpu::ColorWrites::ALPHA.bits() as u8, 0, 0, 0], ..test })
-                .texture("gel", TextureTable::constant(TextureKind::D2, [255; 4], SamplerState::LINEAR_CLAMP));
-            if shadowed {
-                pass = pass.texture("lamp_map", MaterialTexture::frame(LAMP_MAP, SamplerState::point_clamp()));
-            }
-            let names: &'static [&str] = match (shadowed, posed) {
-                (false, false) => &["u_gel_rows", "u_light_position", "gel"],
-                (false, true) => &["u_gel_rows", "u_light_position", "gel", "nodes"],
-                (true, false) => &["u_gel_rows", "u_light_position", "gel", "shadow_projection", "lamp_fade"],
-                (true, true) => &["u_gel_rows", "u_light_position", "gel", "shadow_projection", "lamp_fade", "nodes"],
-            };
-            pass.draw_values(names, Arc::new(move |draw, slots| {
-                read_overrides(draw, slots, 0, &names[..2]);
-                if let Some(gel) = draw.overrides.and_then(|overrides| overrides.role(ExternTexture::AnalyticGobo, draw.instance)) {
-                    slots.texture(2, gel.clone());
-                }
-                if shadowed {
-                    read_overrides(draw, slots, 3, &names[3..5]);
-                }
-                if posed { slots.set(if shadowed { 5 } else { 3 }, UniformValue::Rows(&pose_rows(draw))); }
-            })).build()
+    /// `left_out` takes a line for each pass that could not be made.
+    fn make(
+        cx: &MaterialBuild<'_>, receiver: Receiver, near: &MaterialTexture, near_tag: Option<TagKey>,
+        left_out: &mut BTreeSet<String>,
+    ) -> Self {
+        let mut keep = |what: &str, pass: Result<Arc<ShaderPass>, String>| {
+            pass.map_err(|why| left_out.insert(format!("Halo 2's {what} is left out: {why}"))).ok()
         };
-        Ok(Self {
-            caster: caster.build()?, projected, projected_caster: projected_caster.build()?, gel: mask(false)?,
-            shadowed_gel: mask(true)?, studio_map, studio_mask, near_tag,
-        })
+        let mut kit = |shadow: KitShadow| {
+            let pass = shadow.pass(cx, receiver).map(|pass| if shadow == KitShadow::ObjectApply { pass.texture("s1", near.clone()) } else { pass });
+            keep(shadow.what(), pass.and_then(ShaderPass::build))
+        };
+        let caster = kit(if receiver.of_level { KitShadow::LampLevel } else { KitShadow::LampModel });
+        let (gel, shadowed_gel, shadowed_gel_near) = (kit(KitShadow::GelMask), kit(KitShadow::LampMask), kit(KitShadow::LampMaskNear));
+        let (projected, projected_caster) = (kit(KitShadow::ObjectApply), kit(KitShadow::ObjectMap));
+        let (studio_map, studio_mask) = studio_passes(receiver);
+        Self {
+            caster,
+            gel,
+            shadowed_gel,
+            shadowed_gel_near,
+            projected,
+            projected_caster,
+            studio_map: keep("self shadow map of an object page", studio_map.build()),
+            studio_mask: keep("self shadow of an object page", studio_mask.build()),
+            near_tag,
+        }
     }
 }
 
-fn dx9_shadow_passes(
-    layout: VertexLayoutId, posed: bool, vertex: Arc<ShaderStage>, test: &PassState,
-) -> Result<(Arc<ShaderPass>, Arc<ShaderPass>), String> {
-    let studio = ShaderStage::wgsl("halo 2 preview shadow map", vertex_source(posed, true), "vs_receiver");
-    let map = ShaderPass::wgsl(studio, None, &[]).entry(layer_entry(Dx9Layer::ShadowCaster)).layout(layout).state(PassState::depth_only());
+/// The solid caster of an object's lightmap shadow, for meshes like `desc`.
+pub(super) fn solid_caster(cx: &MaterialBuild<'_>, desc: &MeshDesc) -> Result<Arc<ShaderPass>, String> {
+    let vertices = if is_posed(desc) { VertexKind::Skinned } else { VertexKind::World };
+    KitShadow::ObjectMap.pass(cx, Receiver { layout: desc.layout_id(), vertices, of_level: false, bias: DepthBiasKey::NONE })?.build()
+}
+
+/// `stage` with the vertex registers its kit passes read.
+pub(super) fn with_registers(mut stage: StageDesc, registers: Halo2ShadowRegisters) -> StageDesc {
+    if let StageKind::Draw(draw) = &mut stage.kind {
+        let values = vec![(None, VERTEX_REGISTERS, OverrideValue::Rows(registers.into()))];
+        draw.overrides = Some(Arc::new(DrawOverrides { values, ..DrawOverrides::default() }));
+    }
+    stage
+}
+
+// ---------------------------------------------------------------- the kit's passes
+
+/// A pass of the kit, by what it draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum KitShadow {
+    /// `shadow_generate` 1: the depth of a model that a light shines on.
+    LampModel,
+    /// `shadow_generate` 2: of the level.
+    LampLevel,
+    /// `shadow_generate` 0: an object's silhouette.
+    ObjectMap,
+    /// `shadow_apply_combined` 0: gel times shadow, into the picture's alpha.
+    LampMask,
+    /// `shadow_apply_combined` 1: the same for a light near the eye, lit
+    /// outside the map.
+    LampMaskNear,
+    /// `shadow_apply_combined` 2: the gel alone.
+    GelMask,
+    /// `shadow_apply_combined` 4: an object's shadow on what is behind it.
+    ObjectApply,
+}
+
+/// The vertex registers from c31 on, as the kit's stages have them here
+/// (`blam_shade`'s `vertex_registers.rs`).
+pub(super) const VERTEX_REGISTERS: &str = "shadow_c";
+/// `$shadow_fade` of `shadow_apply_combined` 0 and 1, `$lightmap_shadow_darkening` of 4.
+pub(super) const C2: &str = "c2";
+/// `$lightmap_shadow_fade`.
+pub(super) const C1: &str = "c1";
+
+impl KitShadow {
+    #[cfg(test)]
+    const ALL: [Self; 7] =
+        [Self::LampModel, Self::LampLevel, Self::ObjectMap, Self::LampMask, Self::LampMaskNear, Self::GelMask, Self::ObjectApply];
+
+    fn what(self) -> &'static str {
+        match self {
+            Self::LampModel | Self::LampLevel => "shadow map of a light",
+            Self::ObjectMap => "shadow map of an object",
+            Self::LampMask | Self::LampMaskNear => "shadow of a light",
+            Self::GelMask => "gel of a light",
+            Self::ObjectApply => "shadow of an object",
+        }
+    }
+
+    /// The implementation's `vertex shader`.
+    fn vertex(self) -> &'static str {
+        match self {
+            Self::LampModel | Self::LampLevel => "shadow_buffer_generation",
+            Self::ObjectMap => "shadow_buffer_generation_lightmap",
+            Self::LampMask | Self::LampMaskNear => "shadow_buffer_application_3tap",
+            Self::GelMask => "shadow_buffer_application_1tap",
+            Self::ObjectApply => "shadow_buffer_application_lightmap",
+        }
+    }
+
+    fn pixel(self) -> &'static str {
+        match self {
+            Self::LampModel => "shadow_generate_1",
+            Self::LampLevel => "shadow_generate_2",
+            Self::ObjectMap => "shadow_generate_0",
+            Self::LampMask => "shadow_apply_combined_0",
+            Self::LampMaskNear => "shadow_apply_combined_1",
+            Self::GelMask => "shadow_apply_combined_2",
+            Self::ObjectApply => "shadow_apply_combined_4",
+        }
+    }
+
+    /// Whether it is drawn over the surface at equal depth.
+    #[cfg(test)]
+    fn receives(self) -> bool {
+        matches!(self, Self::LampMask | Self::LampMaskNear | Self::GelMask | Self::ObjectApply)
+    }
+
+    fn entry(self) -> EntryName {
+        match self {
+            Self::LampModel | Self::LampLevel => LAMP_CASTER,
+            Self::ObjectMap => SHADOW_GENERATE,
+            Self::LampMask => LAMP_MASK,
+            Self::LampMaskNear => LAMP_MASK_NEAR,
+            Self::GelMask => layer_entry(Dx9Layer::GelMask),
+            Self::ObjectApply => layer_entry(Dx9Layer::ShadowApply),
+        }
+    }
+
+    /// What a draw gives: the placement first, then what comes from the stage's
+    /// overrides, the light's gel, and last the nodes of a mesh that has any.
+    fn names(self, vertices: VertexKind) -> &'static [&'static str] {
+        const CASTER: &[&str] = &["u_object", VERTEX_REGISTERS, "u_bones"];
+        const LAMP: &[&str] = &["u_object", VERTEX_REGISTERS, C2, "s1", "u_bones"];
+        const GEL: &[&str] = &["u_object", VERTEX_REGISTERS, "s1", "u_bones"];
+        const OBJECT: &[&str] = &["u_object", VERTEX_REGISTERS, C1, C2, "u_bones"];
+        let all = match self {
+            Self::LampModel | Self::LampLevel | Self::ObjectMap => CASTER,
+            Self::LampMask | Self::LampMaskNear => LAMP,
+            Self::GelMask => GEL,
+            Self::ObjectApply => OBJECT,
+        };
+        if vertices == VertexKind::World { &all[..all.len() - 1] } else { all }
+    }
+
+    /// The implementation's state. The lamp's map holds depth the game's way
+    /// round, 0 near and 1 far, and its shader compares it so; the rows of the
+    /// map stand as the game's do, where ours are turned over elsewhere, so
+    /// `CW` (1) and `CCW` (2) cull the faces they name in D3D. `bias` is of the
+    /// casters into it: an object's map has no depth buffer that it could move.
+    fn state(self, bias: DepthBiasKey) -> PassState {
+        let all = [wgpu::ColorWrites::ALL.bits() as u8; 4];
+        let map = |cull| PassState {
+            depth_write: true, depth_compare: CompareKey::new(wgpu::CompareFunction::LessEqual), cull, bias, write_mask: all, ..PassState::default()
+        };
+        match self {
+            Self::LampModel => map(CullKey::FRONT),
+            Self::LampLevel => map(CullKey::BACK),
+            Self::ObjectMap => super::render_lightmap_shadows_halo2::generate_state(),
+            Self::LampMask | Self::LampMaskNear | Self::GelMask => PassState { write_mask: [wgpu::ColorWrites::ALPHA.bits() as u8, 0, 0, 0], ..receiver_state() },
+            Self::ObjectApply => {
+                let blend = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Dst, dst_factor: wgpu::BlendFactor::Zero, operation: wgpu::BlendOperation::Add };
+                let blend = BlendKey::new(Some(wgpu::BlendState { color: blend, alpha: blend }));
+                PassState { write_mask: [wgpu::ColorWrites::COLOR.bits() as u8, 0, 0, 0], blend: [blend; 4], ..receiver_state() }
+            }
+        }
+    }
+
+    /// The pass, but for the near fade of [`Self::ObjectApply`]. An error names
+    /// the kit's file.
+    fn pass(self, cx: &MaterialBuild<'_>, receiver: Receiver) -> Result<ShaderPass, String> {
+        let Receiver { layout, vertices, bias, .. } = receiver;
+        let linked = self.linked(&*TagShaderFiles::new(cx.tags), vertices)?;
+        let pass = ShaderPass::linked(cx, self.pixel().to_owned(), linked).entry(self.entry()).layout(layout).state(self.state(bias));
+        let pass = match self {
+            Self::LampModel | Self::LampLevel | Self::ObjectMap => pass,
+            Self::LampMask => pass.texture("s0", MaterialTexture::frame(LAMP_MAP, bordered([0.0, 0.0, 0.0, 1.0]))).texture("s1", no_gel()),
+            Self::LampMaskNear => pass.texture("s0", MaterialTexture::frame(LAMP_MAP, bordered([1.0; 4]))).texture("s1", no_gel()),
+            Self::GelMask => pass.texture("s1", no_gel()),
+            Self::ObjectApply => pass.texture("s0", MaterialTexture::frame(PROJECTED_MAP, bordered([1.0; 4]))),
+        };
+        let names = self.names(vertices);
+        let nodes = (vertices != VertexKind::World).then(|| names.len() - 1);
+        let gel = names.iter().position(|name| *name == "s1");
+        let given = 1..gel.or(nodes).unwrap_or(names.len());
+        Ok(pass.draw_values(names, Arc::new(move |draw: &DrawContext<'_>, slots: &mut DrawSlots<'_>| {
+            slots.set(0, UniformValue::Rows(&object_rows(&draw.world.instance(draw.instance).transform)));
+            read_overrides(draw, slots, given.start, &names[given.clone()]);
+            if let Some(slot) = gel
+                && let Some(texture) = draw.overrides.and_then(|overrides| overrides.role(ExternTexture::AnalyticGobo, draw.instance))
+            {
+                slots.texture(slot, texture.clone());
+            }
+            if let Some(slot) = nodes {
+                slots.set(slot, UniformValue::Rows(&pose_rows(draw)[..SURFACE_POSE_ROWS]));
+            }
+        })))
+    }
+
+    /// The kit's two shaders as one pass. Each pair of texts is linked once.
+    fn linked(self, sources: &dyn ShaderSources, vertices: VertexKind) -> Result<Arc<TranslatedPass>, String> {
+        type Key = (KitShadow, VertexKind, ContentHash, ContentHash);
+        static LINKED: LazyLock<Mutex<HashMap<Key, Arc<TranslatedPass>>>> = LazyLock::new(Mutex::default);
+
+        let vertex_name = format!(r"rasterizer\vertex_shaders_dx9\{}", self.vertex());
+        let field = match vertices {
+            VertexKind::World => "geometry classifications dx11[0]/code",
+            VertexKind::Rigid => "geometry classifications dx11[1]/code",
+            VertexKind::Skinned | VertexKind::SkinnedBlendshaped => "geometry classifications dx11[6]/code",
+        };
+        // It places a vertex by the lines and the values that every stage of
+        // the surface does, so a receiver meets the depth the surface wrote.
+        let stage = Halo2Vertex::Translated(ShaderFile::Tag { group: *b"vrtx", name: vertex_name.clone(), field });
+        let vertex_file = stage.source_file().ok_or_else(|| format!("{vertex_name} draws no surface"))?;
+        let pixel_name = format!(r"tags\rasterizer\pixel_shaders_dx9\shaders_shader_passes_shadow_{}.psh", self.pixel());
+        let vertex = source(sources, &vertex_file, &vertex_name)?;
+        let pixel = source(sources, &ShaderFile::Kit(pixel_name.clone()), &pixel_name)?;
+        let key = (self, vertices, vertex.hash, pixel.hash);
+        let kept = || LINKED.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(known) = kept().get(&key) {
+            return Ok(known.clone());
+        }
+
+        let vertex = stage.text(sources).map_err(|fault| fault_text(&fault))?;
+        let pixel = translate_halo2(&pixel.text, &[], None).map_err(|fault| format!("{pixel_name}: {}", fault_text(&fault)))?;
+        let linked = link_dx9(&vertex, &pixel, &stage.link_rules()).map_err(|why| format!("{pixel_name}: {why}"))?;
+        let stage = |source, fragment| ShaderStage::new("halo 2 shadow", StageSource::Glsl { source, fragment }, "main");
+        let made = Arc::new(TranslatedPass {
+            vertex: stage(linked.vertex, false),
+            fragment: linked.pixel.map(|text| stage(text, true)),
+            interface: Arc::new(linked.interface),
+            family: ConstantFamily::Dx9,
+            scope: PassScope::Surface,
+            unknown: Box::default(),
+            registers: pixel.registers,
+            samplers: pixel.samplers,
+        });
+        Ok(kept().entry(key).or_insert(made).clone())
+    }
+}
+
+fn source(sources: &dyn ShaderSources, file: &ShaderFile, name: &str) -> Result<Arc<SourceText>, String> {
+    sources.file(file).map_err(|error| match error {
+        SourceError::Missing => format!("{name} is missing"),
+        SourceError::Unreadable(why) => format!("{name}: {why}"),
+    })
+}
+
+/// Over the surface at equal depth, both faces, nothing written to depth.
+fn receiver_state() -> PassState {
+    PassState { depth_write: false, depth_compare: CompareKey::new(wgpu::CompareFunction::Equal), cull: CullKey::NONE, ..PassState::opaque() }
+}
+
+/// Externs 13 and 8 at `0xD8E5E0`, bilinear. The border is what the
+/// implementation's texture state has (Sapien `0x83C3C0`): black for 0, white
+/// for 1 and 4. 4's has no alpha, which its shader does not read.
+fn bordered(border: [f32; 4]) -> SamplerState {
+    SamplerState { address: [wgpu::AddressMode::ClampToBorder; 3], filter: Filter::Bilinear, anisotropy: 1, border: Some(border), lod: [None; 2] }
+}
+
+/// What the casters' layer adds to every depth in a light's map, in steps of a
+/// 24-bit depth and by slope (Sapien `0xAA71C0`: `0xF8DD40`, `0xF8DD44`).
+const LAMP_BIAS: (i32, f32) = (550, 2.0);
+
+/// [`LAMP_BIAS`] with the shader's own added bias (Sapien `0xA7D860`).
+/// `own` is as a view's pass has it, whose depth is the other way round.
+fn lamp_bias(own: DepthBiasKey) -> DepthBiasKey {
+    let own = own.state();
+    DepthBiasKey::new(LAMP_BIAS.0 - own.constant, LAMP_BIAS.1 - own.slope_scale)
+}
+
+fn no_gel() -> MaterialTexture {
+    TextureTable::constant(TextureKind::D2, [255; 4], SamplerState::LINEAR_CLAMP)
+}
+
+fn object_rows(transform: &[f32; 12]) -> [[f32; 4]; 3] {
+    std::array::from_fn(|row| std::array::from_fn(|lane| transform[row + 3 * lane]))
+}
+
+// ------------------------------------------------- the self shadow of an object page
+
+/// The map and the mask of the light of an object page.
+fn studio_passes(Receiver { layout, vertices, .. }: Receiver) -> (ShaderPass, ShaderPass) {
+    // Only an object page draws them, and an object's parts are all skinned.
+    let posed = vertices == VertexKind::Skinned;
+    let stage = |studio| ShaderStage::wgsl("halo 2 preview shadow", vertex_source(posed, studio), "vs_receiver");
+    let map = ShaderPass::wgsl(stage(true), None, &[]).entry(layer_entry(Dx9Layer::ShadowCaster)).layout(layout).state(PassState::depth_only());
     let mask = format!("{STUDIO_BLOCK}{STUDIO_MASK_WGSL}").replace("SHADOW_BIAS", &SHADOW_BIAS.to_string());
-    let mask = ShaderPass::wgsl(vertex, Some(ShaderStage::wgsl("halo 2 preview shadow mask", mask, "fs_studio_mask")), &[TextureKind::D2])
+    let mask = ShaderPass::wgsl(stage(false), Some(ShaderStage::wgsl("halo 2 preview shadow mask", mask, "fs_studio_mask")), &[TextureKind::D2])
         .entry(layer_entry(Dx9Layer::ShadowMask)).layout(layout)
-        .state(PassState { write_mask: [0; 4], stencil: crate::render_methods::render_method_submit_halo2::stencil_mark(), ..*test })
+        .state(PassState { write_mask: [0; 4], stencil: crate::render_methods::render_method_submit_halo2::stencil_mark(), ..receiver_state() })
         .texture("u_shadow_map", MaterialTexture::frame(TargetRef::Frame(TargetId::SelfShadowMap), SamplerState::point_clamp()));
     let names: &'static [&str] = if posed { &["u_shadow_matrix", "nodes"] } else { &["u_shadow_matrix"] };
     let bind = Arc::new(move |draw: &DrawContext<'_>, slots: &mut DrawSlots<'_>| {
         read_overrides(draw, slots, 0, &names[..1]);
         if posed { slots.set(1, UniformValue::Rows(&pose_rows(draw))); }
     });
-    Ok((map.draw_values(names, bind.clone()).build()?, mask.draw_values(names, bind).build()?))
+    (map.draw_values(names, bind.clone()), mask.draw_values(names, bind))
 }
 
-/// The receivers' vertex stage. Its passes test `Equal` against the depth the
-/// surface's own stage wrote, so its position is `@invariant` as that one's is:
-/// without it Metal may work the two out differently in the last bits, and
-/// tiles and slivers of the surface fail the test. The sums are written as
-/// `moved` and `skin` of `blam_shade::translate::vertex_stages` write them.
+/// The vertex stage of the page's map and mask. The mask tests `Equal` against
+/// the depth the surface's own stage wrote, so its position is `@invariant` as
+/// that one's is: without it Metal may work the two out differently in the last
+/// bits, and tiles and slivers of the surface fail the test. The sums are written as the
+/// kit's `geometry classifications dx11` write them (a weighted sum of the
+/// nodes' rows, last to first, then `dp3` and the row's `w`), and the nodes'
+/// rows as `node_row` of `blam_shade`'s `vertex_registers.rs`.
 fn vertex_source(posed: bool, studio: bool) -> String {
     let arguments = if posed {
         format!("@location({}) weights: vec4<f32>, @location({}) indices: vec4<f32>,", location("BLENDWEIGHT0"), location("BLENDINDICES0"))
     } else { String::new() };
-    let (position, normal) = if posed { ("posed(p, 1.0, weights, indices)", "posed(n, 0.0, weights, indices)") } else { ("p", "n") };
+    let rows = if posed { "posed(row.transform, weights, indices)" } else { "row.transform" };
     let (matrix, clip) = if studio {
         (STUDIO_BLOCK, "vec4<f32>(mapped.xy, (mapped.w - mapped.z) * 0.5, mapped.w)")
     } else {
@@ -402,37 +697,43 @@ fn vertex_source(posed: bool, studio: bool) -> String {
     let project = if studio { "studio.u_shadow_matrix" } else { "view.view_projection" };
     let bone_code = if posed { r"
 @group(3) @binding(1) var<uniform> nodes: array<vec4<f32>, 384>;
-fn at_node(p: vec4<f32>, index: f32) -> vec3<f32> {
-    let start = min(u32(max(index, 0.0) + 0.5), 127u) * 3u;
-    return turned(nodes[start], nodes[start + 1u], nodes[start + 2u], p.xyz)
-        + p.w * vec3<f32>(nodes[start].w, nodes[start + 1u].w, nodes[start + 2u].w);
+fn node_row(placed: vec4<f32>, first: u32) -> vec4<f32> {
+    return placed.x * nodes[first] + placed.y * nodes[first + 1u] + placed.z * nodes[first + 2u] + vec4<f32>(0.0, 0.0, 0.0, placed.w);
 }
-fn posed(p: vec3<f32>, w: f32, weights: vec4<f32>, indices: vec4<f32>) -> vec3<f32> {
-    let v = vec4<f32>(p, w);
-    let total = dot(weights, vec4<f32>(1.0));
-    if (total <= 0.0001) { return p; }
-    return (at_node(v, indices.x) * weights.x + at_node(v, indices.y) * weights.y
-        + at_node(v, indices.z) * weights.z + at_node(v, indices.w) * weights.w) / total;
+fn posed(object: array<vec4<f32>, 3>, own: vec4<f32>, indices: vec4<f32>) -> array<vec4<f32>, 3> {
+    let total = dot(own, vec4<f32>(1.0));
+    if (total <= 0.0001 || dot(nodes[0], nodes[0]) + dot(nodes[1], nodes[1]) + dot(nodes[2], nodes[2]) <= 0.0) { return object; }
+    let weights = own / total;
+    let first = min(vec4<u32>(max(indices, vec4<f32>(0.0)) + vec4<f32>(0.5)), vec4<u32>(127u)) * 3u;
+    let rest = -weights.y + (-weights.z + (-weights.w + 1.0));
+    var placed = object;
+    for (var lane = 0; lane < 3; lane++) {
+        let row = placed[lane];
+        var sum = weights.w * node_row(row, first.w);
+        sum = (weights.z * node_row(row, first.z)) + sum;
+        sum = (weights.y * node_row(row, first.y)) + sum;
+        placed[lane] = (rest * node_row(row, first.x)) + sum;
+    }
+    return placed;
 }
 " } else { "" };
-    format!(r"{DRAW_WGSL}{TO_CLIP_WGSL}{TURNED_WGSL}{bone_code}{matrix}
-struct Receiver {{ @builtin(position) @invariant clip: vec4<f32>, @location(0) p: vec3<f32>, @location(1) n: vec3<f32> }};
-@vertex fn vs_receiver(@location({pos}) p: vec3<f32>, @location({norm}) n: vec3<f32>, {arguments} @builtin(instance_index) at: u32) -> Receiver {{
+    format!(r"{DRAW_WGSL}{TO_CLIP_WGSL}{ALONG_WGSL}{bone_code}{matrix}
+struct Receiver {{ @builtin(position) @invariant clip: vec4<f32>, @location(0) p: vec3<f32> }};
+@vertex fn vs_receiver(@location({pos}) p: vec3<f32>, {arguments} @builtin(instance_index) at: u32) -> Receiver {{
     let row = instances[at];
-    let placed = {position};
-    let position = turned(row.transform[0], row.transform[1], row.transform[2], placed)
-        + vec3<f32>(row.transform[0].w, row.transform[1].w, row.transform[2].w);
-    let original = {normal};
-    let normal = vec3<f32>(dot(row.transform[0].xyz, original), dot(row.transform[1].xyz, original), dot(row.transform[2].xyz, original));
-    let mapped = {project} * vec4<f32>(position, 1.0);
-    return Receiver(to_clip({clip}), position, normalize(normal));
+    let rows = {rows};
+    let position = vec3<f32>(along(p, rows[0]), along(p, rows[1]), along(p, rows[2]));
+    let across = transpose({project});
+    let mapped = vec4<f32>(along(position, across[0]), along(position, across[1]), along(position, across[2]), along(position, across[3]));
+    return Receiver(to_clip({clip}), position);
 }}
-", pos = location("POSITION0"), norm = location("NORMAL0"))
+", pos = location("POSITION0"))
 }
 
-const TURNED_WGSL: &str = r"
-fn turned(a: vec4<f32>, b: vec4<f32>, c: vec4<f32>, value: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(dot(a.xyz, value), dot(b.xyz, value), dot(c.xyz, value));
+/// `dp3(p, row) + row.w`, as the kit's shaders spell it.
+const ALONG_WGSL: &str = r"
+fn along(p: vec3<f32>, row: vec4<f32>) -> f32 {
+    return (p.x * row.x + p.y * row.y + p.z * row.z) + row.w;
 }
 ";
 
@@ -455,69 +756,12 @@ const STUDIO_MASK_WGSL: &str = r"
 }
 ";
 
-const PROJECTED_WGSL: &str = r"
-struct Projected { u_shadow: array<vec4<f32>, 8>, shadow_fade: vec4<f32> };
-@group(3) @binding(3) var<uniform> draw: Projected;
-@group(1) @binding(0) var map: texture_2d<f32>;
-@group(1) @binding(1) var map_sampler: sampler;
-@group(1) @binding(2) var near: texture_2d<f32>;
-@group(1) @binding(3) var near_sampler: sampler;
-@fragment fn fs_shadow(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>) -> @location(0) vec4<f32> {
-    let d = draw.u_shadow[0].xyz - p;
-    let uv = vec2<f32>(dot(d, draw.u_shadow[1].xyz), dot(d, draw.u_shadow[2].xyz)) / dot(d, draw.u_shadow[3].xyz);
-    let texel = textureSample(map, map_sampler, uv).rgb;
-    let margin = vec2<f32>(1.0 / 512.0);
-    let inside = all(uv >= margin) && all(uv <= vec2<f32>(1.0) - margin);
-    let q = vec4<f32>(p, 1.0);
-    let corner = textureSample(near, near_sampler, vec2<f32>(dot(q, draw.u_shadow[6]), dot(q, draw.u_shadow[7]))).rgb;
-    let angle = dot(n, draw.u_shadow[5].xyz);
-    let darkness = draw.shadow_fade.x * angle * (vec3<f32>(1.0) - corner);
-    return clamp(vec4<f32>(vec3<f32>(1.0) - darkness * (vec3<f32>(1.0) - select(vec3<f32>(1.0), texel, inside)), 1.0), vec4<f32>(0.0), vec4<f32>(1.0));
-}
-";
-
-const GEL_WGSL: &str = r"
-struct Gel { u_gel_rows: array<vec4<f32>, 4>, u_light_position: vec4<f32>, shadow_projection: mat4x4<f32>, lamp_fade: vec4<f32> };
-@group(3) @binding(3) var<uniform> draw: Gel;
-@group(1) @binding(0) var gel: texture_2d<f32>;
-@group(1) @binding(1) var gel_sampler: sampler;
-@fragment fn fs_mask(@location(0) p: vec3<f32>) -> @location(0) vec4<f32> {
-    let d = draw.u_light_position.xyz - p;
-    let rows = draw.u_gel_rows;
-    let w = dot(d, rows[2].xyz);
-    let uv = vec2<f32>(dot(d, rows[0].xyz) + rows[0].w, dot(d, rows[1].xyz) + rows[1].w) / max(w, 0.00001);
-    let value = textureSample(gel, gel_sampler, uv).b;
-    let near = dot(d, rows[3].xyz) + rows[3].w;
-    let shade = select(1.0 - draw.lamp_fade.x, 1.0, lamp_visible(p));
-    return vec4<f32>(1.0, 1.0, 1.0, select(0.0, value * shade, near > 0.5));
-}
-";
-
-const UNLIT_GEL_WGSL: &str = "fn lamp_visible(p: vec3<f32>) -> bool { return true; }";
-
-const LAMP_WGSL: &str = r"
-@group(1) @binding(2) var lamp_map: texture_depth_2d;
-fn lamp_visible(p: vec3<f32>) -> bool {
-    let clip = draw.shadow_projection * vec4<f32>(p, 1.0);
-    let ndc = clip.xyz / clip.w;
-    let uv = ndc.xy * 0.5 + vec2<f32>(0.5);
-    let dims = vec2<i32>(textureDimensions(lamp_map));
-    let at = clamp(vec2<i32>(uv * vec2<f32>(dims)), vec2<i32>(0), dims - vec2<i32>(1));
-    return textureLoad(lamp_map, at, 0) <= ndc.z;
-}
-";
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::render::render_shadow_pass::tests::assert_valid;
-    use crate::render::render_stages::StageKind;
     use blam_tags::game::GameId;
 
-    /// The texts of the preview's self shadow (map and mask), the projected
-    /// shadow and the gel masks only meet a compiler when an object or lamp
-    /// is drawn. The map stores the near plane (`z` = −`w`) as reversed 1
-    /// and the far as 0, and the mask reads it back the same way.
     /// Sapien `0x817E50` puts the tag's `shadow generate` in render layer 10,
     /// the only one its casters are drawn by (`0x81581F`); `shadow apply` is
     /// 11, the receivers' (`0x81583E`).
@@ -552,8 +796,12 @@ mod tests {
         assert!(halo2_level_at(&levels, -1.0).is_none(), "below the last level nothing is drawn");
     }
 
+    /// The texts of the preview's self shadow (map and mask) only meet a
+    /// compiler when an object is drawn. The map stores the near plane (`z` =
+    /// −`w`) as reversed 1 and the far as 0, and the mask reads it back the
+    /// same way.
     #[test]
-    fn self_shadow_and_gel_stages_validate() {
+    fn self_shadow_stages_validate() {
         for posed in [false, true] {
             for studio in [false, true] {
                 assert_valid(&vertex_source(posed, studio));
@@ -568,10 +816,50 @@ mod tests {
         let mask = format!("{STUDIO_BLOCK}{STUDIO_MASK_WGSL}").replace("SHADOW_BIAS", &SHADOW_BIAS.to_string());
         assert!(mask.contains("let depth = (1.0 - q.z) * 0.5;"), "{mask}");
         assert_valid(&mask);
-        assert_valid(PROJECTED_WGSL);
-        for lamp in [UNLIT_GEL_WGSL, LAMP_WGSL] {
-            assert_valid(&format!("{GEL_WGSL}{lamp}"));
+    }
+
+    /// Sapien `0xAA71C0` and `0xA7D860`: 550 steps and a slope of 2, and a
+    /// shader's own bias added the way the tag has it. `handscanner` has
+    /// -0.00001 and -10, which a view's pass has negated.
+    #[test]
+    fn a_lamps_casters_are_moved_away_from_it() {
+        assert_eq!(lamp_bias(DepthBiasKey::NONE), DepthBiasKey::new(550, 2.0));
+        assert_eq!(lamp_bias(DepthBiasKey::new(167, 10.0)), DepthBiasKey::new(383, -8.0));
+        for map in [KitShadow::LampModel, KitShadow::LampLevel] {
+            assert_eq!(map.state(DepthBiasKey::new(550, 2.0)).bias, DepthBiasKey::new(550, 2.0));
         }
+        assert_eq!(KitShadow::LampMask.state(DepthBiasKey::new(550, 2.0)).bias, DepthBiasKey::NONE, "the control: a receiver has none");
+    }
+
+    /// Every pass translates from the kit, stands in naga and has the members
+    /// and textures its draws write. The control: a kit without the files says
+    /// which one is missing.
+    #[test]
+    fn the_kits_shadow_passes_build() {
+        use blam_shade::hlsl::emit::Stage;
+        use blam_shade::hlsl::naga_check::naga_check;
+
+        let Some(kit) = blam_sim::tag_files::test_kits::kit(GameId::Halo2) else { return };
+        let sources = TagShaderFiles::new(&kit.tags());
+        for shadow in KitShadow::ALL {
+            for vertices in [VertexKind::World, VertexKind::Rigid, VertexKind::Skinned] {
+                let pass = shadow.linked(&*sources, vertices).unwrap_or_else(|why| panic!("{shadow:?}, {vertices:?}: {why}"));
+                let text = pass.vertex.source().text();
+                naga_check(text, Stage::Vertex).unwrap_or_else(|why| panic!("{shadow:?}: {why}\n{text}"));
+                assert_eq!(text.contains("baboon_view_row("), shadow.receives(), "{shadow:?}: {text}");
+                let pixel = pass.fragment.as_ref().expect("a pixel stage").source().text();
+                naga_check(pixel, Stage::Pixel).unwrap_or_else(|why| panic!("{shadow:?}: {why}\n{pixel}"));
+                for name in shadow.names(vertices) {
+                    let known = pass.interface.members().any(|(_, member)| member.name == *name)
+                        || pass.interface.textures.iter().any(|texture| texture.name == *name);
+                    assert!(known, "{shadow:?}, {vertices:?}: no {name}");
+                }
+                assert!(Arc::ptr_eq(&pass, &shadow.linked(&*sources, vertices).expect("linked")), "linked once");
+            }
+        }
+        let none = blam_sim::tag_files::test_kits::documents(GameId::Halo2, Vec::new());
+        let missing = KitShadow::LampMask.linked(&*TagShaderFiles::new(&none.tags()), VertexKind::World).expect_err("no files");
+        assert!(missing.contains("shadow_buffer_application_3tap"), "{missing}");
     }
 
     /// The projected shadow and the gel mask are drawn over the surface at
@@ -584,7 +872,6 @@ mod tests {
     fn projected_receivers_meet_the_surface_at_equal_depth() {
         use crate::harness::gates::compare;
         use crate::harness::world_shot::WorldShot;
-        use crate::rasterizer::rasterizer_states::DepthBiasKey;
         use blam_sim::camera::flying_camera::FlyingCamera;
         use blam_sim::game::game_rules::GameRules;
         use blam_sim::structures::cluster_partitions::engine_point;
@@ -618,7 +905,7 @@ mod tests {
                             draw.state_override = Some(PassState {
                                 write_mask: [rgb, 0, 0, 0], blend: [BlendKey::new(Some(wgpu::BlendState { color: blend, alpha: blend })); 4], ..near
                             });
-                        } else if draw.entry == layer_entry(Dx9Layer::GelMask) || draw.entry == LAMP_MASK {
+                        } else if draw.entry == layer_entry(Dx9Layer::GelMask) || draw.entry == LAMP_MASK || draw.entry == LAMP_MASK_NEAR {
                             masks += 1;
                             draw.state_override = Some(PassState { write_mask: [wgpu::ColorWrites::ALPHA.bits() as u8, 0, 0, 0], ..near });
                         }

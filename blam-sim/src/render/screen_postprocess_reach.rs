@@ -1,6 +1,5 @@
 //! What Reach's final composite reads beside its passes: the screen effects'
-//! gamma and the bright and dark noise with its map (the dark multiplier is
-//! [`REACH_DARK_MULTIPLIER`](crate::render::render_exposure::REACH_DARK_MULTIPLIER)).
+//! gamma and the bright and dark noise with its map.
 
 /// `rasterizer_globals`' `default bitmaps` element the final composite's
 /// noise reads: `monochrome noise for screen effect` (its element label).

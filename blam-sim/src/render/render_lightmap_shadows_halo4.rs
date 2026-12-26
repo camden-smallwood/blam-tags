@@ -12,14 +12,35 @@ pub const SLOPE_BIAS: f32 = 1.414;
 pub const MOST_PIXELS: u32 = 512;
 pub const VSM: [f32; 3] = [0.002, 1.51, 4.0];
 pub const FADE: [f32; 2] = [2.0, -0.5];
+/// [`FADE`] of a blob, which fades on both sides of its middle (Sapien
+/// 0x140C3AD90).
+pub const BLOB_FADE: [f32; 2] = [2.0, -1.0];
 pub const DIRECT_FLOOR: f32 = 0.3;
 pub const DOWN: [f32; 3] = [0.0, 0.0, -1.0];
 pub const SHADOW_APPLY_SHADERS: [u16; 13] = [76, 79, 77, 78, 161, 162, 53, 84, 84, 87, 86, 181, 182];
 
+/// An object's size on the screen as a share of the largest map.
+pub fn object_shadow_share(diameter: f32, quality: f32) -> f32 {
+    diameter.round() * quality / MOST_PIXELS as f32
+}
+
+/// `shadow_generate_variance.fx`'s `ps_gaussian_parameters` for the two blurs
+/// of a map whose object has this share ([`object_shadow_share`]) of a surface
+/// `surface` texels wide: the weights of the outer, the next and the middle tap
+/// across, then where the four taps down are (Sapien 0x140C3BA00). A smaller
+/// share narrows both.
+pub fn variance_blur(share: f32, surface: u32) -> [[f32; 4]; 2] {
+    let narrow = (1.0 - share.min(1.0)) * 10.0;
+    let middle = (1.0 - narrow) * 6.0 + narrow * 16.0;
+    let side = (16.0 - middle) * 0.5;
+    let texel = (1.0 - narrow) / surface.max(1) as f32;
+    [[side * 0.2 / 16.0, side * 0.8 / 16.0, middle / 16.0, 0.0], [-1.5 * texel, -0.5 * texel, 0.5 * texel, 1.5 * texel]]
+}
+
 /// The game's mode number and active side. The backing surface is rounded
 /// separately; in particular, the blob uses 66 of its 72 texels.
 pub fn object_shadow_resolution(diameter: f32, quality: f32, blob: bool, bounds_test: bool, cinematic: bool) -> (u8, u32) {
-    let resolution = diameter.round() * quality / MOST_PIXELS as f32;
+    let resolution = object_shadow_share(diameter, quality);
     let (mode, scale) = if blob {
         (10, 0.13)
     } else if cinematic {
@@ -93,6 +114,21 @@ impl SunCascades {
         Some([0.5 / view.projection[2][2], *self.splits.last()?])
     }
 
+    /// The box a cascade's camera sees, for the draws that reach the pixels in
+    /// it.
+    pub fn box_of(view: &View) -> ShadowBox {
+        let along = 0.5 / view.projection[2][2];
+        let across = |axis: usize| 1.0 / view.projection[axis][axis];
+        let up = [view.view[0][1], view.view[1][1], view.view[2][1]];
+        ShadowBox {
+            forward: view.forward,
+            left: cross(up, view.forward),
+            up,
+            center: std::array::from_fn(|axis| view.position[axis] + 2.0 * along * view.forward[axis]),
+            extents: [along, across(0), across(1)],
+        }
+    }
+
     /// The outer cascade's world-to-frustum rows (in world units), then
     /// the longitudinal and transverse half lengths. The receiver blends
     /// into baked sun within one unit of these edges (`vmf.fxh`).
@@ -162,6 +198,30 @@ mod tests {
         assert_eq!(object_shadow_resolution(100.0, 1.0, true, false, false), (10, 66));
         assert_eq!(object_shadow_resolution(100.0, 1.0, false, true, true), (3, 100));
         assert_eq!(SHADOW_APPLY_SHADERS[10], 86);
+    }
+
+    #[test]
+    fn a_whole_share_blurs_by_the_five_tap_kernel_and_a_smaller_one_less() {
+        let close = |found: [f32; 4], expected: [f32; 4]| found.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-6);
+        let [across, down] = variance_blur(1.4, 512);
+        assert!(close(across, [1.0 / 16.0, 4.0 / 16.0, 6.0 / 16.0, 0.0]), "{across:?}");
+        assert!(close(down.map(|offset| offset * 512.0), [-1.5, -0.5, 0.5, 1.5]), "{down:?}");
+        let [across, down] = variance_blur(0.9, 512);
+        assert!(close(across.map(|weight| weight * 0.1), [0.0, 0.0, 0.1, 0.0]), "{across:?}");
+        assert!(close(down, [0.0; 4]), "{down:?}");
+        assert!(close([variance_blur(0.95, 512)[0].iter().zip([2.0, 2.0, 1.0, 0.0]).map(|(a, b)| a * b).sum(), 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn a_cascades_box_is_what_its_camera_was_made_of() {
+        let made = sun_cascade([4.0, -2.0, 1.0], [0.0, 0.6, -0.8], 3.0, 20.0, 512).expect("a cascade");
+        let found = SunCascades::box_of(&made);
+        assert!((found.extents[0] - 10.0).abs() < 1e-3 && (found.extents[1] - 3.0).abs() < 1e-4 && (found.extents[2] - 3.0).abs() < 1e-4);
+        for corner in [[1.0, 1.0, 1.0], [-1.0, 1.0, -1.0], [1.0, -1.0, 1.0]] {
+            let clip = made.clip(found.world(corner));
+            let expected = [-corner[1], corner[2], 0.5 - 0.5 * corner[0]];
+            assert!((0..3).all(|axis| (clip[axis] - expected[axis]).abs() < 1e-3), "{clip:?} for {corner:?}");
+        }
     }
 
     #[test]

@@ -9,7 +9,7 @@
 //! them over the picture.
 
 use blam_tags::math::real_math::{
-    BoundingSphere, Plane, SphereTest, cross, distance, dot, length, minus, plane_distance, plus_scaled, scaled, sphere_test, unit_above,
+    BoundingSphere, Plane, SphereTest, cross, distance, dot, length, minus, plus_scaled, scaled, sphere_test, unit_above,
     unit_or_unchanged as normalize,
 };
 
@@ -113,27 +113,36 @@ impl ShadowBox {
             ..View::default()
         }
     }
-
-    /// Outside one of `planes` as a whole; a box across a corner of the volume
-    /// counts as in it, as a sphere does.
-    fn is_outside(&self, planes: &[Plane]) -> bool {
-        planes.iter().any(|plane| {
-            let normal = [plane[0], plane[1], plane[2]];
-            let reach = dot(normal, self.forward).abs() * self.extents[0]
-                + dot(normal, self.left).abs() * self.extents[1]
-                + dot(normal, self.up).abs() * self.extents[2];
-            plane_distance(plane, self.center) > reach
-        })
-    }
 }
 
-/// Whether the ground under `b` can be in the picture: the box meets the view.
-/// That the caster is near enough to it (a ball of three times its radius,
-/// `ObjectShadowRules::sphere_scale`) is asked by [`choose_shadows`] (Halo 3 and
-/// ODST by the same rule; Reach Sapien `0x140A53F80`, `0x140BA6490`,
-/// `0x140BA6520`).
+/// Whether the ground under `b` can be in the picture. The part of each of the
+/// box's 12 edges that lies before the near plane is projected, and the bounds of
+/// them all have to meet the picture's (Halo 3 Sapien `0x140827A40`, ODST
+/// `0x1408B4AD0`, Reach `0x140BA61D0`).
 pub fn shadow_box_in_view(view: &View, b: &ShadowBox) -> bool {
-    !b.is_outside(&view.frustum())
+    let corners: [[f32; 4]; 8] =
+        std::array::from_fn(|corner| view.clip(b.world(std::array::from_fn(|axis| if corner & (1 << axis) == 0 { -1.0 } else { 1.0 }))));
+    // Depth is 1 on the near plane.
+    let before = |point: &[f32; 4]| point[3] - point[2];
+    let (mut low, mut high) = ([f32::MAX; 2], [f32::MIN; 2]);
+    for (corner, start) in corners.iter().enumerate() {
+        for end in (0..3).map(|axis| corner | (1 << axis)).filter(|&end| end != corner).map(|end| &corners[end]) {
+            let (from, to) = (before(start), before(end));
+            if from < 0.0 && to < 0.0 {
+                continue;
+            }
+            for (own, other, point, opposite) in [(from, to, start, end), (to, from, end, start)] {
+                let across = if own < 0.0 { own / (own - other) } else { 0.0 };
+                let clipped: [f32; 4] = std::array::from_fn(|axis| point[axis] + (opposite[axis] - point[axis]) * across);
+                for axis in 0..2 {
+                    let place = clipped[axis] / clipped[3];
+                    low[axis] = low[axis].min(place);
+                    high[axis] = high[axis].max(place);
+                }
+            }
+        }
+    }
+    (0..2).all(|axis| low[axis] <= 1.0 && high[axis] >= -1.0)
 }
 
 /// How a game chooses who casts and what the shadow is like.
@@ -145,13 +154,25 @@ pub struct ObjectShadowRules {
     /// direction.
     pub direction_floor: Option<f32>,
     /// A caster out of view counts while a ball of this many radii meets it.
-    pub sphere_scale: f32,
+    /// `None`: its shadow's box alone decides (Halo 4 Sapien `0x140C398A0`,
+    /// Halo 2 Anniversary `0x140C33750`, called for every caster).
+    pub sphere_scale: Option<f32>,
     /// How the distances of the fade change while too many cast. `limit` stands
     /// in for the level's `shadow generate count`.
     pub budget: BudgetRules,
     pub alpha: ShadowAlpha,
     pub side: ShadowSide,
     pub dead: DeadShadow,
+}
+
+impl ObjectShadowRules {
+    /// Whether a caster with this sphere is near enough to the view of `planes`
+    /// for its box to be asked.
+    pub fn near_view(&self, planes: &[Plane], sphere: &BoundingSphere) -> bool {
+        self.sphere_scale.is_none_or(|scale| {
+            sphere_test(planes, &BoundingSphere { radius: sphere.radius * scale, ..*sphere }) != SphereTest::Outside
+        })
+    }
 }
 
 /// How a shadow fades with distance. The distance is the camera's from the
@@ -198,6 +219,8 @@ pub enum DeadShadow {
 #[derive(Debug, Clone, Copy)]
 pub struct ShadowCandidate {
     pub object: ObjectIndex,
+    /// Halo 3 and ODST: how camouflage takes its shadow down.
+    pub kind: ObjectType,
     /// Of the object and everything it carries.
     pub sphere: BoundingSphere,
     pub bounds: ShadowBox,
@@ -211,8 +234,7 @@ pub struct ShadowCandidate {
     pub contrast: f32,
     pub dead: bool,
     pub blob: bool,
-    /// Reach, Halo 4 and Halo 2 Anniversary: what camouflage does to its
-    /// shadow ([`CasterCamo`]).
+    /// What camouflage does to its shadow ([`CasterCamo`]).
     pub camo: CasterCamo,
     /// Halo 4 and Halo 2 Anniversary: the alphas of its model and of its
     /// imposter, which cap the shadow before the camouflage does anything
@@ -234,7 +256,9 @@ pub struct ShadowCandidate {
 /// H2A 0x140ADE15D..0x140ADE1A2). The view's render later in the frame
 /// (0x140743BA5, then 0x140743D0B → 0x140C707CF) submits the effects' camo
 /// parts, which add to the byte (0x140648552, H2A 0x140646442).
-/// Other games: none.
+///
+/// Halo 3 and ODST: the object's own alone, on a unit (`halo3_camouflaged`).
+/// Halo CE and Halo 2: none.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct CasterCamo {
     /// The object's own active camo, 0 to 1, before what effects add.
@@ -457,6 +481,21 @@ fn halo3_alpha(distance: f32, full: f32, radius: f32, contrast: f32) -> u8 {
     ((contrast.clamp(2.0, 8.0) - 2.0) * (1.0 / 6.0) * f32::from(byte)) as u8
 }
 
+/// Halo 3's shadow byte of an object that is camouflaged by `own`, 0 to 1. A
+/// biped's is scaled by what is left of it, and then any unit's by its
+/// `active_camouflage` function, which is the same amount: a biped's goes down
+/// twice, each time cut to a byte (Halo 3 Sapien `0x140815A10`, ODST
+/// `0x1408B19F0`).
+fn halo3_camouflaged(byte: u8, own: f32, kind: ObjectType) -> u8 {
+    let times = match kind {
+        ObjectType::Biped => 2,
+        ObjectType::Vehicle | ObjectType::Giant => 1,
+        _ => 0,
+    };
+    let left = 1.0 - own.clamp(0.0, 1.0);
+    (0..times).fold(byte, |byte, _| (left * f32::from(byte)) as u8)
+}
+
 /// Reach's, by the distance from the caster's edge: gone at `end` world units,
 /// full until the last 15 % of that, at least 1.5 units; then camouflage
 /// ([`CasterCamo`]); a byte of 10 or less is nothing.
@@ -516,7 +555,9 @@ fn alpha_of(view: &View, caster: &ShadowCandidate, rules: &ObjectShadowRules, sc
     match rules.alpha {
         ShadowAlpha::Halo1 => halo1_alpha(view.sphere_pixels(&caster.sphere), caster.contrast),
         ShadowAlpha::Halo2 => (fade_over_radii(distance * scale, fade.start, radius, HALO2_ALPHA_MIN_CUTOFF) * 255.0) as u8,
-        ShadowAlpha::Halo3 => halo3_alpha(distance * scale, fade.start, radius, caster.contrast),
+        ShadowAlpha::Halo3 => {
+            halo3_camouflaged(halo3_alpha(distance * scale, fade.start, radius, caster.contrast), caster.camo.own, caster.kind)
+        }
         ShadowAlpha::Reach => {
             let end = if unnamed { default_reach(radius) } else { fade.end.max(fade.start) };
             reach_alpha((away - radius).max(0.0) * view.fov_scale, end * reach * scale, &caster.camo)
@@ -552,11 +593,10 @@ pub fn choose_shadows(
     let near: Vec<(u32, &ShadowCandidate)> = (0..)
         .zip(candidates)
         .filter(|(_, caster)| {
-            let wide = BoundingSphere { center: caster.sphere.center, radius: caster.sphere.radius * rules.sphere_scale };
             // Reach first tests the caster itself (Sapien 0x140A53F80).
             // Its wider sphere and box tests apply to off-screen casters.
             (rules.alpha == ShadowAlpha::Reach && sphere_test(&planes, &caster.sphere) != SphereTest::Outside)
-                || (sphere_test(&planes, &wide) != SphereTest::Outside && !caster.bounds.is_outside(&planes))
+                || (rules.near_view(&planes, &caster.sphere) && shadow_box_in_view(view, &caster.bounds))
         })
         .collect();
     let count = |scale: f32| near.iter().filter(|(_, caster)| alpha_of(view, caster, rules, scale) > 0).count();
@@ -618,6 +658,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use blam_tags::math::real_math::plane_distance;
     use crate::geometry::geometry_sampling::Sh9Light;
     use crate::render::rasterizer_performance_throttles::BudgetRestore;
     use crate::render::render_objects_static_lighting::Halo3ObjectLight;
@@ -625,7 +666,7 @@ mod tests {
 
     const RULES: ObjectShadowRules = ObjectShadowRules {
         direction_floor: Some(-0.1),
-        sphere_scale: 3.0,
+        sphere_scale: Some(3.0),
         budget: BudgetRules {
             limit: 5,
             over_twice: 1.1,
@@ -874,11 +915,32 @@ mod tests {
         assert!(shadow_box_in_view(&camera(), &long));
     }
 
+    /// One across the camera's plane, all of whose part before the camera lies to
+    /// the left of the picture, is out of view. Its corners behind the camera are
+    /// inside the plane of the left side, so no single plane parts the two.
+    #[test]
+    fn a_box_beside_the_camera_is_out_of_view() {
+        let eye = camera();
+        let beside = ShadowBox {
+            forward: normalize([1.0, 1.0, 0.0]),
+            left: normalize([-1.0, 1.0, 0.0]),
+            up: [0.0, 0.0, 1.0],
+            center: [-2.0, 0.0, 0.0],
+            extents: [4.0, 0.2, 0.5],
+        };
+        let parted = eye.frustum().iter().any(|plane| {
+            (0..8).all(|corner| plane_distance(plane, beside.world(std::array::from_fn(|axis| if corner & (1 << axis) == 0 { -1.0 } else { 1.0 }))) > 0.0)
+        });
+        assert!(!parted, "control: the planes alone keep it");
+        assert!(!shadow_box_in_view(&eye, &beside));
+    }
+
     #[test]
     fn reach_keeps_a_visible_caster_even_when_its_shadow_box_misses() {
         let eye = camera();
         let caster = ShadowCandidate {
             object: ObjectIndex(0),
+            kind: ObjectType::Biped,
             sphere: BoundingSphere { center: [10.0, 0.0, 0.0], radius: 1.0 },
             bounds: shadow_box([-6.0, 0.0, 0.0], [0.0, 0.0, -1.0], 1.0, 1.0),
             fade: DistanceRange { start: 20.0, end: 20.0 },
@@ -907,10 +969,70 @@ mod tests {
         assert!(choose(ShadowAlpha::Reach, off_screen).is_empty());
     }
 
+    /// Halo 4 asks the box alone: a caster whose own ball, three times as large,
+    /// is still out of view casts while its shadow's box shows.
+    #[test]
+    fn halo_4_goes_by_the_box_without_a_ball_around_the_caster() {
+        let eye = camera();
+        // 3.5 radii behind the camera, its shadow falling forward 7 radii.
+        let caster = ShadowCandidate {
+            object: ObjectIndex(0),
+            kind: ObjectType::Vehicle,
+            sphere: BoundingSphere { center: [-3.5, 0.0, 0.0], radius: 1.0 },
+            bounds: ShadowBox { forward: [1.0, 0.0, 0.0], left: [0.0, 1.0, 0.0], up: [0.0, 0.0, 1.0], center: [0.0; 3], extents: [3.5, 1.0, 1.0] },
+            fade: DistanceRange { start: 20.0, end: 20.0 },
+            contrast: 8.0,
+            dead: false,
+            blob: false,
+            camo: CasterCamo::default(),
+            seen: [0.0; 2],
+        };
+        let throttles = LevelThrottles {
+            set: Default::default(),
+            shadow_casters: 5,
+            shadow_quality: 1.0,
+            screen_lights: 0,
+            rerender_lights: 0,
+            inline_lights: 0,
+            forward_lights: 0,
+        };
+        let count = |sphere_scale| {
+            let rules = ObjectShadowRules { alpha: ShadowAlpha::Halo4, sphere_scale, ..RULES };
+            choose_shadows(&eye, &[caster], &rules, &throttles, &mut BudgetState::default(), 0.0).len()
+        };
+        assert_eq!(count(None), 1);
+        assert_eq!(count(Some(3.0)), 0, "control: the older games' ball leaves it out");
+    }
+
+    #[test]
+    fn halo_3_camouflage_takes_a_bipeds_shadow_down_twice() {
+        let of = |own, kind| halo3_camouflaged(255, own, kind);
+        assert_eq!(of(0.0, ObjectType::Biped), 255, "control");
+        assert_eq!(of(0.5, ObjectType::Biped), 63, "255 to 127 to 63");
+        assert_eq!(of(0.5, ObjectType::Vehicle), 127);
+        assert_eq!(of(0.5, ObjectType::Giant), 127);
+        assert_eq!(of(1.0, ObjectType::Biped), 0);
+        assert_eq!(of(1.0, ObjectType::Crate), 255, "no unit");
+        let caster = ShadowCandidate {
+            object: ObjectIndex(0),
+            kind: ObjectType::Biped,
+            sphere: BoundingSphere { center: [10.0, 0.0, 0.0], radius: 1.0 },
+            bounds: shadow_box([10.0, 0.0, 0.0], [0.0, 0.0, -1.0], 1.0, 1.0),
+            fade: DistanceRange { start: 12.0, end: 0.0 },
+            contrast: 8.0,
+            dead: false,
+            blob: false,
+            camo: CasterCamo { own: 0.5, shadow: ByteAdds::NONE },
+            seen: [0.0; 2],
+        };
+        assert_eq!(alpha_of(&camera(), &caster, &RULES, 1.0), 63);
+    }
+
     #[test]
     fn a_dead_objects_shadow_goes_by_the_games_rule() {
         let caster = ShadowCandidate {
             object: ObjectIndex(0),
+            kind: ObjectType::Biped,
             sphere: BoundingSphere { center: [10.0, 0.0, 0.0], radius: 1.0 },
             bounds: shadow_box([10.0, 0.0, 0.0], [0.0, 0.0, -1.0], 1.0, 1.0),
             fade: DistanceRange { start: 12.0, end: 12.0 },

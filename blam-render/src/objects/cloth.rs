@@ -48,6 +48,7 @@ use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList, St
 use crate::render::render_instance::{DrawableTags, Instance, InstanceLighting, PartChoice, PickId};
 use crate::render::render_layer_filter::Layer;
 use crate::render::render_mesh::{MeshDesc, MeshId, MeshPart, PartKind, SortPoint};
+use crate::render::render_object_layer::object_tags;
 use crate::render::render_object_model::{ModelRules, ObjectModelBuilder, PartRequest};
 use crate::render::render_plain;
 use crate::render::render_scene_sink::SceneSink;
@@ -292,6 +293,7 @@ impl Tailored {
             mesh,
             part_kind: if transparent { PartKind::Transparent } else { PartKind::Opaque },
             shader_permutation: 0,
+            face_moves: false,
         });
         let shader = shader.and_then(|shader| cx.tags.noted(cx.tags.key(shader)));
         let parts = wanted.into_iter().map(|mut material| {
@@ -382,9 +384,9 @@ impl ClothLayer {
                 transform: state.transform,
                 lighting: InstanceLighting::None,
                 fade: FadeRange::default(),
-                cubemap: objects.get(object).and_then(|row| row.cubemap).map(|cubemap| cubemap.bitmap_index),
+                cubemap: state.cubemaps.current.map(|cubemap| cubemap.bitmap_index),
                 cluster: state.cluster.map(|at| (at.bsp, at.cluster)),
-                tags: DrawableTags::OBJECT.union(CLOTH),
+                tags: object_tags(objects, object).union(CLOTH),
                 pick: PickId::object(object.0),
                 object: Some(object),
                 parts: PartChoice::All,
@@ -426,7 +428,7 @@ impl ClothLayer {
                 fade: FadeRange::default(),
                 cubemap: None,
                 cluster: state.cluster.map(|at| (at.bsp, at.cluster)),
-                tags: DrawableTags::OBJECT.union(CLOTH),
+                tags: object_tags(objects, object).union(CLOTH),
                 pick: PickId::object(object.0),
                 object: objects.get(object).map(|_| object),
                 parts: PartChoice::All,

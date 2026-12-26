@@ -18,11 +18,12 @@ use super::frame::{Shadows, Surfaces};
 use crate::decorators::decorator_layer::DecoratorLayer;
 use crate::decorators::decorators_reach::ReachDecoratorPass;
 use crate::effects::decals::{DecalLayer, ReachDecalRules};
-use crate::effects::effect_feed::{EffectLayer, effect_pvs_row};
+use crate::effects::decals_reach::EffectDecalLayer;
+use crate::effects::effect_feed::EffectLayer;
 use crate::effects::effect_scenery::EffectFeatures;
 use crate::effects::rain_reach::ReachRain;
 use crate::main::preview_load::{LoadCx, LoadError};
-use crate::rasterizer::rasterizer_stipple_reach::{fade_byte, pattern_shaders};
+use crate::rasterizer::rasterizer_stipple_reach::{StipplePattern, fade_byte};
 use crate::render::camera_fx_settings::CameraExposure;
 use crate::render::lighting_interface_reach::gel::ReachGel;
 use crate::render::render_debug::OverlayFeature;
@@ -41,9 +42,10 @@ use crate::render::render_planar_fog_reach::ReachPlanarFogs;
 use crate::render::render_scene::Scene;
 use crate::render::render_scene_patch::{EditReport, LevelEditor, WorldEditor};
 use crate::render::render_scene_sink::SceneSink;
+use crate::render::render_scope_screen::{SCOPE_SCREEN, ScopeScreen, scope_target};
 use crate::render::render_shields::{ReachShieldRules, ShieldLayer};
 use crate::render::render_ssao_reach::ReachSsao;
-use crate::render::render_stages::{FrameDesc, HdrFormat, Read, TargetRef};
+use crate::render::render_stages::{FrameDesc, HdrFormat, Read, StageKind, TargetRef};
 use crate::render::render_structure::StructureLayer;
 use crate::render::render_visibility::{VisibleLevel, WalkLimit, cull_all, walk_level};
 use crate::render::render_visibility_reach::ReachInstanceOrder;
@@ -70,6 +72,7 @@ pub(in crate::render::views) struct ReachLayers {
     pub instance_imposters: Option<InstanceImposters>,
     pub object_imposters: Option<ObjectImposters>,
     pub decals: Option<DecalLayer<ReachDecalRules>>,
+    pub effect_decals: Option<EffectDecalLayer>,
     pub water: Option<WaterFeature>,
     pub rain: Option<ReachRain>,
     pub antennas: Option<EffectLayer>,
@@ -135,6 +138,7 @@ impl ReachFrame {
             instance_imposters,
             object_imposters,
             decals,
+            effect_decals,
             water,
             rain,
             antennas,
@@ -151,6 +155,7 @@ impl ReachFrame {
         let shadows = SceneSink::over(scene, |sink| ReachShadows::load(cx, sink))?;
         let ssao = SceneSink::over(scene, |sink| ReachSsao::load(cx, sink))?;
         let picture = SceneSink::over(scene, |sink| PictureEnd::load(cx, sink))?;
+        let stipple = SceneSink::over(scene, |sink| StipplePattern::load(cx, sink))?;
 
         let editor = objects.as_ref().map(|objects| {
             let sets = decorators.as_ref().map(DecoratorLayer::sets_builder);
@@ -174,12 +179,15 @@ impl ReachFrame {
         let camouflage = objects.as_ref().and_then(|_| {
             cx.tags.noted(cx.tags.runtime::<ReachCamo>((b"matg", r"globals\globals"), &()))
         });
-        list.push(None, Surfaces::new(scene, cx.level.zip(structure.as_ref()), camouflage));
+        list.push(None, Surfaces::new(scene, cx.level.zip(structure.as_ref()), camouflage, stipple));
         for cloth in cloth {
             list.push_some(Some(Layer::Objects), cloth);
         }
+        list.push(None, ScopeScreen::<ReachGame>::load(cx, scene)?);
         list.push_some(Some(Layer::Decorators), decorators);
         list.push_some(Some(Layer::Decals), decals);
+        // In every pass after the level's own (Sapien 0x1404FDE90).
+        list.push_some(Some(Layer::Decals), effect_decals);
         list.push_some(Some(Layer::Post), ssao);
         if let Some(shadows) = shadows {
             // Its mask is cleared and the single pass laid through it in every
@@ -257,8 +265,11 @@ impl ReachFrame {
         // Blended sky and world materials sample the atmosphere table through
         // a view extern. Without a table pass they use their empty texture.
         if stages.iter().any(|stage| stage.id == StageId::FogTable) {
-            for stage in stages.iter_mut().filter(|stage| matches!(stage.id, StageId::SkyTransparents | StageId::Transparents)) {
-                stage.reads.push((TargetRef::Frame(TargetId::FogTable), Read::Sample));
+            for stage in stages.iter_mut().filter(|stage| matches!(stage.id, StageId::SkyTransparents | StageId::Transparents | StageId::CheapParticles | StageId::DistortionAccumulate)) {
+                let table = TargetRef::Frame(TargetId::FogTable);
+                if !stage.reads.iter().any(|(read, _)| *read == table) {
+                    stage.reads.push((table, Read::Sample));
+                }
             }
         } else {
             targets.retain(|target| target.id != TargetId::FogTable);
@@ -277,10 +288,25 @@ impl ReachFrame {
                 stage.reads.push((TargetRef::Frame(TargetId::ShadowMask), Read::Sample));
             }
         }
+        // The shaders with a scope's glass read it through a view extern.
+        if let Some(target) = scope_target::<ReachGame>(&stages, cx.caps) {
+            targets.push(target);
+            let ready = stages.iter().position(|stage| stage.id == StageId::ScopeScreen).unwrap_or(stages.len());
+            let shows_glass = |id: StageId| {
+                matches!(
+                    id,
+                    StageId::SinglePassObjects | StageId::SinglePass | StageId::SinglePassFar | StageId::Albedo
+                        | StageId::ObjectAlbedoDecals | StageId::StaticLighting | StageId::CamoLight | StageId::SkyTransparents | StageId::Transparents
+                )
+            };
+            for stage in stages.iter_mut().skip(ready + 1).filter(|stage| shows_glass(stage.id) && matches!(stage.kind, StageKind::Draw(_))) {
+                stage.reads.push((SCOPE_SCREEN, Read::Sample));
+            }
+        }
         let mut frame = FrameDesc {
             targets,
             stages,
-            shaders: pattern_shaders(),
+            shaders: Vec::new(),
             // The level's picture has no alpha to keep. An object's has: the
             // backdrop shows where nothing was drawn.
             hdr: if cx.input.studio.is_some() { HdrFormat::Wide } else { HdrFormat::Packed },
@@ -367,7 +393,7 @@ impl GameFrame for ReachFrame {
                 // Sapien's `effect_update` (0x1405C49D0) marks an effect unseen
                 // when its location's cluster is not in the PVS (0x140432420,
                 // 0x140432520), the camera cluster's stored row (0x1404BB6C0).
-                view.effect_pvs = effect_pvs_row(&level.level.portals, visible.start, cx.input.all_clusters);
+                view.effect_pvs = cx.world.assets.visibility.as_ref().and_then(|level| level.effect_pvs_row(visible.start, cx.input.all_clusters));
                 let start = || level.level.start.as_ref().and_then(|start| level.level.cluster_at(start.position));
                 let row = self.camera_effects_row(visible.start.or_else(start));
                 let rules = &ExposureRules::REACH;

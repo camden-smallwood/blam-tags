@@ -167,6 +167,9 @@ pub struct H2Shading {
 pub struct ShaderMap {
     pub slot: u32,
     pub texture: MaterialTexture,
+    /// How it is read past its edges, on both axes; `None`: as the widget's
+    /// own bitmap.
+    pub address: Option<wgpu::AddressMode>,
 }
 
 /// The components of a register that one of the pass's parameters fills.
@@ -381,7 +384,7 @@ impl H2Source {
                 // Its own sampler is not used: the rasterizer samples every
                 // map of a HUD in one way.
                 let texture = textures.get(tags, &BitmapUse::Tag(map.tag.clone()), 0, TextureKind::D2, SamplerState::LINEAR_CLAMP)?;
-                Some(ShaderMap { slot: map.slot, texture })
+                Some(ShaderMap { slot: map.slot, texture, address: None })
             })
             .collect();
         Ok(H2Shading {
@@ -412,12 +415,13 @@ fn request(pass: &Dx9Pass) -> PassRequest {
         vertex: Halo2Vertex::Translated(ShaderFile::Tag {
             group: *b"vrtx",
             name: vertex,
-            field: "geometry classifications dx9[0]/code",
+            field: "geometry classifications dx11[0]/code",
         }),
         file: ShaderFile::Kit(format!("{PIXEL_SHADERS}\\{}", pass.pixel_shader_file())),
         cases: Box::default(),
         alpha_test: pass.alpha_test,
         og_xbox_mip_slots: 0,
+        depth_target: false,
     }
 }
 

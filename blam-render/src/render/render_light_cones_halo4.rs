@@ -38,7 +38,6 @@ use std::sync::{Arc, LazyLock};
 use blam_shade::engine_constants::PassScope;
 use blam_sim::math::function_definitions::tag_function_at;
 use blam_sim::render::camera_fx_settings::{ExposureStops, SelfIllum, WHITE_POINT_SCALE};
-use blam_sim::render::render_view::View;
 use blam_sim::render_methods::render_method_forms::MethodPlace;
 use blam_sim::render_methods::surface_shader::{SurfaceShader, embedded_shader};
 use blam_sim::scenario::scenario_level_assembly::LevelLightCone;
@@ -79,16 +78,6 @@ static CONE_ENTRIES: LazyLock<[EntrySpec; 1]> = LazyLock::new(|| [EntrySpec {
     state: StateRule::Effect,
     scope: PassScope::Screen,
 }]);
-
-/// `ComputeDepthFade` reads `1 / (x + y * (1 - depth))`. Use the camera's
-/// real projection (Sapien `0x140BE8F40`), including the finite far plane.
-pub fn depth_constants(view: &View) -> [f32; 4] {
-    let [z0, _, z1, w1] = view.depth_to_distance();
-    if z0.abs() < 1e-12 {
-        return [0.0, 0.0, 1.0, 0.0];
-    }
-    [(z1 + w1) / z0, -w1 / z0, 1.0, 0.0]
-}
 
 #[derive(Clone, Copy)]
 struct Definition {
@@ -239,6 +228,7 @@ impl FrameFeature<Halo4Game> for H4LightCones {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render_methods::engine_rows::fade_depth_constants;
 
     /// The depth fade's constants give back a point's distance from its
     /// stored depth (the control: GL's 2z − 1 mapping does not).
@@ -249,7 +239,7 @@ mod tests {
         let p = [view.position[0] + 7.0 * view.forward[0], view.position[1] + 7.0 * view.forward[1], view.position[2] + 7.0 * view.forward[2]];
         let clip = view.clip(p);
         let d = clip[2] / clip[3];
-        let k = depth_constants(&view);
+        let k = fade_depth_constants(&view);
         let distance = 1.0 / ((k[0] + k[1]) - k[1] * d);
         assert!((distance - view.depth_of(p)).abs() < 1e-2, "{distance} vs {}", view.depth_of(p));
         let gl = 1.0 / ((k[0] + k[1]) - k[1] * (2.0 * d - 1.0));

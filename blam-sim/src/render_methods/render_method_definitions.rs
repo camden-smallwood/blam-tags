@@ -24,19 +24,14 @@ use blam_tags::render_method::RenderMethodDefinition;
 pub enum RenderMethodCategory {
     Albedo,
     AlphaTest,
-    BlackPoint,
     BlendMode,
     BumpMapping,
-    DepthFade,
     Fog,
     FrameBlend,
     Lighting,
     RenderPass,
-    RenderTargets,
-    SelfIllumination,
     SpecializedRendering,
     Specular,
-    Warp,
 }
 
 impl RenderMethodCategory {
@@ -45,19 +40,14 @@ impl RenderMethodCategory {
         match self {
             Self::Albedo => "albedo",
             Self::AlphaTest => "alpha_test",
-            Self::BlackPoint => "black_point",
             Self::BlendMode => "blend_mode",
             Self::BumpMapping => "bump_mapping",
-            Self::DepthFade => "depth_fade",
             Self::Fog => "fog",
             Self::FrameBlend => "frame_blend",
             Self::Lighting => "lighting",
             Self::RenderPass => "render_pass",
-            Self::RenderTargets => "render_targets",
-            Self::SelfIllumination => "self_illumination",
             Self::SpecializedRendering => "specialized_rendering",
             Self::Specular => "specular",
-            Self::Warp => "warp",
         }
     }
 }
@@ -101,22 +91,10 @@ macro_rules! render_method_options {
 }
 
 render_method_options! {
-    /// The `off` / `on` categories: `fog`, `black_point`, `frame_blend`.
+    /// The `off` / `on` categories: `fog`, `frame_blend`.
     pub enum OnOff {
         Off = "off",
         On = "on",
-    }
-}
-
-render_method_options! {
-    /// `depth_fade`: Halo 3's and ODST's `off` / `on`, Reach's particle
-    /// `low_res` and `palette_shift`, and Reach's light volume `biased`.
-    pub enum DepthFadeOption {
-        Off = "off",
-        On = "on",
-        LowRes = "low_res",
-        PaletteShift = "palette_shift",
-        Biased = "biased",
     }
 }
 
@@ -126,14 +104,6 @@ render_method_options! {
     pub enum LightVolumeAlbedo {
         Circular = "circular",
         DiffuseOnly = "diffuse_only",
-    }
-}
-
-render_method_options! {
-    /// `self_illumination` as particles list it.
-    pub enum ParticleSelfIllumination {
-        None = "none",
-        ConstantColor = "constant_color",
     }
 }
 
@@ -165,43 +135,6 @@ render_method_options! {
         PerPixelSmooth = "per_pixel_smooth",
         PerVertexAmbient = "per_vertex_ambient",
         SmokeLighting = "smoke_lighting",
-    }
-}
-
-render_method_options! {
-    /// A Halo 3 or ODST particle's `render_targets`: whether its shader has
-    /// the dark target's output beside the main one's.
-    pub enum RenderTargetsOption {
-        LdrAndHdr = "ldr_and_hdr",
-        LdrOnly = "ldr_only",
-    }
-}
-
-render_method_options! {
-    /// Reach's particle `warp`.
-    pub enum WarpOption {
-        None = "none",
-        Sphere = "sphere",
-    }
-}
-
-render_method_options! {
-    /// `blend_mode`, as Halo 3's, ODST's and Reach's effect and decal
-    /// definitions list it. The blend a choice bakes to is
-    /// [`AlphaBlendMode`](blam_tags::render_method::AlphaBlendMode)'s (a prefix
-    /// match on the name); this is for reading a choice by name.
-    pub enum BlendModeOption {
-        Opaque = "opaque",
-        Additive = "additive",
-        Multiply = "multiply",
-        AlphaBlend = "alpha_blend",
-        DoubleMultiply = "double_multiply",
-        Maximum = "maximum",
-        MultiplyAdd = "multiply_add",
-        AddSrcTimesDstAlpha = "add_src_times_dstalpha",
-        AddSrcTimesSrcAlpha = "add_src_times_srcalpha",
-        InvAlphaBlend = "inv_alpha_blend",
-        PreMultipliedAlpha = "pre_multiplied_alpha",
     }
 }
 
@@ -282,11 +215,6 @@ impl<'a> RenderMethodOptions<'a> {
         self.is(category, OnOff::On)
     }
 
-    /// A decal's `specular` option is `modulate`, rather than `leave`.
-    pub fn decal_modulates_specular(&self) -> bool {
-        self.is(RenderMethodCategory::Specular, DecalSpecular::Modulate)
-    }
-
     /// A decal's `render_pass`: it goes on before the lights or after them.
     pub fn after_lighting(&self) -> bool {
         self.is(RenderMethodCategory::RenderPass, DecalRenderPass::PostLighting)
@@ -331,39 +259,17 @@ mod tests {
         }
     }
 
-    /// A decal leaves the albedo's specular mask unless its `specular` is
-    /// `modulate`; a definition without the category leaves it too.
-    #[test]
-    fn only_a_decal_set_to_modulate_writes_the_specular_mask() {
-        let mut decal = definition();
-        decal.categories.push(category("specular", &["leave", "modulate"]));
-        assert!(!RenderMethodOptions::new(&decal, &[0, 3, 0]).decal_modulates_specular());
-        assert!(RenderMethodOptions::new(&decal, &[0, 3, 1]).decal_modulates_specular());
-        assert!(!RenderMethodOptions::new(&definition(), &[0, 3]).decal_modulates_specular());
-    }
-
     /// The choice is found by the category's name wherever it stands, and
     /// by the option's name, whatever its index.
     #[test]
     fn a_choice_reads_by_name_not_by_place() {
-        let definition = definition();
-        let options = RenderMethodOptions::new(&definition, &[2, 1]);
+        let mut definition = definition();
+        definition.categories.push(category("frame_blend", &["off", "on"]));
+        let options = RenderMethodOptions::new(&definition, &[2, 1, 1]);
         assert_eq!(options.name(RenderMethodCategory::Albedo), Some("constant"));
-        assert_eq!(options.get(RenderMethodCategory::BlendMode), Some(BlendModeOption::Additive));
+        assert_eq!(options.name(RenderMethodCategory::BlendMode), Some("additive"));
+        assert_eq!(options.get(RenderMethodCategory::FrameBlend), Some(OnOff::On));
         assert_eq!(options.get::<OnOff>(RenderMethodCategory::Fog), None, "no such category");
-    }
-
-    /// A particle draws to the main target alone only where its definition
-    /// has `render_targets` and it chose `ldr_only`.
-    #[test]
-    fn only_ldr_only_leaves_the_dark_target_out() {
-        let mut particle = definition();
-        particle.categories.push(category("render_targets", &["ldr_and_hdr", "ldr_only"]));
-        for (definition, choice, wanted) in [(&particle, 0, false), (&particle, 1, true), (&definition(), 1, false)] {
-            let options = [0, 1, choice];
-            let options = RenderMethodOptions::new(definition, &options);
-            assert_eq!(options.is(RenderMethodCategory::RenderTargets, RenderTargetsOption::LdrOnly), wanted, "option {choice}");
-        }
     }
 
     /// Only `none` and `off` keep a material from clipping; an alpha test

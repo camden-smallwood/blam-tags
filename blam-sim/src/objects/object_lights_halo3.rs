@@ -206,12 +206,12 @@ impl H3LightDefinition {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::objects::lights::tests::{curve, now};
     use crate::objects::object_functions::names::FunctionsAt;
 
-    fn light(input: &str, constant: Option<f32>, destroy_after: f32) -> H3LightDefinition {
+    pub(crate) fn light(input: &str, constant: Option<f32>, destroy_after: f32) -> H3LightDefinition {
         let intensity = NamedFunction { input: FunctionName::of(input), range: FunctionName::NONE, function: curve(constant) };
         H3LightDefinition {
             tag: TagReference { group: None, path: String::new() },

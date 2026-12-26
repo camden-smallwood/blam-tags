@@ -130,8 +130,8 @@ use blam_tags::math::matrix_math::{IDENTITY_TRANSFORM, affine_inverse, compose, 
 use blam_tags::math::real_math::BoundingSphere;
 use blam_tags_definitions::runtime::TagReference;
 
-use crate::cubemaps::cubemap::{ClusterCubemaps, ObjectCubemap, object_cluster_cubemap};
-use crate::devices::devices::{DeviceRest, device_position, placed_device_rest};
+use crate::cubemaps::cubemap::{ClusterCubemaps, ObjectCubemap};
+use crate::devices::devices::{DeviceRest, MachineLock, device_position, placed_device_rest};
 use crate::game::game_rules::GameRules;
 use crate::math::random_math::Random;
 use crate::models::models::{ModelVariant, VariantRoll};
@@ -869,7 +869,10 @@ impl ObjectKinds {
 // - its functions at any moment.
 //
 // `not placed` and `not automatically` change nothing here: an object that is
-// shown at all runs its lights and effects, as in Sapien.
+// shown at all runs its lights and effects. Sapien makes it as any other: Halo
+// CE's never reads the flag (0x4DC800, 0x4A2A90), and with the option on Halo 2
+// (0x9DBA70), Halo 3 (0x14095F890), ODST (0x1409FC4B0) and Reach (0x141099480)
+// hand it to the ordinary `object_new`. So does Halo 4 (0x14122B420).
 //
 // Order of the rows: the created objects, the skies, then what those make
 // (`object_create_children`, Ares `objects.cpp:6147`;
@@ -951,6 +954,19 @@ impl ObjectIndex {
     /// The index as an index of a table by object.
     pub fn at(self) -> usize {
         self.0 as usize
+    }
+
+    /// The handle the game gives an object made as this one of a fresh table:
+    /// the index, and above it the table's counter, one more for each object.
+    /// The counter starts at the first two letters of the table's name,
+    /// `object`, with the top bit set, and goes round to 0x8000 (Ares
+    /// `memory/data.cpp:347`, `:1098`; the wrap Halo 2 Sapien `0x60C2B0`,
+    /// Halo 4 `0x140224C50`). An object the game made and dropped before it
+    /// moves the game's counter on, not ours.
+    pub fn handle(self) -> u32 {
+        const START: u32 = u16::from_le_bytes(*b"ob") as u32 & 0x7FFF;
+        let counter = 0x8000 | (START.wrapping_add(self.0) & 0x7FFF);
+        counter << 16 | self.0 & 0xFFFF
     }
 }
 
@@ -1179,6 +1195,12 @@ impl LevelObjects {
             sphere: crate::objects::objects::object_attached_sphere(&root.sphere, descendants.map(|(_, object)| object.sphere)),
             position: position_of(&root.transform),
         })
+    }
+
+    /// What `object` hangs on, from its parent up.
+    pub fn ancestors(&self, object: ObjectIndex) -> impl Iterator<Item = ObjectIndex> {
+        let parent = |&at: &ObjectIndex| self.get(at).and_then(|object| object.parent);
+        std::iter::successors(parent(&object), parent).take(LONGEST_PARENT_CHAIN)
     }
 
     /// `object` and everything whose parent chain reaches it, ascending: what
@@ -1469,7 +1491,12 @@ pub fn opened_object(definition: &TagReference, picks: &ObjectPicks, tags: &Tags
         made_at: [0.0; 3],
         placed: PlacedState::default(),
     });
-    row.device = matches!(root.role, ObjectRole::Device(_)).then_some(DeviceRest { position: 0.0, power: 1.0, reversed: false });
+    row.device = matches!(root.role, ObjectRole::Device(_)).then_some(DeviceRest {
+        position: 0.0,
+        power: 1.0,
+        reversed: false,
+        machine: (root.kind == ObjectType::Machine).then(MachineLock::default),
+    });
     let opened = pass.push(row);
     pass.make_children(Some(opened));
 
@@ -1519,13 +1546,16 @@ impl LevelObjects {
     /// Append `made` as roots, one index each in their order, and after them
     /// what those make. They get all an object gets: a roll and, for life, the
     /// change colors of their first position (creatures of a flock are made with
-    /// `object_new` like any other, Halo 3 `0x1401644E0`). They stand in every
-    /// BSP; whoever moves one says in which cluster it is.
-    pub fn add_made(&mut self, made: &[MadeObject], tags: &Tags) -> Vec<ObjectIndex> {
+    /// `object_new` like any other, Halo 3 `0x1401644E0`), with `level` also
+    /// the cluster and cubemap of the place they stand in: without a cluster no
+    /// view collects an object, nor what it carries. They stand in every BSP;
+    /// whoever moves one says in which cluster it is.
+    pub fn add_made(&mut self, made: &[MadeObject], level: Option<(&Level, &[Option<ClusterCubemaps>])>, tags: &Tags) -> Vec<ObjectIndex> {
         if made.is_empty() {
             return Vec::new();
         }
-        let mut pass = ObjectPass::over(std::mem::take(self), None, ObjectInputs { cubemaps: &[], held_weapons: true }, tags);
+        let (level, cubemaps) = level.map_or((None, &[][..]), |(level, cubemaps)| (Some(level), cubemaps));
+        let mut pass = ObjectPass::over(std::mem::take(self), level, ObjectInputs { cubemaps, held_weapons: true }, tags);
         let mut out = Vec::with_capacity(made.len());
         for object in made {
             let place = position_of(&object.transform);
@@ -2114,8 +2144,7 @@ impl<'a> ObjectPass<'a> {
         let Some(at) = super::light_locations::owner_cluster(level, &owner) else { return (None, None) };
         let center = sphere.center;
         let lists = level.bsps.iter().position(|bsp| bsp.index == at.bsp).and_then(|bsp| self.inputs.cubemaps.get(bsp)).and_then(Option::as_ref);
-        let nearest = lists.and_then(|lists| object_cluster_cubemap(level.scenario.game, lists, at.cluster, center));
-        let cubemap = nearest.map(|(bitmap_index, scenario_cubemap)| ObjectCubemap { bsp: at.bsp, cluster: at.cluster, bitmap_index, scenario_cubemap });
+        let cubemap = lists.and_then(|lists| ObjectCubemap::nearest(level.scenario.game, lists, at, center));
         (Some(at), cubemap)
     }
 }
@@ -3234,21 +3263,6 @@ mod level_object_tests {
             assert_eq!(objects.family(ObjectIndex(1)), at(&[1, 2]));
             let stands = if game == GameId::Halo2 { VariantRoll::Seeded(1) } else { VariantRoll::Seeded(2) };
             assert_eq!(objects.objects[1].roll, stands, "{game:?}");
-        }
-    }
-
-    #[test]
-    fn the_nearest_cubemap_of_the_cluster_wins() {
-        use crate::cubemaps::cubemap::{ClusterCubemap, nearest_cluster_cubemap};
-        let entry = |x: f32, bitmap: u16| ClusterCubemap { position: RealPoint3d { x, y: 0.0, z: 0.0 }, scenario_cubemap_index: bitmap + 10, cubemap_bitmap_index: bitmap };
-        let lists = ClusterCubemaps { clusters: vec![vec![entry(0.0, 0), entry(10.0, 1)], vec![]], assigned: Vec::new(), dropped: 0, reach: None };
-        assert_eq!(nearest_cluster_cubemap(&lists, 0, [7.0, 0.0, 0.0]), Some((1, 11)));
-        assert_eq!(nearest_cluster_cubemap(&lists, 0, [2.0, 0.0, 0.0]), Some((0, 10)));
-        assert_eq!(nearest_cluster_cubemap(&lists, 0, [5.0, 0.0, 0.0]), Some((0, 10)), "a tie keeps the first");
-        assert_eq!(nearest_cluster_cubemap(&lists, 1, [0.0; 3]), None, "an empty list gives none");
-        for (game, image) in [(GameId::Halo3, None), (GameId::HaloReach, None), (GameId::Halo4, Some(0)), (GameId::Halo2Amp, Some(0))] {
-            assert_eq!(object_cluster_cubemap(game, &lists, 1, [0.0; 3]).map(|(image, _)| image), image, "{game:?}: an empty list");
-            assert_eq!(object_cluster_cubemap(game, &lists, 0, [7.0, 0.0, 0.0]), Some((1, 11)), "{game:?}");
         }
     }
 }

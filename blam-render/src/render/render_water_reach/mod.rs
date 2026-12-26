@@ -23,7 +23,7 @@ use crate::render_methods::material_build::{LightmapPages, MaterialBuild, Surfac
 use crate::render_methods::render_method_submit::{EntryName, StorageData};
 
 mod ripples;
-pub(in crate::render) use ripples::{HEIGHT, Ripples, SLOPE};
+pub(in crate::render) use ripples::{HEIGHT, RippleShaders, Ripples, SLOPE};
 pub(crate) use blam_sim::geometry::water::{REACH_WATER_PATCH_TABLE, water_batch_reach as records};
 
 pub const REACH_WATER_ENTRY: EntryName = EntryName("reach_water");

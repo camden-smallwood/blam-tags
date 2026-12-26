@@ -50,6 +50,9 @@ pub enum EmissionShape {
     /// Halo 4's `sphere orbit`: on a sphere of `emission radius`, heading
     /// square to the way out.
     SphereOrbit,
+    /// Reach on: where the blast of the object it hangs on meets a surface
+    /// ([`jetwash`](crate::effects::particles::jetwash)).
+    Jetwash,
 }
 
 /// ODST's `s_particle_emitter_custom_points::s_point`, decompressed.
@@ -123,9 +126,10 @@ impl EmissionShape {
             "plane" => Self::Plane,
             "planar orbit" => Self::PlanarOrbit,
             "sphere orbit" => Self::SphereOrbit,
-            // Among the rest, `boat hull surface` and `jetwash`: Reach's
-            // `particle_simulation_initialize_particle`, which needs a boat
-            // or a jetwash simulation the preview does not run.
+            "jetwash" => Self::Jetwash,
+            // Among the rest, `boat hull surface`: Reach's
+            // `particle_simulation_initialize_particle`, which needs a boat's
+            // simulation that the preview does not run.
             _ => return None,
         })
     }
@@ -288,21 +292,23 @@ pub(crate) struct EmitterScales {
 /// velocity's, `a` the self-acceleration's less the `get_min` of the physics
 /// movement's friction, and `life` the lifespan's, shortened to `v / −a` where
 /// `a` is negative. Halo 4's takes the effect's size scale and the larger of the
-/// emitter's scale x and y too. The `bounding radius override` stands in for it
-/// in no game: each load writes the worked radius over the estimate for every
-/// emitter, and `submit` adds that to its location's radius. Halo 3:
-/// `effect_postprocess` 0x1405BFD97 calls 0x1406CC880, which stores +8 (the
-/// estimate), and `submit` reads +8 (0x1407A2222); the override, at +0Ch, is
-/// on neither path. ODST 0x1407538A0 stores its estimate the same way. Halo 4
-/// Sapien 0x1406B55DD to 0x140A536A0 stores +2Ch, and `submit` adds +2Ch
-/// (0x140A5F88F); H2A 0x1406B3DBD to 0x140A51F80; the override, at +30h, is on
-/// neither path.
+/// emitter's scale x and y too.
+///
+/// Later in the same load a `bounding radius override` that is not 0 replaces
+/// it, as the tag has it, no scale applied (Halo 3 Sapien 0x1405C04B7, ODST
+/// 0x140646837, Reach 0x14063F5AF, Halo 4 0x1406B5E34, H2A 0x1406B4614).
 fn bounding_radius(emitter: TagStruct<'_>, read: &Emitter, scales: EmitterScales, rule: EmitterRadius) -> f32 {
     let friction = match rule {
         EmitterRadius::Stored => return emitter.real("bounding radius estimate"),
         EmitterRadius::Worked { friction } => friction,
         EmitterRadius::Scaled => FrictionParameter::ById,
     };
+    let stands_in = emitter.real("bounding radius override");
+    if stands_in != 0.0 { stands_in } else { worked_radius(emitter, read, scales, rule, friction) }
+}
+
+/// `calc_bounding_radius`, before the override: see [`bounding_radius`].
+pub(super) fn worked_radius(emitter: TagStruct<'_>, read: &Emitter, scales: EmitterScales, rule: EmitterRadius, friction: FrictionParameter) -> f32 {
     let least_friction = read.physics.as_ref().map_or(0.0, |physics| {
         let second = match friction {
             FrictionParameter::Second => second_physics_parameter(emitter),
@@ -426,7 +432,7 @@ impl Emitter {
         look: &ParticleLook,
         scales: EmitterScales,
     ) -> Option<Self> {
-        let shape = EmissionShape::named(&emitter.option("emission shape"))?;
+        let shape = EmissionShape::named(&emitter.option("emission shape")).filter(|shape| *shape != EmissionShape::Jetwash || rules.jetwash)?;
         let system_flagged = |wanted: &str| any_flag(system, "flags", &[wanted]);
         let mut properties: [ParticleProperty; 18] = EMITTER_PROPERTIES
             .iter()
@@ -663,13 +669,10 @@ mod tests {
         assert!(near(velocity, [-0.90242, -3.36788, -0.30505]), "{velocity:?}");
     }
 
-    /// Halo 3 (and ODST, by its rules) lets no `bounding radius override` stand
-    /// in for the worked radius: `calc_bounding_radius` (Sapien 0x1406CC880,
-    /// called at 0x1405BFD97) stores +8 over the estimate and `submit` reads +8
-    /// (0x1407A2222); the override, at +0Ch, is read by neither. An emitter
-    /// with an override of 9 works its radius out as one without.
+    /// A `bounding radius override` that is not 0 replaces the worked radius at
+    /// load (Halo 3 Sapien 0x1405C04B7 to 0x1405C04C3); 0 leaves it.
     #[test]
-    fn halo3_emitters_never_read_the_bounding_radius_override() {
+    fn a_bounding_radius_override_replaces_the_worked_radius() {
         use blam_tags::{TagFieldData, TagFile};
         let mut tag = TagFile::new(blam_tags::test_kits::definition("halo3_mcc/effect.json")).expect("the effect layout");
         for block in ["events", "events[0]/particle systems", "events[0]/particle systems[0]/emitters"] {
@@ -685,7 +688,7 @@ mod tests {
         let worked = radius(&tag);
         let path = "events[0]/particle systems[0]/emitters[0]/bounding radius override";
         tag.root_mut().field_path_mut(path).expect(path).set(TagFieldData::Real(9.0)).expect(path);
-        assert_eq!(radius(&tag), worked, "the override is not read");
+        assert_eq!(radius(&tag), 9.0);
         assert!((worked - (1.0 + std::f32::consts::FRAC_1_SQRT_2)).abs() < 1e-6, "life times speed and the particle's own: {worked}");
         assert_eq!(ParticleRules::ODST.emitter_radius, ParticleRules::HALO3.emitter_radius);
     }

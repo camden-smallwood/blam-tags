@@ -40,7 +40,7 @@ use std::sync::{Arc, OnceLock};
 
 use blam_tags::TagStruct;
 use blam_tags::math::RealEulerAngles3d;
-use blam_tags::math::color_math::rgb_luminance_halo2;
+use blam_tags::math::color_math::{rgb_color_to_pixel32_halo2, rgb_luminance_halo2};
 use blam_tags::math::matrix_math::{euler_basis, transform_point, transform_vector};
 use blam_tags::math::real_math::{BoundingSphere, length, lerp_points, plus, plus_scaled, saturate, scaled, unit_by_reciprocal};
 use blam_tags::render_geometry::{GeometryParams, GeometryPiece, RenderGeometry, RenderMeshView, TriangleHit, VertexStream};
@@ -126,10 +126,10 @@ pub struct Halo2Radiosity {
     pub lightmap: [f32; 3],
 }
 
-/// `real_rgb_color` → pixel32 → `real_rgb_color` (8 bits a channel, after
-/// the clamp the sampler applies) `[inferred: rounding to nearest]`.
+/// `real_rgb_color` → pixel32 → `real_rgb_color`: a byte a channel, after the
+/// clamp the sampler applies (Sapien `0xA5C5A0`).
 pub fn pixel32_round_trip(c: [f32; 3]) -> [f32; 3] {
-    c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() / 255.0)
+    rgb_color_to_pixel32_halo2(c.map(|v| v.clamp(0.0, 1.0))).map(|byte| f32::from(byte) / 255.0)
 }
 
 // ---------------------------------------------------------------- chocolate mountain
@@ -915,6 +915,13 @@ impl GameLighting for Halo2ObjectLighter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 0.3 as an `f32` is a hair over 76.5 of 255. The clamp comes first, so
+    /// a color past 1 holds there where the bytes alone would wrap.
+    #[test]
+    fn a_sampled_color_is_clamped_and_then_rounded_as_the_game_does() {
+        assert_eq!(pixel32_round_trip([1.5, -0.5, 0.3]), [1.0, 0.0, 77.0 / 255.0]);
+    }
 
     /// Halo 2's placement rotation is Sapien `0x5C3F60`'s: with yaw 0,
     /// pitch 1.179, roll −π/2 (03a_oldmombasa's `e1_truck0`) forward stays

@@ -17,7 +17,7 @@ use std::f32::consts::{PI, TAU};
 use std::sync::Arc;
 
 use blam_tags::math::color_math::RgbInterpolation;
-use blam_tags::math::real_math::{cross, dot, minus};
+use blam_tags::math::real_math::{cross, dot, minus, plus};
 use blam_tags::{TagFunction, TagLoadError, TagReferenceAt, TagStruct};
 use blam_tags_definitions::runtime::TagReference;
 
@@ -148,6 +148,10 @@ pub struct FlareRules {
     /// Reflections have the flags that lock, mirror and flip them and feed
     /// them how near the middle of the screen the flare is.
     pub placement_flags: bool,
+    /// A reflection flagged `draw in world space instead of screen space` lies
+    /// in the plane of its marker's left and up. Halo 3's tag has the flag and
+    /// its draw does not read it.
+    pub world_space: bool,
     /// Every reflection draws, or only the first.
     pub every_reflection: bool,
     /// Reflections flagged `disabled for debugging` are dropped on load. ODST
@@ -191,6 +195,7 @@ impl FlareRules {
         bounds: FlareBounds::Only,
         stretch_curves: false,
         placement_flags: false,
+        world_space: false,
         every_reflection: true,
         drops_disabled: false,
         transitions: 0,
@@ -223,6 +228,7 @@ impl FlareRules {
         bounds: FlareBounds::BeforeCurves,
         stretch_curves: true,
         placement_flags: true,
+        world_space: false,
         every_reflection: true,
         drops_disabled: true,
         transitions: 2,
@@ -281,6 +287,7 @@ impl FlareRules {
     pub const HALO4: Self = Self {
         bitmap_override: Some("bitmap override"),
         bounds: FlareBounds::Unread,
+        world_space: true,
         transitions: 1,
         cone: FlareCone::Cutoff,
         clamps_cone: true,
@@ -391,7 +398,7 @@ pub struct FlareFlags {
     pub simple_occlusion_box: bool,
     pub no_opacity_feedback: bool,
     /// Not `don't autofade`: an effect's flare loses color with its age. From
-    /// Halo 3 on.
+    /// Halo 3 on. Its scale falls by its falloff either way.
     pub autofades: bool,
     /// `fade in more quickly` and `fade out more quickly`: Halo 2, whose
     /// [`FlareEasing`] they hurry.
@@ -473,6 +480,8 @@ pub struct ReflectionFlags {
     pub mirror: bool,
     pub flip_u: bool,
     pub flip_v: bool,
+    /// `draw in world space instead of screen space`.
+    pub world_space: bool,
 }
 
 /// A reflection's own color.
@@ -835,6 +844,9 @@ pub struct FlareSprite {
     pub extent: [f32; 2],
     /// Radians, about the view axis, as [`FlareQuad::axes`] turns it.
     pub rotation: f32,
+    /// [`FlareQuad::axes`] of a reflection that lies in the world and does not
+    /// face the view, in the place of `extent` and `rotation`.
+    pub world_axes: Option<[[f32; 2]; 2]>,
     pub color: [f32; 3],
     pub alpha: f32,
     /// Which image of its reflection's map.
@@ -966,7 +978,10 @@ impl LensFlareDefinition {
             (false, _) => easing.fall,
         };
         let step = (f32::from(goal) - f32::from(shown)) * part;
-        Some((f32::from(shown) + step.trunc()) as u8)
+        // Both shift the sum right, so a fall ends at 0. Halo 2 keeps 1 while
+        // any sample passes.
+        let least = u8::from(share > 0.0 && !easing.out_at_once);
+        Some(((f32::from(shown) + step.floor()) as u8).max(least))
     }
 }
 
@@ -1029,6 +1044,23 @@ impl FlareCamera {
     pub fn on_screen(&self, [x, y, z]: [f32; 3]) -> Option<([f32; 2], f32)> {
         let [x, y, _, w] = mat_vec(&self.clip, [x, y, z, 1.0]);
         (w > 0.0).then_some(([x / w, y / w], w))
+    }
+
+    /// What the screen's right and up become for a reflection in the world: the
+    /// way on screen from the flare at `position` to the ends of its marker's
+    /// left and up, one unit long (Halo 4 Sapien 0x140C2BA80, register 0x580003;
+    /// Halo 2 Anniversary 0x140C2AC10). It divides by w on either side of the
+    /// eye, as the game does.
+    pub fn marker_plane(&self, position: [f32; 3], forward: [f32; 3], up: [f32; 3]) -> [[f32; 2]; 2] {
+        let place = |[x, y, z]: [f32; 3]| {
+            let [x, y, _, w] = mat_vec(&self.clip, [x, y, z, 1.0]);
+            [x / w, y / w]
+        };
+        let flare = place(position);
+        [cross(up, forward), up].map(|axis| {
+            let end = place(plus(position, axis));
+            [end[0] - flare[0], end[1] - flare[1]]
+        })
     }
 
     /// Twice the way from a flare to the middle of the screen, at its depth:
@@ -1298,12 +1330,14 @@ mod tests {
         let step = |game, flags, shown, share| LensFlareDefinition { flags, ..LensFlareDefinition::bare(rules(game), Vec::new()) }.eased(shown, share);
         let plain = FlareFlags::default();
         assert_eq!(step(HaloCe, plain, 0, 1.0), Some(63), "a quarter of 255");
-        assert_eq!(step(HaloCe, plain, 200, 0.2), Some(126), "half of the way from 200 to 51");
+        assert_eq!(step(HaloCe, plain, 200, 0.2), Some(125), "half of the way from 200 to 51");
         assert_eq!(step(HaloCe, plain, 200, 0.0), Some(0));
         assert_eq!(step(Halo2, plain, 0, 1.0), Some(31), "an eighth");
         assert_eq!(step(Halo2, FlareFlags { quick_fade_in: true, ..plain }, 0, 1.0), Some(127));
         assert_eq!(step(Halo2, plain, 160, 0.0), Some(80));
         assert_eq!(step(Halo2, FlareFlags { quick_fade_out: true, ..plain }, 160, 0.0), Some(10));
+        assert_eq!(step(Halo2, plain, 1, 0.0), Some(0), "nothing is left of a hidden flare");
+        assert_eq!(step(Halo2, plain, 1, 0.001), Some(1), "one sample leaves the least");
         let mut shown = 0;
         for _ in 0..19 {
             shown = step(Halo2, plain, shown, 1.0).unwrap();

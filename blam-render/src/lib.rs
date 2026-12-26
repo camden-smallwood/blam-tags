@@ -26,3 +26,7 @@ pub mod sound;
 pub mod structures;
 #[cfg(any(test, feature = "test-support"))]
 pub mod harness;
+#[cfg(test)]
+mod hand_written_shader_tests;
+#[cfg(test)]
+mod missing_kit_file_tests;

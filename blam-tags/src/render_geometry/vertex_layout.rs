@@ -365,6 +365,11 @@ pub enum VertexStream {
     VertexColor,
     /// Reach: `TEXCOORD3`, 12 bytes.
     ReachVertexColor,
+    /// Halo 4, H2A: `POSITION1` and `NORMAL1`, 32 bytes, what a moving face
+    /// adds to the vertex. Their fourth components are its tension and
+    /// stretch. No tag holds it: the game works it out for every frame (Halo 4
+    /// Sapien 0x140C7A060).
+    Blendshape,
 }
 
 const LIGHTMAP_UV: VertexTable = VertexTable::new(8, elements!["TEXCOORD1" Float32x2 0]);
@@ -409,6 +414,8 @@ const PRT_QUADRATIC: VertexTable = VertexTable::new(
     elements!["BLENDWEIGHT1" Float32x3 0, "BLENDWEIGHT2" Float32x3 12, "BLENDWEIGHT3" Float32x3 24],
 );
 
+const BLENDSHAPE: VertexTable = VertexTable::new(32, elements!["POSITION1" Float32x4 0, "NORMAL1" Float32x4 16]);
+
 const PAINTED_COLOR: VertexTable = VertexTable::new(12, elements!["TEXCOORD3" Float32x3 0]);
 
 impl VertexStream {
@@ -426,6 +433,7 @@ impl VertexStream {
             Self::PrtLinear => &PRT_LINEAR,
             Self::PrtQuadratic => &PRT_QUADRATIC,
             Self::VertexColor | Self::ReachVertexColor => &PAINTED_COLOR,
+            Self::Blendshape => &BLENDSHAPE,
         }
     }
 
@@ -447,7 +455,8 @@ impl VertexStream {
             | Self::PrtLinear
             | Self::PrtQuadratic
             | Self::VertexColor
-            | Self::ReachVertexColor => None,
+            | Self::ReachVertexColor
+            | Self::Blendshape => None,
         }
     }
 
@@ -464,7 +473,8 @@ impl VertexStream {
             | Self::Halo2Prt
             | Self::PrtAmbient
             | Self::PrtLinear
-            | Self::PrtQuadratic => None,
+            | Self::PrtQuadratic
+            | Self::Blendshape => None,
         }
     }
 }
@@ -722,6 +732,8 @@ pub fn pack_stream(stream: VertexStream, vertex: &VertexIn, out: &mut [u8]) {
         }
         VertexStream::PrtQuadratic => out.reals(vertex.prt),
         VertexStream::VertexColor | VertexStream::ReachVertexColor => out.reals(vertex.color),
+        // A face at rest.
+        VertexStream::Blendshape => out.reals([0.0; 8]),
     }
 }
 
@@ -781,7 +793,7 @@ mod tests {
         (LevelVertexLayout::Halo4Skinned, 88),
     ];
 
-    const STREAMS: [(VertexStream, u32); 12] = [
+    const STREAMS: [(VertexStream, u32); 13] = [
         (VertexStream::LightmapUv, 8),
         (VertexStream::ReachLightmapUv, 4),
         (VertexStream::Halo3Light, 20),
@@ -794,6 +806,7 @@ mod tests {
         (VertexStream::PrtQuadratic, 36),
         (VertexStream::VertexColor, 12),
         (VertexStream::ReachVertexColor, 12),
+        (VertexStream::Blendshape, 32),
     ];
 
     /// Orthogonal, mirrored, and every value one that 16 bits hold exactly.
@@ -909,6 +922,7 @@ mod tests {
                 VertexStream::VertexColor | VertexStream::ReachVertexColor => {
                     assert_eq!(get("TEXCOORD3")[..3], vertex.color, "{stream:?}");
                 }
+                VertexStream::Blendshape => assert_eq!([get("POSITION1"), get("NORMAL1")], [[0.0; 4]; 2]),
             }
         }
     }

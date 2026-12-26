@@ -172,8 +172,9 @@ impl GroupedBsp {
         if !reached().copied().all(|reached| self.can_ask(region, reached)) {
             return None;
         }
-        // Spheres are asked by no distance, and the throttle's `disable decorator
-        // type instances` is no setting of the previews.
+        // Spheres are asked by no distance, and no group is left out: these
+        // throttles have no `disable decorator type instances`, and the query
+        // asks no flag of a group (Halo 4 Sapien 0x140B439C0, H2A 0x140B480C0).
         let camera = CollectorView { camera: view.position, distance_scale: 1.0, flag_mask: 0 };
         let mut collector = InstanceCollector::new(&self.structure, CollectorRules::Spheres(&self.groups), camera);
         for reached in reached() {
@@ -395,7 +396,6 @@ mod tests {
         Some(match fade.distance? {
             DistanceFade::Transition { complete, lod } => (0.15 * complete * lod.map_or(1.0, |lod| instance_lod_scale(view, lod))).min(3.0),
             DistanceFade::Linear { begin, disappear } | DistanceFade::LinearFrom { begin, disappear, .. } => disappear - begin,
-            DistanceFade::Halo3Decorator { .. } => 0.0,
             DistanceFade::ObjectInstance { band, .. } => band / collection_lod_scale(view),
         })
     }

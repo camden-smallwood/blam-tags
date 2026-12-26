@@ -1,8 +1,13 @@
-//! Halo 4's CPU morph stream, applied to a draw's first vertex buffer before
-//! ordinary skinning. Two objects can share a base mesh with different poses.
+//! A Halo 4 face that an animation moves. What the game's compute shader
+//! `blendshape_generate` works out for each vertex is worked out here, for one
+//! object and mesh at a time: two objects can share a mesh and differ in it.
+//!
+//! The game's own passes read it as a second vertex stream ([`stream`]). Our
+//! shaders have no such vertex stage, and draw vertices that are already moved
+//! ([`vertices`]).
 
 use blam_sim::animations::facial_animation::{FacialMorph, FacialSample};
-use blam_tags::math::floating_point_tools::f32_to_half;
+use blam_tags::render_geometry::VertexStream;
 use blam_tags::render_geometry::render_geometry::SourceVertices;
 
 use super::render_mesh::MeshDesc;
@@ -15,6 +20,44 @@ pub(super) fn sample<'a>(world: WorldRef<'a>, mesh: &MeshDesc, slot: u32) -> Opt
     (sample.shapes.vertices_per_shape() == geometry.source.count as usize).then_some(sample)
 }
 
+/// The elements of [`VertexStream::Blendshape`] for the mesh's vertices. The
+/// game adds them before it decompresses the position, which here is
+/// decompressed already.
+pub(super) fn stream(mesh: &MeshDesc, sample: &FacialSample) -> Option<Vec<u8>> {
+    let source = &mesh.facial.as_ref()?.source;
+    let count = mapped_count(mesh.vertices.bytes(), mesh.layout.stride as usize, source)?;
+    shapes(count, source, sample.position_scale, |original| sample.morph(original))
+}
+
+fn shapes(
+    count: usize,
+    source: &SourceVertices,
+    position_scale: [f32; 3],
+    mut morph: impl FnMut(usize) -> Option<FacialMorph>,
+) -> Option<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(count * VertexStream::Blendshape.table().stride as usize);
+    for vertex in 0..count {
+        let morph = morph(source.original(vertex)?)?;
+        let [x, y, z]: [f32; 3] = std::array::from_fn(|axis| morph.position[axis] * position_scale[axis]);
+        let [i, j, k] = morph.normal;
+        for value in [x, y, z, morph.tension, i, j, k, morph.stretch] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    Some(bytes)
+}
+
+/// The vertices in `base`, if `source` says of each which one it was.
+fn mapped_count(base: &[u8], stride: usize, source: &SourceVertices) -> Option<usize> {
+    if stride == 0 || !base.len().is_multiple_of(stride) {
+        return None;
+    }
+    let count = base.len() / stride;
+    let mapped = if source.indices.is_empty() { source.count as usize } else { source.indices.len() };
+    (count == mapped).then_some(count)
+}
+
+/// The mesh's vertices with the face as `sample` has it.
 pub(super) fn vertices(mesh: &MeshDesc, sample: &FacialSample) -> Option<Vec<u8>> {
     let source = &mesh.facial.as_ref()?.source;
     deform(mesh.vertices.bytes(), mesh.layout.stride as usize, source, sample.position_scale, |original| sample.morph(original))
@@ -27,19 +70,16 @@ fn deform(
     position_scale: [f32; 3],
     mut morph: impl FnMut(usize) -> Option<FacialMorph>,
 ) -> Option<Vec<u8>> {
-    // Halo4World and Halo4Skinned share this prefix. Keep the UVs, tangent
-    // handedness and bone palette/weights in the original packed format.
+    // Halo4World and Halo4Skinned share this prefix. Everything else stays as
+    // it is packed: the UVs, the vertex alpha, the tangent's handedness and
+    // the bones.
     const POSITION: usize = 0;
     const NORMAL: usize = 16;
     const TANGENT: usize = 48;
-    if stride < TANGENT + 16 || !base.len().is_multiple_of(stride) {
+    if stride < TANGENT + 16 {
         return None;
     }
-    let count = base.len() / stride;
-    let mapped = if source.indices.is_empty() { source.count as usize } else { source.indices.len() };
-    if count != mapped {
-        return None;
-    }
+    mapped_count(base, stride, source)?;
 
     let mut deformed = base.to_vec();
     for (index, vertex) in deformed.chunks_exact_mut(stride).enumerate() {
@@ -53,10 +93,6 @@ fn deform(
                 write(vertex, offset + 4 * axis, value);
             }
         }
-        // Pristine normal.w is 1. The Halo 4 deform.fxh patch recognizes
-        // this marker; storing half bits as a number is finite and exact.
-        write(vertex, POSITION + 12, morph.tension);
-        write(vertex, NORMAL + 12, 2.0 + f32::from(f32_to_half(morph.stretch)));
     }
     Some(deformed)
 }
@@ -123,6 +159,31 @@ mod tests {
         assert_eq!(xyz(&first, stride), [0.0; 3]);
         assert_eq!(xyz(&second, stride), [0.0; 3]);
         assert_eq!(xyz(mesh.vertices.bytes(), 0), [0.0; 3]);
+
+        // The stream holds what is added, so on this mesh of zeros the same.
+        let [first, second] = [1.0, -0.5].map(|weight| stream(&mesh, &sample(weight)).unwrap());
+        assert_eq!((first.len(), second.len()), (64, 64));
+        assert_eq!((xyz(&first, 0), xyz(&second, 0)), ([2.0, 0.0, 0.0], [-1.0, 0.0, 0.0]));
+        assert_eq!(xyz(&first, 32), [0.0; 3]);
+        mesh.facial = Some(FacialGeometry { mesh_index: 3, source: SourceVertices { count: 3, indices: Vec::new().into() } });
+        assert!(stream(&mesh, &sample(1.0)).is_none(), "another number of vertices");
+    }
+
+    /// In the order of the mesh's vertices, with tension and stretch behind
+    /// the position and the normal.
+    #[test]
+    fn the_stream_lies_as_its_table_says() {
+        let source = SourceVertices { count: 5, indices: [4, 1].into() };
+        let face = |original| Some(FacialMorph {
+            position: [original as f32, 1.0, -1.0], normal: [0.0, 0.5, 1.0], tension: -0.5, stretch: 0.25,
+        });
+        let bytes = shapes(2, &source, [2.0, 3.0, 4.0], face).unwrap();
+        let floats: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|value| f32::from_le_bytes(*value)).collect();
+        assert_eq!(floats, [8.0, 3.0, -4.0, -0.5, 0.0, 0.5, 1.0, 0.25, 2.0, 3.0, -4.0, -0.5, 0.0, 0.5, 1.0, 0.25]);
+        let table = VertexStream::Blendshape.table();
+        assert_eq!(bytes.len(), 2 * table.stride as usize);
+        assert_eq!(table.elements.iter().find(|element| element.semantic == "NORMAL1").map(|element| element.offset), Some(16));
+        assert!(shapes(2, &source, [1.0; 3], |_| None).is_none());
     }
 
     #[test]
@@ -148,8 +209,8 @@ mod tests {
         assert_eq!(at(2, 0), at(0, 0));
         assert_eq!(at(0, 16), [0.0, 0.0, 2.0]);
         assert_eq!(at(0, 48), [1.0, 0.0, 0.0]);
-        assert_eq!(&deformed[12..16], &(-0.5f32).to_le_bytes());
-        assert_eq!(&deformed[28..32], &(2.0 + f32::from(f32_to_half(0.25))).to_le_bytes());
+        assert_eq!(&deformed[12..16], &base[12..16]);
+        assert_eq!(&deformed[28..32], &base[28..32]);
         assert_eq!(&deformed[32..48], &base[32..48]);
         assert_eq!(&deformed[60..88], &base[60..88]);
         assert_eq!(xyz(&base, 0), [1.0, 2.0, 3.0]);

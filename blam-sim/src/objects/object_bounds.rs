@@ -51,8 +51,9 @@ pub enum BoundsUse {
     /// of `render bounding radius` and `bounding radius` (Sapien 0x505690,
     /// definition +260); every other game's is `bounding radius`.
     Culling,
-    /// Which dynamic lights and shadows reach it. Halo 2's `dynamic light
-    /// sphere` where its radius is above 0 (Sapien 0x9C7870), whose offset
+    /// Which dynamic lights and shadows reach it. The `dynamic light sphere`
+    /// of Halo 2, Halo 3 and ODST where its radius is above 0 (Halo 2 Sapien
+    /// 0x9C7870, Halo 3 Sapien 0x140946DA0), whose offset
     /// lies along the **world's** axes from the center of
     /// [`Self::Culling`]: this center less that one is the offset. Else, and in
     /// every other game, the same sphere.
@@ -98,7 +99,7 @@ impl ObjectBounds {
         match use_ {
             BoundsUse::Lighting if game == GameId::HaloCe => Self { center: carried_by_node_zero(model, bounds.center), ..bounds },
             BoundsUse::Culling if game == GameId::HaloCe => Self { radius: bounds.radius.max(object.real("render bounding radius")), ..bounds },
-            BoundsUse::DynamicLight if game == GameId::Halo2 => {
+            BoundsUse::DynamicLight if matches!(game, GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst) => {
                 let radius = object.real("dynamic light sphere radius");
                 if radius <= 0.0 {
                     return bounds;

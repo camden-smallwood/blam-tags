@@ -1,16 +1,16 @@
-//! Draws the Halo CE effect world's particles, particle systems, contrails,
-//! and widgets in the same transparent queue as the level and its objects.
+//! Draws the Halo CE effect world's particles, particle systems and contrails
+//! in the same transparent queue as the level and its objects. What objects
+//! wear is the
+//! [`WidgetFeed`](crate::objects::antennas::WidgetFeed)'s.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use blam_shade::interface::TextureKind;
-use blam_sim::bitmaps::bitmap_group_halo1::Anchor;
 use blam_sim::effects::classic_effects::{BigSprites, CeSprite, CeSpriteLook, settle_groups};
 use blam_sim::effects::contrails_common::ContrailBlend;
-use blam_sim::effects::trail_world::TrailDefinition;
+use blam_sim::effects::trail_world::{TrailDefinition, TrailQuad};
 use blam_sim::render::render_fog_halo1::{FogVertexConstants, vertex_fog_survival};
-use blam_sim::render::render_view::View;
 use blam_sim::render_methods::render_method_forms::BitmapUse;
 use blam_tags::bitmap::BitmapHeader;
 use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
@@ -23,7 +23,7 @@ use crate::render::render_frame_slots::Halo1Slot;
 use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList};
 use crate::render::render_instance::{DrawableTags, Instance, PartChoice, PickId};
 use crate::render::render_layer_filter::Layer;
-use crate::render::render_quad_batches::{QuadKey, QuadLook, QuadProgram, QuadSource, QuadsNow, quad_indices, quad_mesh};
+use crate::render::render_quad_batches::{QuadKey, QuadLook, QuadProgram, QuadShaders, quad_indices, quad_mesh};
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_sort::SortKey;
 use crate::render::render_transparents_halo1::ce_effect_stage;
@@ -38,6 +38,7 @@ pub struct CeEffects {
 
 struct Pictures<'a, 'load> {
     cx: &'a LoadCx<'load>,
+    shaders: QuadShaders<'a>,
     quads: QuadProgram,
     slots: Vec<(QuadKey, u32)>,
 }
@@ -73,11 +74,10 @@ impl Pictures<'_, '_> {
         });
         let second = map.as_ref().map(|(map, _)| map.anchor);
         let state = QuadLook::Halo1 {
-            blend: look.blend, nonlinear_tint: look.nonlinear_tint, second,
-            fades: look.fades, writes_depth: second == Some(Anchor::Zsprite),
+            blend: look.blend, nonlinear_tint: look.nonlinear_tint, second, fades: look.fades,
         };
         images.into_iter().map(|image| {
-            let source = QuadSource { look: state, image: image?, second: map.as_ref().map(|(_, image)| image.clone()) };
+            let source = self.shaders.source(state, image?, map.as_ref().map(|(_, image)| image.clone()))?;
             let key = match &map {
                 Some((map, _)) => self.quads.key_with_second_map(sink, &source, map),
                 None => self.quads.key(sink, &source),
@@ -86,15 +86,14 @@ impl Pictures<'_, '_> {
         }).collect()
     }
 
+    /// A contrail's shader is a sprite's: `rasterizer_transparent_geometry_group_draw`
+    /// (CE Sapien `0x753E10`) picks both stages by its blend, tint and second map.
     fn trail(&mut self, sink: &mut SceneSink, trail: &TrailDefinition) -> Vec<Option<u32>> {
         let TrailDefinition::Classic(trail) = trail else { return Vec::new() };
-        let ContrailBlend::Halo1 { blend, nonlinear_tint } = trail.blend else { return Vec::new() };
-        let Some(images) = trail.bitmap.as_ref().and_then(|bitmap| self.images(bitmap, SamplerState::wrap())) else { return Vec::new() };
-        let look = QuadLook::Halo1 { blend, nonlinear_tint, second: None, fades: trail.fade_mode, writes_depth: false };
-        images.into_iter().map(|image| {
-            let key = self.quads.key(sink, &QuadSource { look, image: image?, second: None });
-            self.instance(sink, key)
-        }).collect()
+        match &trail.blend {
+            ContrailBlend::Halo1(look) if !look.bitmap.is_none() => self.sprite(sink, look),
+            ContrailBlend::Halo1(_) | ContrailBlend::Halo2 { .. } => Vec::new(),
+        }
     }
 
     fn instance(&mut self, sink: &mut SceneSink, key: QuadKey) -> Option<u32> {
@@ -116,19 +115,13 @@ fn quad_instance(sink: &mut SceneSink, quads: &QuadProgram, key: QuadKey) -> Opt
     }))
 }
 
-/// Draws the corners that the effect stage of a draw holds.
-fn stage_quads() -> QuadProgram {
-    QuadProgram::reading_corners(Arc::new(|draw, _| {
-        draw.effect.map(|effect| QuadsNow { quads: effect.storage.clone(), weight: 1.0 })
-    }))
-}
-
 impl CeEffects {
     pub fn load(cx: &LoadCx<'_>, sink: &mut SceneSink) -> Result<Option<Self>, LoadError> {
         let runnable = cx.effects.runnable();
         let mut pictures = Pictures {
             cx, slots: Vec::new(),
-            quads: stage_quads(),
+            shaders: QuadShaders::new(cx.materials()?),
+            quads: QuadProgram::reading_corners(),
         };
         let sprites = runnable.ce_looks.iter().map(|look| (DefinitionId::of(look), pictures.sprite(sink, look))).collect();
         let trails = runnable.trails.iter().map(|trail| (DefinitionId::of(trail), pictures.trail(sink, trail))).collect();
@@ -166,6 +159,20 @@ struct BatchQuad {
     radius: f32,
 }
 
+/// Where a line sorts from: the middle of its points, each counted once (CE
+/// Sapien `0x6746C0`), and not of its quads, which share the inner points.
+fn points_center(line: &[TrailQuad]) -> [f32; 3] {
+    let near = line.iter().flat_map(|quad| [quad.corners[0], quad.corners[2]]);
+    let tail = line.last().into_iter().flat_map(|quad| [quad.corners[1], quad.corners[3]]);
+    let mut sum = [0.0; 3];
+    for corner in near.chain(tail) {
+        for axis in 0..3 {
+            sum[axis] += corner[axis];
+        }
+    }
+    sum.map(|axis| axis / (2 * (line.len() + 1)) as f32)
+}
+
 impl Batches {
     fn push(&mut self, instance: u32, sort: SortKey, quad: &BatchQuad, fog: &FogVertexConstants, continues: bool) {
         let &BatchQuad { corners, colors, radius } = quad;
@@ -174,8 +181,8 @@ impl Batches {
         for ([x, y, z, u, v], mut color) in corners.into_iter().zip(colors) {
             let position = [x, y, z];
             color[3] *= vertex_fog_survival(fog, position);
-            // `vs_corner` reads a zsprite's radius where particles of later
-            // games have their black point.
+            // A zsprite's radius stands where particles of later games have
+            // their black point.
             self.vertices.push(CornerRecord { position, uv: [u, v], color, black_point: radius, fade: 1.0, ..CornerRecord::default() });
         }
         self.indices.extend(quad_indices(first..first + 1));
@@ -187,9 +194,9 @@ impl Batches {
         }
     }
 
-    fn finish(self, view: &View) -> EffectStage {
+    fn finish(self) -> EffectStage {
         let storage = StorageData::new(Arc::from(bytemuck::cast_slice(&self.vertices)));
-        EffectStage::new(self.draws, self.indices, storage, Default::default(), view)
+        EffectStage::new(self.draws, self.indices, storage, Default::default())
     }
 }
 
@@ -210,13 +217,18 @@ impl FrameFeature<Halo1Game> for CeEffects {
         let classic = &cx.sim.effects.classic;
         let mut widgets = Vec::<CeSprite>::new();
         classic.widget_quads(view, &mut widgets);
-        // The game builds the objects' glows before the particles.
+        let worn = |object| carried_shown(cx.input, cx.world.objects, object) && cx.visible.collected_carrier(cx.world.objects, object);
+        // The game builds the objects' glows before the particles: they count
+        // here, and the widget feed draws them.
         let mut big = BigSprites::default();
-        widgets.retain(|sprite| !sprite.first_person && seen(sprite.cluster, sprite.object) && (!classic.is_glow(sprite) || big.draws(view, sprite)));
+        for glow in widgets.iter().filter(|sprite| classic.is_glow(sprite) && worn(sprite.object)) {
+            big.draws(view, glow);
+        }
         settle_groups(view, &mut sprites, &mut big);
-        sprites.append(&mut widgets);
         for sprite in &sprites {
             let Some(instance) = self.sprites.get(&DefinitionId::of(&sprite.look)).and_then(|pages| pages.get(usize::from(sprite.image))).copied().flatten() else { continue };
+            #[cfg(test)]
+            crate::harness::drawn_parts::note(crate::harness::drawn_parts::DrawnKind::Sprite, sprite.key);
             let sort = MaterialSort { offset: sprite.look.sort.offset(), ..MaterialSort::default() };
             let sort = SortKey::new(view, &sort, 0, sprite.center);
             let radius = sprite.shader.map_or(0.0, |shader| shader.radius);
@@ -225,7 +237,9 @@ impl FrameFeature<Halo1Game> for CeEffects {
             previous = Some(sprite);
         }
         let mut ribbons = Vec::new();
-        for part in cx.sim.effects.trails.parts().filter(|part| seen(part.cluster(), part.now.object)) {
+        // Every contrail draws, wherever its points are: the game's loop
+        // (0x6745E0) asks for no cluster and no frustum.
+        for part in cx.sim.effects.trails.parts().filter(|part| carried_shown(cx.input, cx.world.objects, part.now.object)) {
             let TrailDefinition::Classic(definition) = &**part.definition else { continue };
             let Some(pages) = self.trails.get(&DefinitionId::of(part.definition)) else { continue };
             ribbons.clear();
@@ -233,24 +247,21 @@ impl FrameFeature<Halo1Game> for CeEffects {
             if ribbons.is_empty() {
                 continue;
             }
-            let mut center = [0.0; 3];
-            for corner in ribbons.iter().flat_map(|quad| &quad.corners) {
-                for axis in 0..3 {
-                    center[axis] += corner[axis];
-                }
-            }
-            let center = center.map(|axis| axis / (4 * ribbons.len()) as f32);
             let sort = MaterialSort { offset: definition.sort.offset(), ..MaterialSort::default() };
-            let sort = SortKey::new(view, &sort, 0, center);
-            for (at, ribbon) in ribbons.iter().enumerate() {
-                if let Some(instance) = pages.get(usize::from(ribbon.image[0])).copied().flatten() {
-                    let quad = BatchQuad { corners: ribbon.corners, colors: ribbon.colors, radius: 0.0 };
-                    batches.push(instance, sort, &quad, &fog, at > 0);
+            for line in TrailQuad::lines(&ribbons) {
+                let sort = SortKey::new(view, &sort, 0, points_center(line));
+                for (at, ribbon) in line.iter().enumerate() {
+                    if let Some(instance) = pages.get(usize::from(ribbon.image[0])).copied().flatten() {
+                        #[cfg(test)]
+                        crate::harness::drawn_parts::note(crate::harness::drawn_parts::DrawnKind::Trail, part.key);
+                        let quad = BatchQuad { corners: ribbon.corners, colors: ribbon.colors, radius: 0.0 };
+                        batches.push(instance, sort, &quad, &fog, at > 0);
+                    }
                 }
             }
         }
         if !batches.draws.is_empty() {
-            out.push(Halo1Slot::Transparents, ce_effect_stage(Arc::new(batches.finish(view))));
+            out.push(Halo1Slot::Transparents, ce_effect_stage(Arc::new(batches.finish())));
         }
     }
 
@@ -261,14 +272,16 @@ impl FrameFeature<Halo1Game> for CeEffects {
         for &slot in &self.warm_slots {
             batches.push(slot, sort, &BatchQuad::default(), &fog, false);
         }
-        out.push(Halo1Slot::Transparents, ce_effect_stage(Arc::new(batches.finish(&cx.input.view))));
+        out.push(Halo1Slot::Transparents, ce_effect_stage(Arc::new(batches.finish())));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blam_sim::bitmaps::bitmap_group_halo1::Anchor;
     use blam_sim::render::render_fog_halo1::Halo1ViewFog;
+    use blam_sim::render::render_view::View;
 
     #[test]
     fn different_effect_groups_keep_separate_draw_ranges() {
@@ -283,11 +296,48 @@ mod tests {
         assert_eq!(batches.indices[12..], [8, 9, 10, 10, 9, 11]);
     }
 
+    /// Two markers' lines of 3 points and of 2 are two groups, and the first
+    /// sorts from the middle of its points, not of its quads.
+    #[test]
+    fn a_contrail_sorts_line_by_line_from_its_points() {
+        let quad = |from: f32, to: f32| TrailQuad {
+            corners: [[from, 0.0, 1.0, 0.0, 0.0], [to, 0.0, 1.0, 0.0, 0.0], [from, 0.0, -1.0, 0.0, 1.0], [to, 0.0, -1.0, 0.0, 1.0]],
+            colors: [[1.0; 4]; 4],
+            image: [0; 2],
+        };
+        let ribbons = [quad(0.0, 1.0), quad(1.0, 5.0), quad(9.0, 11.0)];
+        let lines: Vec<_> = TrailQuad::lines(&ribbons).collect();
+        assert_eq!(lines.iter().map(|line| line.len()).collect::<Vec<_>>(), [2, 1]);
+        assert_eq!(points_center(lines[0]), [2.0, 0.0, 0.0], "0, 1 and 5; the quads' middle is 1.75");
+        assert_eq!(points_center(lines[1]), [10.0, 0.0, 0.0]);
+    }
+
+    /// With `BLAM_TEST_HCEEK`: the needler's contrail (`add`) and the sniper
+    /// rifle's (`alpha blend`) draw with the kit's `effect` shaders.
+    #[test]
+    fn kit_contrails_draw_through_the_kits_effect_shader() {
+        use crate::gpu_particle::particle_emitter_gpu_halo4::tests::Bench;
+        use crate::cache::texture_table::TextureTable;
+        use blam_sim::render::render_blend_halo1::FramebufferBlend;
+        use blam_tags::game::GameId;
+        let Some(bench) = Bench::of(GameId::HaloCe) else { return };
+        for (path, blend) in [(r"weapons\needler\needler", FramebufferBlend::Add), (r"weapons\sniper rifle\sniper", FramebufferBlend::AlphaBlend)] {
+            let trail = bench.tags.runtime::<TrailDefinition>((b"cont", path), &()).unwrap_or_else(|error| panic!("{path}: {error}"));
+            let TrailDefinition::Classic(trail) = &*trail else { panic!("{path}: a classic contrail") };
+            let ContrailBlend::Halo1(look) = &trail.blend else { panic!("{path}: Halo CE's shader") };
+            assert_eq!((look.blend, look.nonlinear_tint, look.secondary.is_none()), (blend, false, true), "{path}");
+            let state = QuadLook::Halo1 { blend, nonlinear_tint: false, second: None, fades: look.fades };
+            let image = TextureTable::constant(TextureKind::D2, [255; 4], SamplerState::wrap());
+            let drawn = bench.with(|build| QuadShaders::new(build).source(state, image, None).is_some());
+            assert!(drawn, "{path}: the kit's effect shader");
+        }
+    }
+
     /// A white sprite half a unit behind a wall, whose second map is a green
     /// `zsprite` with a radius of 3, draws in front of the wall
     /// (`eff_common.h`: the pixel stands radius times green nearer; the radius
     /// is set at CE Sapien 0x754CE3). Without the map, the green or the
-    /// radius the wall hides it.
+    /// radius the wall hides it. The shaders are the kit's.
     #[test]
     fn a_fed_zsprite_stands_nearer_by_its_radius() {
         use crate::cache::texture_table::TextureTable;
@@ -295,6 +345,7 @@ mod tests {
         use crate::harness::shot::shoot;
         use crate::render::render_frame_ids::StageId;
         use crate::render::render_stages::{ClearValues, FrameDesc, StageDesc, TargetRef, TargetSet};
+        use crate::gpu_particle::particle_emitter_gpu_halo4::tests::Bench;
         use crate::render::render_world::RenderWorld;
         use blam_sim::camera::camera_rules::CameraRules;
         use blam_sim::camera::flying_camera::FlyingCamera;
@@ -309,6 +360,7 @@ mod tests {
         if gpu_for("a_fed_zsprite_stands_nearer_by_its_radius").is_none() {
             return;
         }
+        let Some(bench) = Bench::of(GameId::HaloCe) else { return };
         let camera = FlyingCamera { position: RealPoint3d { x: 0.0, y: 0.0, z: 0.0 }, ..FlyingCamera::default() };
         let view = camera.view(&CameraRules::HALO1, SIZE);
         let axes = view_frame_of(&view);
@@ -321,11 +373,11 @@ mod tests {
         let drawn = |second: Option<Anchor>, green: u8, radius: f32| {
             let flat = |rgba| TextureTable::constant(TextureKind::D2, rgba, SamplerState::LINEAR_CLAMP);
             let look = QuadLook::Halo1 {
-                blend: FramebufferBlend::AlphaBlend, nonlinear_tint: false, second,
-                fades: FadeMode::None, writes_depth: second == Some(Anchor::Zsprite),
+                blend: FramebufferBlend::AlphaBlend, nonlinear_tint: false, second, fades: FadeMode::None,
             };
-            let source = QuadSource { look, image: flat([255; 4]), second: second.map(|_| flat([255, green, 255, 255])) };
-            let (mut sink, mut quads) = (SceneSink::default(), stage_quads());
+            let source = bench.with(|build| QuadShaders::new(build).source(look, flat([255; 4]), second.map(|_| flat([255, green, 255, 255]))));
+            let source = source.unwrap_or_else(|| panic!("the kit has the shader: {:?}", bench.tags.report().notes()));
+            let (mut sink, mut quads) = (SceneSink::default(), QuadProgram::reading_corners());
             let key = quads.key(&mut sink, &source);
             let slot = quad_instance(&mut sink, &quads, key).expect("the key was just made");
             let world = RenderWorld::of_scene(GameId::HaloCe, sink.scene);
@@ -340,7 +392,7 @@ mod tests {
                 clear: Some(ClearValues { color: Some([0.0, 0.0, 0.0, 1.0]), depth: Some(wall), stencil: Some(0) }),
                 ..StageDesc::clear(StageId::Clear)
             };
-            let frame = FrameDesc { stages: vec![clear, ce_effect_stage(Arc::new(batches.finish(&view)))], ..FrameDesc::default() };
+            let frame = FrameDesc { stages: vec![clear, ce_effect_stage(Arc::new(batches.finish()))], ..FrameDesc::default() };
             let shot = shoot(&world, &frame, &view, SIZE);
             assert!(shot.stats.errors.is_empty(), "{:?}", shot.stats.errors);
             shot.ldr.as_chunks::<4>().0.iter().filter(|pixel| pixel[0] > 128).count()

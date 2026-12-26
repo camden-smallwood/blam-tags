@@ -16,6 +16,7 @@ use crate::game::world_clock::Discontinuity;
 use crate::objects::object_attachments::Carried;
 use crate::objects::object_functions::names::FunctionsAt;
 use crate::objects::object_placement::ObjectIndex;
+use crate::objects::object_states::ObjectStates;
 use crate::physics::point_physics::{PhysicsConstants, PointPhysicsDefinition};
 use crate::render::render_view::{View, ViewFrame, view_frame_of};
 use crate::structures::structure_bsp_constants::ClusterReference;
@@ -40,6 +41,9 @@ pub struct AntennaDefinition {
     pub fade_pixels: f32,
     pub shader: Option<Arc<SpriteShader>>,
     classic: bool,
+    /// Its links move on their own (Halo CE; Halo 2 from two vertices on,
+    /// 0xA66C90), and sleep while nobody draws them.
+    chained: bool,
     total_length: f32,
     constants: &'static PhysicsConstants,
 }
@@ -86,7 +90,8 @@ impl RuntimeTag for AntennaDefinition {
             ending_bend: real("ending bend"),
         });
         let physics = root.reference("physics").and_then(|physics| cx.noted(cx.runtime::<PointPhysicsDefinition>(physics, &())));
-        let spring = (classic || has_curve).then(|| AntennaSpring {
+        let chained = classic || game == GameId::Halo2 && listed.len() > 1;
+        let spring = (chained || has_curve).then(|| AntennaSpring {
             strength: real("spring strength coefficient"),
             length: curve.map_or(total, |curve| curve.total_length),
             physics,
@@ -128,7 +133,7 @@ impl RuntimeTag for AntennaDefinition {
         Ok(Self {
             tag: own_reference(cx),
             marker: root.read_string_id("attachment marker name").or_else(|| root.read_string("attachment marker name")).unwrap_or_default(),
-            bitmap, vertices, curve, spring, fade_pixels, shader: None, classic,
+            bitmap, vertices, curve, spring, fade_pixels, shader: None, classic, chained,
             constants: PhysicsConstants::of(game), total_length: total,
         })
     }
@@ -148,15 +153,20 @@ impl RuntimeTag for AntennaDefinition {
         shader && self.tag == old.tag && self.marker == old.marker && self.bitmap == old.bitmap
             && self.vertices == old.vertices && self.curve == old.curve && self.spring == old.spring
             && self.fade_pixels == old.fade_pixels && self.classic == old.classic
+            && self.chained == old.chained
             && self.total_length == old.total_length && self.constants == old.constants
     }
 }
 
-/// Halo CE's last draw resets this counter (antenna 0x734C50, flag 0x732A00).
+/// The last draw resets this counter (Halo CE antenna 0x734C50, flag 0x732A00;
+/// Halo 2 antenna 0xA66EE0, 0xA67F00).
 #[derive(Debug, Default)]
 pub(crate) struct ClassicSleep(u8);
 
 impl ClassicSleep {
+    /// Never drawn: the first draw settles it.
+    pub(crate) const UNDRAWN: Self = Self(6);
+
     pub(crate) fn wake(&mut self, visible: bool) -> bool {
         let settle = visible && self.0 > 5;
         if visible {
@@ -175,8 +185,14 @@ impl ClassicSleep {
     }
 }
 
-pub(crate) fn in_view(frustums: &[Vec<Plane>], bounds: &BoundingSphere) -> bool {
-    frustums.iter().any(|planes| sphere_test(planes, bounds) != SphereTest::Outside)
+/// Whether a view draws what `object` hangs on, and with it the widget: the
+/// root's sphere decides, not where the widget is (Halo CE 0x66FAC0 and
+/// 0x5E72C0, Halo 2 0x8210B0). Its clusters are not asked for here, so a widget
+/// behind a wall stays awake. With no view there is nothing to sleep for.
+pub(crate) fn carrier_in_view(frustums: &[Vec<Plane>], states: &ObjectStates, object: ObjectIndex) -> bool {
+    let root = states.objects().get(object).map_or(object, |placed| placed.root);
+    let bounds = &states.row(root).sphere;
+    frustums.is_empty() || frustums.iter().any(|planes| sphere_test(planes, bounds) != SphereTest::Outside)
 }
 
 /// Owned placement snapshot for view-independent simulation.
@@ -250,6 +266,8 @@ struct AntennaRun {
 }
 
 impl AntennaWorld {
+    /// Halo CE and Halo 2 have room for 24 (0x7348D0) and 12 (0xA67660) and
+    /// make no more. Not followed: Death Island's vehicles have 44.
     pub(crate) fn new(antennas: Vec<Carried<AntennaDefinition>>) -> Self {
         let mut world = Self::default();
         world.replace(&[], antennas);
@@ -262,7 +280,7 @@ impl AntennaWorld {
             let key = PartKey { run: antenna.at.object.0, slot: self.next };
             self.next += 1;
             self.runs.insert(key, AntennaRun {
-                posed: PosedWidget::new(antenna), chain: Default::default(), tip: None, sleep: Default::default(), points: Vec::new(),
+                posed: PosedWidget::new(antenna), chain: Default::default(), tip: None, sleep: ClassicSleep::UNDRAWN, points: Vec::new(),
             });
         }
     }
@@ -280,21 +298,21 @@ impl AntennaWorld {
             if matches!(step.discontinuity, Some(Discontinuity::Start | Discontinuity::Seek)) {
                 run.chain = Default::default();
                 run.tip = None;
-                run.sleep = Default::default();
+                run.sleep = ClassicSleep::UNDRAWN;
             }
-            if def.classic {
+            if def.chained {
+                if run.chain.is_empty() {
+                    run.chain.reset(origin, forward, &def.vertices);
+                }
                 let planes = frustums.get_or_insert_with(|| cx.moment.eyes.iter().map(View::frustum).collect::<Vec<_>>());
-                let visible = run.posed.shown && in_view(planes, &run.posed.bounds);
-                if step.ticks() > 0 && run.sleep.tick() && !run.chain.is_empty() {
+                let visible = run.posed.shown && carrier_in_view(planes, cx.states, run.posed.carried.at.object);
+                if step.ticks() > 0 && run.sleep.tick() {
                     let dt = step.seconds().min(1.0 / 15.0) as f32;
                     run.chain.step(def, origin, forward, cx.around, cx.moment.time, dt);
                 }
-                let wake = run.sleep.wake(visible);
-                if visible && (wake || run.chain.is_empty()) {
-                    if run.chain.is_empty() {
-                        run.chain.reset(origin, forward, &def.vertices);
-                    }
-                    // 0x734C50 settles three times at 0.05 seconds before drawing.
+                if run.sleep.wake(visible) {
+                    // 0x734C50 and 0xA66EE0 settle three times at 0.05 seconds
+                    // before drawing.
                     for _ in 0..3 {
                         run.chain.step(def, origin, forward, cx.around, cx.moment.time, 0.05);
                     }
@@ -317,7 +335,7 @@ impl AntennaWorld {
     pub fn moves(&self) -> bool {
         self.runs.values().any(|run| {
             let definition = &run.posed.carried.definition;
-            run.posed.shown && definition.spring.is_some() && (!definition.classic || run.sleep.needs_step())
+            run.posed.shown && definition.spring.is_some() && (!definition.chained || run.sleep.needs_step())
         })
     }
 
@@ -334,7 +352,7 @@ impl AntennaWorld {
 
 impl AntennaRun {
     fn points(&self) -> &[[f32; 3]] {
-        if self.posed.carried.definition.classic { self.chain.points() } else { &self.points }
+        if self.posed.carried.definition.chained { self.chain.points() } else { &self.points }
     }
 }
 

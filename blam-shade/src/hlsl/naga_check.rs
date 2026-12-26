@@ -8,6 +8,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use super::emit::Stage;
 use super::wgpu_layout::GAP;
 use crate::interface::{BlockLifetime, UNIFORM_GROUP, WgpuInterface};
+use crate::stage::StageSource;
 
 fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
     panic
@@ -24,11 +25,29 @@ pub fn naga_check(source: &str, stage: Stage) -> Result<naga::Module, String> {
     let shader_stage = match stage {
         Stage::Vertex => naga::ShaderStage::Vertex,
         Stage::Pixel => naga::ShaderStage::Fragment,
+        Stage::Compute => naga::ShaderStage::Compute,
     };
-    let caught = catch_unwind(AssertUnwindSafe(|| -> Result<naga::Module, String> {
-        let module = naga::front::glsl::Frontend::default()
+    in_every_back_end(source, || {
+        naga::front::glsl::Frontend::default()
             .parse(&naga::front::glsl::Options::from(shader_stage), source)
-            .map_err(|errors| format!("parse: {}", errors.emit_to_string(source)))?;
+            .map_err(|errors| errors.emit_to_string(source))
+    })
+}
+
+/// [`naga_check`] of a stage in the language it has.
+pub fn naga_check_stage(source: &StageSource) -> Result<naga::Module, String> {
+    match source {
+        StageSource::Wgsl(text) => in_every_back_end(text, || naga::front::wgsl::parse_str(text).map_err(|error| error.emit_to_string(text))),
+        StageSource::Glsl { source, fragment } => naga_check(source, if *fragment { Stage::Pixel } else { Stage::Vertex }),
+        StageSource::Compute(source) => naga_check(source, Stage::Compute),
+    }
+}
+
+/// The module that `parse` makes of `source`, if it is valid and every writer
+/// takes it.
+fn in_every_back_end(source: &str, parse: impl FnOnce() -> Result<naga::Module, String>) -> Result<naga::Module, String> {
+    let caught = catch_unwind(AssertUnwindSafe(|| -> Result<naga::Module, String> {
+        let module = parse().map_err(|why| format!("parse: {why}"))?;
         let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
             .validate(&module)
             .map_err(|error| format!("validate: {}", error.emit_to_string(source)))?;
@@ -84,7 +103,8 @@ pub fn naga_block_offsets(module: &naga::Module) -> Vec<(String, u32)> {
 /// declares has to be bound as that of its lifetime and be no longer than the
 /// pass's, and each of its members to stand at the offset naga gives it. The
 /// interface reports a converted member by its uniform's name, which the block
-/// declares as `hlsl_u_<name>`.
+/// declares as `hlsl_u_<name>`. naga's WGSL sets a `_` after a name that ends in
+/// a digit.
 pub fn block_disagreement(module: &naga::Module, interface: &WgpuInterface) -> Option<String> {
     for (place, members, span) in uniform_blocks(module) {
         let Some(lifetime) = BlockLifetime::ALL.into_iter().find(|lifetime| place == Some((UNIFORM_GROUP, lifetime.binding()))) else {
@@ -99,11 +119,13 @@ pub fn block_disagreement(module: &naga::Module, interface: &WgpuInterface) -> O
         for (name, offset) in named_members(members) {
             let uniform = name.strip_prefix("hlsl_u_").unwrap_or(name);
             // A struct or an array of structs reports its first leaf.
-            let first = block.members.iter().find(|member| {
+            let first = |uniform: &str| block.members.iter().find(|member| {
                 member.name == uniform
                     || member.name.strip_prefix(uniform).is_some_and(|rest| rest.starts_with('.') || rest.starts_with('['))
             });
-            match first {
+            // Halo CE's and Halo 2's passes name a register by its block too.
+            let registered = ["material_", "draw_"].into_iter().find_map(|block| uniform.strip_prefix(block));
+            match first(uniform).or_else(|| first(registered?)).or_else(|| first(uniform.strip_suffix('_')?)) {
                 Some(member) if member.offset == offset => {}
                 Some(member) => return Some(format!("{name}: naga puts it at {offset}, the interface at {}", member.offset)),
                 None => return Some(format!("{name} is not in the interface's {lifetime:?} block")),
@@ -247,6 +269,23 @@ fn stages_that_know_their_target_validate() {
     }
 }
 
+/// ODST's VISR: the stencil as numbers, and a bitmap laid over the screen.
+#[test]
+fn a_stencil_and_a_bitmap_over_the_screen_validate() {
+    let vertex = "void main_vs(float3 p : POSITION, out float4 o : SV_Position, out float2 t : TEXCOORD0) { o = float4(p, 1); t = p.xy; }\n";
+    let pixel = "texture2D<uint2> stencil : register(t1); Texture2D image; SamplerState s;\n\
+        float4 main_ps(float4 p : SV_Position, float2 uv : TEXCOORD0) : SV_Target {\n\
+            float2 size; stencil.GetDimensions(size.x, size.y);\n\
+            uint raw = stencil.Load(int3(uv * size, 0)).g;\n\
+            return image.Sample(s, uv) * (raw / 255.0f);\n\
+        }\n";
+    let options = TranslateOptions { constants: ConstantFamily::Halo3, screen: ScreenCoordinates::FlippedImage { image: "image" }, ..TranslateOptions::default() };
+    let vertex = translated(vertex, "main_vs", Stage::Vertex, &options).unwrap();
+    let pixel = translated(pixel, "main_ps", Stage::Pixel, &options).unwrap();
+    let linked = link(&vertex, Some(&pixel), None).unwrap();
+    validated(&linked.pixel.unwrap(), Stage::Pixel, &linked.interface);
+}
+
 #[test]
 fn unreferenced_helper_families_are_left_out() {
     let source = "
@@ -380,6 +419,23 @@ fn textures_and_samplers_are_bound_apart() {
     assert_eq!(done.interface.varyings[0].location, 0);
 }
 
+/// Only what is sampled counts toward the samplers: Halo 3's `static_per_pixel`
+/// loads its albedo and its normal, and the shipped shader binds no sampler for
+/// them (`_7_2_0_2_1_2_0_3_1_0`: 16 textures, 14 samplers).
+#[test]
+fn a_texture_that_is_only_loaded_binds_no_sampler() {
+    let vertex_source = "Texture2D<float4> wetness; float4 main_vs(float4 p : POSITION, out float2 uv : TEXCOORD0) : SV_Position { uv = p.xy + wetness.Load(int3(0, 0, 0)).xy; return p; }\n";
+    let vertex = plain(vertex_source, "main_vs", Stage::Vertex);
+    let source = "Texture2D albedo; Texture2D base; SamplerState s;\n\
+        float4 main_ps(float2 uv : TEXCOORD0) : SV_Target { return albedo.Load(int3(0, 0, 0)) + base.Sample(s, uv); }\n";
+    let pass = link(&vertex, Some(&plain(source, "main_ps", Stage::Pixel)), None).unwrap();
+    assert_eq!(pass.interface.textures.len(), 3);
+    let base = pass.interface.textures.iter().find(|texture| texture.name == "base").unwrap();
+    assert_eq!(pass.interface.samplers.iter().map(|sampler| sampler.slot).collect::<Vec<_>>(), [base.sampler_slot]);
+    validated(&pass.vertex, Stage::Vertex, &pass.interface);
+    validated(&pass.pixel.unwrap(), Stage::Pixel, &pass.interface);
+}
+
 /// A pass of more textures than a stage may bind samplers says so in its
 /// interface, and fits once its textures share them.
 #[test]
@@ -425,6 +481,190 @@ fn vertex_stages_bind_buffers_and_fixed_locations() {
     assert_eq!(interface_mismatch(&vertex, &pixel), None);
     let centroid = pixel.varyings.iter().find(|varying| varying.semantic == "TEXCOORD4").unwrap();
     assert_eq!((centroid.location, centroid.interpolation), (4, Interpolation::Centroid));
+}
+
+/// Compute and pixel stages store to a structured buffer by words: a whole
+/// element, a field, some components. What only reads it keeps it read only.
+#[test]
+fn a_compute_and_a_pixel_stage_store_to_a_buffer() {
+    let source = "#define THREADS 64\n\
+        struct drop { float3 place; uint seed; float2 age; };\n\
+        RWStructuredBuffer<drop> drops : register(u1); RWStructuredBuffer<float4> hits : register(u2); float delta;\n\
+        [numthreads(THREADS, 1, 1)] void main_cs(in uint index : SV_DispatchThreadID) {\n\
+            drop d = drops[index]; d.age.x += delta; drops[index] = d;\n\
+            drops[index].seed = index; drops[index].age.y *= 2; hits[index] = float4(d.place, hits[index].w);\n\
+        }\n\
+        float4 main_ps(float4 at : SV_Position) : SV_Target { hits[at.x * 2] = at; return at; }\n\
+        float4 main_vs(uint id : SV_VertexID) : SV_Position { return hits[id]; }\n";
+    let compute = checked(source, "main_cs", Stage::Compute);
+    let text = &compute.source;
+    assert!(text.contains("layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;"), "{text}");
+    assert!(text.contains("binding = 0) buffer hlsl_buffer_drops { uint drops[]; };"), "{text}");
+    assert!(text.contains("void hlsl_store_T_drop_drops_0_1_2_3_4_5(int i, T_drop v) {\n    int w = i * 6;\n"), "{text}");
+    assert!(text.contains("void hlsl_store_uint_drops_3(int i, uint v) {\n    int w = i * 6;\n    drops[w + 3] = v;\n}"), "{text}");
+    assert!(text.contains("drops[w + 5] = floatBitsToUint(v);"), "{text}");
+    assert_eq!(compute.interface.written, [0, 1]);
+
+    let pixel = checked(source, "main_ps", Stage::Pixel);
+    assert_eq!(pixel.interface.written, [0]);
+    let vertex = checked(source, "main_vs", Stage::Vertex);
+    assert!(vertex.source.contains("readonly buffer hlsl_buffer_hits"), "{}", vertex.source);
+    assert!(vertex.interface.written.is_empty());
+}
+
+/// The kits pack their particles' velocities as halves.
+#[test]
+fn a_compute_stage_packs_halves() {
+    let source = "RWStructuredBuffer<uint2> packed : register(u0); float4 v;\n\
+        uint pack(in float2 v) { return f32tof16(v.x) | (f32tof16(v.y) << 16); }\n\
+        [numthreads(8, 1, 1)] void main_cs(uint i : SV_DispatchThreadID) { packed[i] = uint2(pack(v.xy), pack(v.zw)); }\n";
+    let compute = checked(source, "main_cs", Stage::Compute);
+    assert!(compute.source.contains("uint hlsl_f32tof16(float v)"), "{}", compute.source);
+}
+
+/// Halo 4's light volumes and tracers hold what they evaluate in arrays named
+/// by a `typedef`, in a constant buffer and as what a function returns.
+#[test]
+fn a_named_array_is_a_uniform_and_a_result() {
+    let source = "struct property { float4 innards; };\n\
+        typedef property properties[3];\n\
+        typedef float4 colors[2];\n\
+        typedef float evaluated[3];\n\
+        cbuffer c { properties given; colors tints; };\n\
+        evaluated evaluate(float scale) {\n\
+            float values[3] = { 0, 0, 0, };\n\
+            for (int i = 0; i < 3; ++i) { property p = given[i]; values[i] = p.innards.x * scale; }\n\
+            return values;\n\
+        }\n\
+        evaluated early(float scale) { if (scale > 0) { return evaluate(scale); } }\n\
+        float4 main_ps(float2 uv : TEXCOORD0) : SV_Target {\n\
+            float values[3] = evaluate(uv.x); evaluated others = early(uv.y);\n\
+            return tints[1] * values[2] + others[0];\n\
+        }\n";
+    let done = checked(source, "main_ps", Stage::Pixel);
+    assert!(done.source.contains("float[3] f0_evaluate(in float l_scale) {"), "{}", done.source);
+    assert!(done.source.contains("float l_values[3] = f0_evaluate("), "{}", done.source);
+}
+
+/// HLSL's loop counter belongs to the block around the loop: Halo 4's
+/// `forge_block_compress` counts with it again. The last loop to declare the
+/// name has it.
+#[test]
+fn a_loop_counter_outlives_its_loop() {
+    let main = |body: &str| {
+        let source = format!("float4 main_ps(float2 uv : TEXCOORD0) : SV_Target {{ float s = 0; {body} return s; }}\n");
+        checked(&source, "main_ps", Stage::Pixel).source
+    };
+    let again = main("for (int i = 0; i < 4; ++i) { s += uv.x; } for (i = 0; i < 3; i++) { s += uv.y * i; }");
+    assert_eq!(again.matches("int l_i = 0;").count(), 1, "{again}");
+    assert!(again.contains("float l_s = 0.0;\nint l_i = 0;\n"), "beside the loop, not in it: {again}");
+    let last = main("for (int i = 0; i < 4; ++i) { s += i; } s += i; for (int i = 0; i < 9; ++i) { s += i; } s *= i;");
+    assert!(last.contains("(l_s + float(l_i))") && last.contains("(l_s * float(hlsl_t"), "{last}");
+    let own = main("for (int i = 0; i < 4; ++i) { s += i; } for (int i = 0; i < 3; ++i) { s += i; } { int i = 2; s += i; }");
+    assert_eq!(own.matches("{\nint l_i = 0;").count(), 2, "a loop keeps a counter nobody uses after it: {own}");
+}
+
+/// Halo 4's `cui_directional_blur`.
+#[test]
+fn a_constant_of_the_function_is_a_length() {
+    let source = "static const int count = 7;\n\
+        float4 main_ps(float2 uv : TEXCOORD0) : SV_Target {\n\
+            const static int count = 3; const int twice = count * 2;\n\
+            const float weights[count] = { 0.25, 0.5, 0.25 }; float sums[twice]; float s = 0;\n\
+            for (int i = 0; i < count; i++) { sums[i] = weights[i] * uv.x; s += sums[i]; }\n\
+            return s;\n\
+        }\n";
+    let done = checked(source, "main_ps", Stage::Pixel);
+    assert!(done.source.contains("float l_weights[3] = float[3]("), "{}", done.source);
+    assert!(done.source.contains("float l_sums[6];"), "{}", done.source);
+}
+
+/// Halo 4's `restore_color_depth`.
+#[test]
+fn an_array_of_targets_is_one_output_each() {
+    let source = "struct targets { float4 color[2] : SV_Target0; };\n\
+        targets main_ps(float4 uv : TEXCOORD0) { targets o; o.color[0] = uv; o.color[1] = uv.wzyx; return o; }\n";
+    let done = checked(source, "main_ps", Stage::Pixel);
+    for target in 0..2 {
+        assert!(done.source.contains(&format!("layout(location = {target}) out vec4 o_target{target};")), "{}", done.source);
+        assert!(done.source.contains(&format!("o_target{target} = hlsl_result.color[{target}];")), "{}", done.source);
+    }
+}
+
+/// Halo 4's `forge_block_compress` returns the words of its blocks.
+#[test]
+fn a_target_of_whole_numbers_keeps_their_bits() {
+    let source = "uint4 main_ps(float2 uv : TEXCOORD0) : SV_Target { uint2 half_block = asuint(uv); return uint4(half_block, 0, 1); }\n\
+        int2 two_ps(float2 uv : TEXCOORD0) : SV_Target1 { return int2(uv); }\n";
+    let done = checked(source, "main_ps", Stage::Pixel);
+    assert!(done.source.contains("layout(location = 0) out uvec4 o_target0;"), "{}", done.source);
+    assert!(done.source.contains("    o_target0 = hlsl_result;"), "{}", done.source);
+    let done = checked(source, "two_ps", Stage::Pixel);
+    assert!(done.source.contains("layout(location = 1) out ivec4 o_target1;"), "{}", done.source);
+    assert!(done.source.contains("    o_target1 = ivec4(hlsl_result, 0, 0);"), "{}", done.source);
+}
+
+/// Reach's particles: an element holds arrays and matrices, and a part of it is
+/// read by itself. The places are those the kit's compiled `particle_update`
+/// lists: no padding, a matrix column after column.
+#[test]
+fn a_part_of_a_large_element_is_read_by_itself() {
+    let source = "struct inner { float4 a; float4 b; }; struct one { float value; };\n\
+        struct item { float4 range; inner values; }; struct all_state { one inputs[3]; };\n\
+        struct system { bool tiled; float4x3 world; all_state state; item items[5]; float4 colors[2]; };\n\
+        StructuredBuffer<system> systems : register(t5); RWStructuredBuffer<float4> result : register(u0);\n\
+        static uint current; typedef void out_t; typedef float list_t[2];\n\
+        list_t both(int n) { float list[2] = { 0, 0, }; for (int i = 0; i < 2; ++i) { list[i] = systems[current].colors[i].y * n; } return list; }\n\
+        out_t run(uint n) {\n\
+            out_t unused; item it = systems[current].items[n + 1]; float list[2] = both(n);\n\
+            float3 moved = mul(float4(it.values.b.xyz, 1), systems[current].world);\n\
+            if (systems[current].tiled) { moved.x *= systems[current].state.inputs[n].value; }\n\
+            result[n] = float4(moved, list[1] + systems[current].colors[n].w);\n\
+        }\n\
+        [numthreads(64, 1, 1)] void main_cs(uint n : SV_DispatchThreadID) { current = n >> 4; run(n); }\n";
+    let done = checked(source, "main_cs", Stage::Compute);
+    let text = &done.source;
+    // 1 + 12 + 3 + 5 * 12 + 2 * 4 words.
+    assert!(text.contains("hlsl_load_at_T_item_systems((int(g_current)) * 84 + ("), "{text}");
+    assert!(text.contains(") * 12 + 16)"), "{text}");
+    assert!(text.contains("hlsl_load_at_bool_systems((int(g_current)) * 84 + 0)"), "{text}");
+    assert!(text.contains("hlsl_load_at_mat4x3_systems((int(g_current)) * 84 + 1)"), "{text}");
+    assert!(text.contains("    r[1] = uintBitsToFloat(uvec3(systems[w + 1], systems[w + 5], systems[w + 9]));"), "{text}");
+    assert!(text.contains(") * 1 + 13)") && text.contains(") * 4 + 76)"), "{text}");
+    assert!(text.contains("    r.values.b = uintBitsToFloat(uvec4(systems[w + 8], systems[w + 9], systems[w + 10], systems[w + 11]));"), "{text}");
+    assert!(!text.contains("hlsl_load_T_system_systems"), "no whole element: {text}");
+}
+
+/// Halo 4's `blendshape_generate`: what it reads of its output buffer it
+/// writes back.
+#[test]
+fn a_byte_address_buffer_is_written_by_words() {
+    let source = "float4 scale[4]; uint most;\n\
+        RWByteAddressBuffer result : register(u0); ByteAddressBuffer given : register(t16);\n\
+        [numthreads(64, 1, 1)] void main_cs(in uint index : SV_DispatchThreadID) {\n\
+            if (index < most) {\n\
+                uint offset = index * 16; float4 sum = asfloat(result.Load4(offset));\n\
+                for (float i = 0; i < scale[0].x && i < 16; ++i) { sum += asfloat(given.Load4(offset)) * scale[i / 4][i % 4]; }\n\
+                result.Store4(offset, uint4(asuint(sum.xy), asuint(sum.zw))); result.Store(0, index);\n\
+            }\n\
+        }\n";
+    let done = checked(source, "main_cs", Stage::Compute);
+    assert!(done.source.contains("readonly buffer hlsl_buffer_given") && !done.source.contains("readonly buffer hlsl_buffer_result"), "{}", done.source);
+    assert!(done.source.contains("void hlsl_store_bytes_uvec4_result(int at, uvec4 v) {\n    int w = at / 4;\n    result[w + 0] = v[0];"), "{}", done.source);
+    assert!(done.source.contains("hlsl_store_bytes_uint_result(0, "), "{}", done.source);
+    assert_eq!(done.interface.written.len(), 1, "{:?}", done.interface.buffers);
+}
+
+/// Reach's `chud_cortana_composite` shares a structure of Direct3D 9's
+/// semantics between its stages: `POSITION` is no varying.
+#[test]
+fn a_pixel_stage_takes_the_clip_position_by_its_old_name() {
+    let source = "struct corner { float4 at : POSITION; float2 uv : TEXCOORD0; };\n\
+        corner main_vs(float3 p : POSITION) { corner o; o.at = float4(p, 1); o.uv = p.xy; return o; }\n\
+        float4 main_ps(corner i) : COLOR { return float4(i.uv, i.at.xy); }\n";
+    let (vertex, pixel) = (checked(source, "main_vs", Stage::Vertex), checked(source, "main_ps", Stage::Pixel));
+    assert_eq!(interface_mismatch(&vertex.interface, &pixel.interface), None);
+    assert_eq!(pixel.interface.varyings.len(), 1, "{:?}", pixel.interface.varyings);
 }
 
 /// A function that can fall off its end returns zero; an `out` argument

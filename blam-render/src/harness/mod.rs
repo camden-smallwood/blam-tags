@@ -9,6 +9,8 @@
 
 pub mod capture_compare;
 pub mod device;
+#[cfg(test)]
+pub(crate) mod drawn_parts;
 pub mod gates;
 pub mod glslang;
 pub mod shot;

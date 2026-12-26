@@ -15,12 +15,13 @@
 //!   | 5 add | `decal.add` | ONE, INVSRCALPHA |
 //!   | 6 error | `decal.error` | none, no depth test |
 //!
-//! - **Vertex side** (global vertex shader 3, `decal.vertex_shader`): the
-//!   world position through the view, the decal UV in `TEXCOORD0`, the
-//!   decal's colour (c202, rgba; its alpha fades an effect's decal at the
-//!   end of its life, [`Halo2DecalLife`]) in `COLOR0`. Written here in WGSL
-//!   (the tag's HLSL reads the engine's constant bank, not reduced): the
-//!   outputs are the table's.
+//! - **Vertex side**: global vertex shader 3, `decal.vertex_shader` (bound in
+//!   `rasterizer_decals_begin`, M `0x92EE30`): the world position through the
+//!   view, the decal UV in `TEXCOORD0`, c202 in `COLOR0` and c203's w with the
+//!   UV's z in `COLOR1`. Each decal sets c202 to its color (its alpha fades an
+//!   effect's decal at the end of its life, [`Halo2DecalLife`]) and c203 to 0, so
+//!   `COLOR1` is 0, which the add layer's shader reads. The live decals of one
+//!   bitmap are one draw here, so their c202 comes with their corners.
 //! - **State**: the bitmap linear with mips, clamped; colour writes RGB only;
 //!   depth `LESSEQUAL` (reversed: `GreaterEqual`), no depth write, the depth
 //!   bias [`DECAL_DEPTH_BIAS`]; `cull
@@ -31,7 +32,6 @@
 //!   `h2 decals 1`, 2–6 in `h2 decals 2-6` (`render_scene` steps 6, 10, 12).
 
 use crate::rasterizer::rasterizer_vertex_definitions::position_texcoord_layout;
-use std::fmt::Write as _;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -44,8 +44,10 @@ use blam_sim::structures::structure_runtime_decals_halo2::{
 use blam_tags::render_geometry::{IndexRange, VertexRange};
 
 use crate::render::views::render_player_view_halo2::entries;
-use blam_shade::interface::{StorageBinding, TextureKind};
+use blam_shade::interface::TextureKind;
+use blam_shade::translate::blob_vertex_halo2::{BlobFeed, BlobVertexShader};
 use blam_sim::render_methods::render_method_forms::BitmapUse;
+use blam_sim::render_methods::shader_files::TagShaderFiles;
 use blam_sim::objects::object_placement::ObjectIndex;
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
 use blam_sim::visibility::visibility_collection::FadeRange;
@@ -62,9 +64,8 @@ use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_stages::{DrawOrder, DrawStage, PassFilter, Select, StageDesc, StageView, TargetRef, TargetSet};
 use crate::render::render_visibility::VisibleSet;
 use crate::render::render_world::SimWorld;
-use crate::render::screen_postprocess_halo2::{BlobRecipe, BlobVertex, H2BlobMaterial};
+use crate::render::screen_postprocess_halo2::{BlobRecipe, BlobVertex, H2BlobMaterial, kit_vertex};
 use crate::render::views::game_views::Halo2Game;
-use blam_shade::stage::ShaderStage;
 use crate::rasterizer::rasterizer_dynamic_buffer::BindingWriter;
 use crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout;
 use crate::render_methods::dx9_material::Dx9Rules;
@@ -77,12 +78,11 @@ use crate::rasterizer::rasterizer_states::PassState;
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use blam_tags::math::real_math::Aabb;
 use crate::render_methods::render_method_submit::MaterialTexture;
-use crate::render_methods::render_method_submit::{DrawContext, EntryFacts, EntryName, MaterialEntry, MaterialPasses, Pass, PassRef, Sharing, StorageData, VertexKind, next_revision};
+use crate::render_methods::render_method_submit::{DrawContext, EntryFacts, EntryName, MaterialEntry, MaterialPasses, PassRef, Sharing, StorageData, VertexKind, next_revision};
 use crate::render::render_mesh::MeshDesc;
 use crate::render::render_mesh::MeshPart;
 use crate::render::render_mesh::PartKind;
 use blam_shade::dxbc::{Library, Role};
-use blam_shade::interface::{Attribute, ValueType};
 
 /// Bytes of a decal vertex: position, then the decal UV.
 pub const DECAL_STRIDE: u32 = 20;
@@ -130,81 +130,23 @@ pub fn decal_state(layer: u8) -> PassState {
 /// decorator's shader adds (Halo 2 MCC Sapien 0xA70B40, 0xAA8BE0).
 pub const DECAL_DEPTH_BIAS: Dx9DepthBias = Dx9DepthBias { offset: -1e-4, slope_scale: 0.0 };
 
-/// The vertex stage for a pixel shader of `rows` `cb0` rows: its block is
-/// those rows, then the view-projection, the colour and `window`: when the
-/// decal is born and dies, and the clock.
-fn decal_vertex_stage(rows: u32) -> Arc<ShaderStage> {
-    let pad = if rows > 0 { format!("    pixel_rows: array<vec4<f32>, {rows}>,\n") } else { String::new() };
-    let mut outputs = String::new();
-    let mut writes = String::new();
-    for n in 1..8 {
-        let _ = writeln!(outputs, "    @location({}) tc{n}: vec4<f32>,", 3 + n);
-        let _ = writeln!(writes, "    out.tc{n} = vec4<f32>(0.0, 0.0, 0.0, 1.0);");
-    }
-    let source = format!(
-        r#"struct DecalBlock {{
-{pad}    view_projection: mat4x4<f32>,
-    color: vec4<f32>,
-    window: vec4<f32>,
-}}
-@group(3) @binding(3) var<uniform> decal: DecalBlock;
-
-struct VsIn {{
-    @location(0) position: vec3<f32>,
-    @location(2) uv: vec2<f32>,
-}}
-
-struct VsOut {{
-    @builtin(position) position: vec4<f32>,
-    @location(1) color0: vec4<f32>,
-    @location(2) color1: vec4<f32>,
-    @location(3) tc0: vec4<f32>,
-{outputs}}}
-
-@vertex
-fn vs_h2_decal(v: VsIn) -> VsOut {{
-    var out: VsOut;
-    var clip = decal.view_projection * vec4<f32>(v.position, 1.0);
-    clip.y = -clip.y;
-    // An effect's decal stands from window.x to window.y of the clock (window.z).
-    if (decal.window.z < decal.window.x || decal.window.z >= decal.window.y) {{
-        clip = vec4<f32>(0.0, 0.0, -2.0, 1.0);
-    }}
-    out.position = clip;
-    out.color0 = decal.color;
-    out.color1 = vec4<f32>(1.0);
-    out.tc0 = vec4<f32>(v.uv, 0.0, 1.0);
-{writes}    return out;
-}}
-"#
-    );
-    ShaderStage::wgsl("halo 2 decal vertex", source, "vs_h2_decal")
-}
+/// A placed decal: a mesh of [`position_texcoord_layout`].
+const PLACED_FEED: BlobFeed<'static> =
+    BlobFeed { attributes: &[("POSITION0", 0), ("TEXCOORD0", 2)], rows: 0, buffer: false, functions: "", code: "", inputs: &[], registers: &[] };
 
 const LIVE_CORNERS: u32 = 3 * 16384;
 
-fn live_vertex_stage(rows: u32) -> Arc<ShaderStage> {
-    let placed = decal_vertex_stage(rows);
-    let source = placed.source().text().replace(
-        "struct VsIn {\n    @location(0) position: vec3<f32>,\n    @location(2) uv: vec2<f32>,\n}",
-        "struct VsIn {\n    @location(0) unused: f32,\n    @builtin(vertex_index) slot: u32,\n}\n\
-         struct Corner { position: vec4<f32>, uv: vec4<f32>, color: vec4<f32> }\n\
-         @group(2) @binding(0) var<storage, read> corners: array<Corner>;",
-    ).replace(
-        "var clip = decal.view_projection * vec4<f32>(v.position, 1.0);",
-        "if (v.slot >= arrayLength(&corners)) {\n\
-             out.position = vec4<f32>(0.0, 0.0, -2.0 + v.unused * 0.0, 1.0);\n\
-             return out;\n\
-         }\n\
-         let corner = corners[v.slot];\n\
-         var clip = decal.view_projection * corner.position;",
-    ).replace("out.color0 = decal.color;", "out.color0 = corner.color;")
-        .replace("vec4<f32>(v.uv, 0.0, 1.0)", "corner.uv");
-    ShaderStage::wgsl("Halo 2 live decal vertex", source, "vs_h2_decal")
-}
-
-/// A decal that always stands.
-const ALWAYS: [f32; 2] = [-1.0e30, 1.0e30];
+/// Live decals: a corner is three rows of the buffer, its position, its UV and
+/// the color of its decal.
+const LIVE_FEED: BlobFeed<'static> = BlobFeed {
+    attributes: &[],
+    rows: 0,
+    buffer: true,
+    functions: "",
+    code: "    int at = int(gl_VertexIndex) * 3;\n",
+    inputs: &[("POSITION0", "uintBitsToFloat(feed_buffer[at])"), ("TEXCOORD0", "uintBitsToFloat(feed_buffer[at + 1])")],
+    registers: &[(202, "uintBitsToFloat(feed_buffer[at + 2])")],
+};
 
 /// `color` as a decal of `life` is drawn in it at `age`.
 fn color_at([r, g, b, a]: [f32; 4], life: Halo2DecalLife, age: f32) -> [f32; 4] {
@@ -212,20 +154,12 @@ fn color_at([r, g, b, a]: [f32; 4], life: Halo2DecalLife, age: f32) -> [f32; 4] 
 }
 
 fn decal_material(
-    library: &Library, layer: u8, bitmap: &MaterialTexture, color: [f32; 4], live: bool,
+    library: &Library, vertex: BlobVertex<'_>, layer: u8, bitmap: &MaterialTexture, color: [f32; 4],
 ) -> Result<Arc<H2BlobMaterial>, String> {
     let (role, scalar, entry) = decal_role(layer);
     H2BlobMaterial::new(library, role, BlobRecipe {
         entry,
-        vertex: BlobVertex::Own {
-            stage: if live { live_vertex_stage } else { decal_vertex_stage },
-            rows: 6,
-            layout: if live { placeholder_layout().id() } else { position_texcoord_layout().id() },
-            attributes: if live { vec![Attribute { semantic: "POSITION0".to_owned(), location: 0, ty: ValueType::Float }] } else { vec![
-                Attribute { semantic: "POSITION0".to_owned(), location: 0, ty: ValueType::Vec3 },
-                Attribute { semantic: "TEXCOORD0".to_owned(), location: 2, ty: ValueType::Vec2 },
-            ] },
-        },
+        vertex,
         state: decal_state(layer),
         blend_constant: None,
         texture: &|_| bitmap.clone(),
@@ -234,9 +168,8 @@ fn decal_material(
             if let Some(scalar) = scalar {
                 rows.constant(0, &[scalar]);
             }
-            let time = draw.frame.time;
-            rows.vertex(0, &draw.view.view_projection());
-            rows.vertex(4, &[color, [ALWAYS[0], ALWAYS[1], time, 0.0]]);
+            rows.view(draw.view);
+            rows.register(202, &[color, [0.0; 4]]);
         }),
     })
 }
@@ -268,11 +201,21 @@ impl Halo2DecalLayer {
             return Ok(None);
         }
         let Some(library) = H2BlobMaterial::library(cx) else { return Ok(None) };
+        let sources = TagShaderFiles::new(cx.tags);
+        let shader = |feed| kit_vertex(&*sources, "decal", feed);
+        let (placed_shader, live_shader) = match shader(&PLACED_FEED).and_then(|placed| Ok((placed, shader(&LIVE_FEED)?))) {
+            Ok(shaders) => shaders,
+            Err(why) => {
+                cx.note(format!("Halo 2's decals are left out: {why}"));
+                return Ok(None);
+            }
+        };
         let build = cx.materials()?;
         let mut vertices = Vec::new();
         let mut indices = Vec::new();
         let mut draws = Vec::new();
         let mut materials = std::collections::HashMap::new();
+        let layout = position_texcoord_layout().id();
         for decal in &assembly.decals {
             cx.cancel.check()?;
             let Some(bitmap) = decal.bitmap.as_ref() else { continue };
@@ -282,7 +225,7 @@ impl Halo2DecalLayer {
             let material = *materials.entry(material_key).or_insert_with(|| {
                 let texture = build.textures.get(cx.tags, &BitmapUse::Tag(key), decal.bitmap_index as u32, TextureKind::D2, DECAL_SAMPLER)?;
                 let [r, g, b] = decal.color;
-                match guarded_result(cx.tags, Some(&named), || decal_material(&library, decal.layer, &texture, [r, g, b, 1.0], false)) {
+                match guarded_result(cx.tags, Some(&named), || decal_material(&library, BlobVertex::Kit { shader: &placed_shader, layout }, decal.layer, &texture, [r, g, b, 1.0])) {
                     Ok(passes) => Some(sink.material(MaterialEntry { passes, origin: None, wants_scope_camera: false })),
                     Err(why) => {
                         cx.note(format!("{}: {why}", decal.definition.path));
@@ -315,7 +258,7 @@ impl Halo2DecalLayer {
             };
             (slot, decal_role(decal.layer).2, clusters)
         }).collect::<Vec<_>>();
-        let live = LiveLayer::build(cx, sink, level, &library)?;
+        let live = LiveLayer::build(cx, sink, level, &library, &live_shader)?;
         Ok((!draws.is_empty() || live.is_some()).then_some(Self { draws, live }))
     }
 }
@@ -393,7 +336,7 @@ struct LiveLayer {
 }
 
 impl LiveLayer {
-    fn build(cx: &LoadCx<'_>, sink: &mut SceneSink, level: &LoadedLevel, library: &Library) -> Result<Option<Self>, LoadError> {
+    fn build(cx: &LoadCx<'_>, sink: &mut SceneSink, level: &LoadedLevel, library: &Library, shader: &BlobVertexShader) -> Result<Option<Self>, LoadError> {
         let build = cx.materials()?;
         let mut definitions = HashMap::new();
         let mut warnings = Vec::new();
@@ -404,6 +347,7 @@ impl LiveLayer {
         let mut names: Vec<_> = definitions.keys().collect();
         names.sort_unstable();
         let mut slots = HashMap::new();
+        let layout = placeholder_layout().id();
         let vertices = VertexRange::from(vec![0u8; LIVE_CORNERS as usize * 4]);
         let indices = IndexRange::from((0..LIVE_CORNERS).collect::<Vec<_>>());
         let bounds = level.bsps.iter().fold(Aabb::EMPTY, |bounds, bsp| {
@@ -421,13 +365,10 @@ impl LiveLayer {
                     continue;
                 }
                 let Some(texture) = build.textures.get(cx.tags, &BitmapUse::Tag(bitmap_key.clone()), image as u32, TextureKind::D2, DECAL_SAMPLER) else { continue };
-                let made = guarded_material(cx.tags, Some(&bitmap_key), || decal_material(library, definition.layer, &texture, [1.0; 4], true).ok());
+                let made = guarded_material(cx.tags, Some(&bitmap_key), || decal_material(library, BlobVertex::Kit { shader, layout }, definition.layer, &texture, [1.0; 4]).ok());
                 let Some(inner) = made else { continue };
                 let entry = decal_role(definition.layer).2;
-                let (Some(original), cells) = (inner.pass(entry, VertexKind::World), Arc::new(Mutex::new(Vec::new()))) else { continue };
-                let mut interface = original.interface.as_deref().cloned().unwrap_or_default();
-                interface.buffers.push(StorageBinding { name: "corners".to_owned(), binding: 0 });
-                let pass = Arc::new(Pass { vertex: original.vertex.clone(), fragment: original.fragment.clone(), interface: Some(Arc::new(interface)), state: original.state.clone(), rows: original.rows, layout: original.layout });
+                let (Some(pass), cells) = (inner.pass(entry, VertexKind::World), Arc::new(Mutex::new(Vec::new()))) else { continue };
                 let material = LiveMaterial { revision: next_revision(), inner, pass, entry, cells: Arc::clone(&cells) };
                 let material = sink.material(MaterialEntry { passes: Arc::new(material), origin: None, wants_scope_camera: false });
                 let mesh = sink.mesh(MeshDesc::new(placeholder_layout(), vertices.clone(), indices.clone(), vec![MeshPart::new(0, LIVE_CORNERS, material)], bounds));
@@ -568,8 +509,6 @@ impl MaterialPasses for LiveMaterial {
 
 #[cfg(test)]
 mod tests {
-    use blam_shade::stage::StageSource;
-
     use super::*;
 
     /// A live decal made by a hidden object's effect leaves the view that
@@ -610,23 +549,32 @@ mod tests {
         }
     }
 
-    /// The vertex stage validates in naga with and without pixel rows, and
-    /// writes every input a translated pixel stage can read.
+    /// The kit's vertex shader takes a placed decal's mesh and a live one's
+    /// corners, and writes what the pixel shaders read. The live corners bring
+    /// their own c202.
     #[test]
-    fn the_decal_vertex_stage_validates() {
-        for rows in [0, 1] {
-            let stage = decal_vertex_stage(rows);
-            let StageSource::Wgsl(text) = stage.source() else { panic!("WGSL") };
-            assert!(text.contains("@location(10) tc7") && text.contains("out.color0 = decal.color;"));
-            assert!(text.contains("decal.window.z < decal.window.x"), "an effect decal's window");
-            let module = naga::front::wgsl::parse_str(text).unwrap();
-            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).unwrap();
+    fn the_kits_decal_shader_takes_both_meshes() {
+        use blam_shade::hlsl::emit::Stage;
+        use blam_shade::hlsl::naga_check::naga_check;
+
+        let Some(kit) = blam_sim::tag_files::test_kits::kit(blam_tags::game::GameId::Halo2) else { return };
+        let sources = TagShaderFiles::new(&kit.tags());
+        for (feed, live) in [(&PLACED_FEED, false), (&LIVE_FEED, true)] {
+            let shader = kit_vertex(&*sources, "decal", feed).unwrap_or_else(|why| panic!("{why}"));
+            for rows in [0, 1] {
+                let stage = shader.stage(rows);
+                let text = stage.source().text();
+                naga_check(text, Stage::Vertex).unwrap_or_else(|why| panic!("{why}\n{text}"));
+                for output in ["(location = 1) out vec4 v_COLOR0;", "(location = 2) out vec4 v_COLOR1;", "(location = 3) out vec4 v_TEXCOORD0;"] {
+                    assert!(text.contains(output), "{output}: {text}");
+                }
+            }
+            for register in [0, 1, 2, 3, 10, 203] {
+                assert!(shader.registers().contains(&register), "c{register}");
+            }
+            assert_eq!(shader.registers().contains(&202), !live);
+            assert_eq!(shader.reads_buffer(), live);
         }
-        let live = live_vertex_stage(1);
-        let StageSource::Wgsl(text) = live.source() else { panic!("WGSL") };
-        assert!(text.contains("out.color0 = corner.color;"));
-        let module = naga::front::wgsl::parse_str(text).unwrap();
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).unwrap();
     }
 
     /// An effect's decal fades by its color's alpha alone; a scenario's, which
@@ -637,7 +585,7 @@ mod tests {
         let life = Halo2DecalLife { lifetime: 8.0, decay: 4.0 };
         assert_eq!(color_at(color, life, 3.0), color);
         assert_eq!(color_at(color, life, 6.0), [0.5, 0.25, 1.0, 128.0 / 255.0]);
-        assert_eq!(color_at(color, Halo2DecalLife::default(), 1000.0 - ALWAYS[0]), color);
+        assert_eq!(color_at(color, Halo2DecalLife::default(), 1.0e30), color);
     }
 
     /// A decal's mesh keeps its triangles and UVs in the shared buffers.

@@ -30,9 +30,6 @@
 //!   cut and not rounded (Reach Sapien `0x140840710`, `0x140A54EA0`), goes to
 //!   both draws, and the imposter takes the other half of the stipple pattern.
 //!
-//! `disable decorator type instances` of the performance throttles is not known
-//! here; no group is left out for it.
-//!
 //! # Runs of one draw
 //!
 //! All imposters of a BSP share one vertex buffer with positions in the world,
@@ -135,6 +132,8 @@ pub struct ImposterRules {
     pub wetness: bool,
     /// The performance throttle's factor on the transition distances.
     pub lod_modifier: f32,
+    /// The group flags whose groups the performance throttle leaves out.
+    pub hidden_groups: u16,
 }
 
 /// What every imposter is tagged with: the bit its own stages select, and one
@@ -518,7 +517,7 @@ impl InstanceImposters {
     /// asks. `None`: the BSP cannot be asked that way.
     fn collected(&self, bsp: &BspImposters, region: &VisibilityRegion, view: &View, scale: f32) -> Option<Reach> {
         let query = bsp.query.as_ref()?;
-        let camera = CollectorView { camera: view.position, distance_scale: scale, flag_mask: 0 };
+        let camera = CollectorView { camera: view.position, distance_scale: scale, flag_mask: self.rules.hidden_groups };
         let CollectedInstances { instances, imposter_groups, errors } = query.ask(bsp.bsp, region, camera);
         if !errors.is_empty() {
             return None;
@@ -1130,7 +1129,7 @@ mod tests {
 
     fn rules(game: GameId) -> ImposterRules {
         let reach = game == GameId::HaloReach;
-        ImposterRules { game, per_piece: !reach, exposure_stops: reach, wetness: reach, lod_modifier: 1.0 }
+        ImposterRules { game, per_piece: !reach, exposure_stops: reach, wetness: reach, lod_modifier: 1.0, hidden_groups: 0 }
     }
 
     #[test]

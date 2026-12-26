@@ -57,7 +57,7 @@ pub(super) const STEPS: LoadSteps = LoadSteps {
         form(b"sky ", "", 0x5a6da0, "Halo1Sky: sky_postprocess"),
         form(b"fog ", "", 0x5a6df0, "FogDefinition: fog_postprocess_halo1"),
         // HUD.
-        no_effect(b"wphi", "static elements/multitex overlay/effectors", 0x5a8070, "zeros invalid bounds on overlay effectors, which the HUD preview does not read"),
+        form(b"wphi", "static elements/multitex overlay/effectors", 0x5a8070, "HudDefinition: out bounds of a tint or fade outside 0 to 1 become 0"),
         form(b"wphi", "", 0x5a7970, "HudDefinition: nonpositive scales become 1, elements without a picture are off"),
         form(b"grhi", "", 0x5a7d30, "HudDefinition: nonpositive scales become 1, elements without a picture are off"),
         form(b"unhi", "", 0x5a7e60, "HudDefinition: nonpositive scales become 1, elements without a picture are off"),

@@ -25,6 +25,9 @@ pub const TEXACCUM_TARGET: &str = "GLOBAL target texaccum";
 /// What the game copies the frame into, for what looks through a surface.
 pub const FRAME_COPY: &str = "GLOBAL active camo";
 
+/// The picture so far, which only a screen effect reads: it copies it first.
+pub const FRAMEBUFFER_TARGET: &str = "GLOBAL target framebuffer";
+
 pub const WATER_REFRACTION: &str = "GLOBAL water refraction";
 pub const WATER_REFLECTION: &str = "GLOBAL water reflection";
 

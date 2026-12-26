@@ -10,7 +10,7 @@
 //! | re-render | the structure, a `light` tag | what it lights is drawn again, by the throttle |
 //!
 //! A light is listed by the clusters it reaches, and a view takes those of the
-//! clusters it sees (`0x140470F10`), so a light behind a wall takes no place
+//! clusters it sees (`0x14078BDD0`, `0x140A539E0`), so a light behind a wall takes no place
 //! from one in sight. A cheap light is in no cluster: it has a list and a limit
 //! of its own. A `light` tag's light has its place or it has none; Reach fades
 //! none in or out.
@@ -43,8 +43,11 @@ use blam_sim::structures::structure_lighting_info_reach::{MaxLightKind, lights_a
 use blam_tags::math::real_math::{BoundingSphere, distance, dot};
 use blam_tags_definitions::runtime::TagReference;
 
-use super::attached::{LAMP_MAP_SIDE, LAMP_MAP_SIDE_HIGH, LightTags, carrier_shown, cheap_lights, lamps_cast, lamps_draw_again, light_stage, seen_in, shining};
-use super::programs::{Gels, LampShadow, LightRecord, light_material};
+use super::attached::{
+    LAMP_MAP_SIDE, LAMP_MAP_SIDE_HIGH, LightDraw, LightTags, carrier_shown, cheap_lights, depth_copy, lamps_cast, lamps_draw_again, light_stage, seen_in,
+    shining,
+};
+use super::programs::{Gels, LampShadow, LightLook, LightRecord, VolumeKind, shader_rows, volume_ways};
 use super::{VolumePool, world_throttles};
 use crate::cache::texture_table::TextureTable;
 use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
@@ -57,7 +60,7 @@ use crate::render::render_layer_filter::Layer;
 use crate::render::render_light_patterns::{LightImage, LightPattern, REACH_RERENDER_MAP_SIDE, RerenderLight, RerenderRules, rerender_stages, rerender_with_casters};
 use crate::render::render_lights::light_scale;
 use crate::render::render_lights_screen::{InlineLights, LightBounds, LightVolume, ScreenLight, light_bounds};
-use crate::render::render_mesh::PartKind;
+use crate::render::render_mesh::{MeshDesc, MeshPart, PartKind};
 use crate::render::render_receivers::{DrawAgain, ReceiverKinds, ReceiverQuery, draw_again};
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_stages::TargetDesc;
@@ -67,7 +70,8 @@ use crate::render::render_world::SimWorld;
 use crate::render::screen_picture_end::screen_sample;
 use crate::render::views::game_views::{ReachGame, ReachView, ReachViewState};
 use crate::render_methods::gen3_entries::DYNAMIC_LIGHT;
-use crate::render_methods::render_method_submit::MaterialTexture;
+use crate::render_methods::material_build::MaterialBuild;
+use crate::render_methods::render_method_submit::{MaterialEntry, MaterialId, MaterialTexture};
 
 /// Near plane of a re-render light's map.
 const REDRAW_NEAR: f32 = 0.05;
@@ -164,6 +168,16 @@ fn structure_lights(level: &LoadedLevel, gels: &mut GelTable<'_>) -> Vec<Option<
     made.collect()
 }
 
+/// Those of the structure's lights that are drawn over the picture.
+fn over_picture(structure: &[Option<StructureLight>]) -> impl Iterator<Item = &StructureLight> {
+    structure.iter().flatten().filter(|light| light.kind == MaxLightKind::ScreenSpace)
+}
+
+/// How many of them have a `volume` of this kind.
+fn preplaced(structure: &[Option<StructureLight>], volume: VolumeKind) -> usize {
+    over_picture(structure).filter(|light| VolumeKind::of(&light.screen) == volume).count()
+}
+
 // ---------------------------------------------------------------------------
 // The feature
 
@@ -184,10 +198,9 @@ pub struct ReachLights {
     known_gels: Vec<(TagReference, u32, bool)>,
     gels: Gels,
     caps: Caps,
-    spheres: VolumePool,
-    frusta: VolumePool,
-    /// `None`: no light of the world casts.
-    shadowed: Option<VolumePool>,
+    /// `None`: the kit has not the shaders, and that was said. The lights that
+    /// the materials themselves take stay.
+    volumes: Option<Volumes>,
     /// Side of the screen-space lamp map; `None` when no such lamp casts.
     lamp_map_side: Option<u32>,
     /// Whether the world can have re-render lights.
@@ -204,6 +217,58 @@ struct Caps {
     redrawn: usize,
     shadows: bool,
     high_shadow_quality: bool,
+}
+
+/// How many volumes a world's views can need at once.
+struct VolumeCounts {
+    balls: usize,
+    clipped: usize,
+    frusta: usize,
+    /// `None`: no light of the world casts.
+    shadowed: Option<u32>,
+}
+
+/// The volumes that views give out to their lights over the picture. The parts
+/// of their meshes are the ways to draw them ([`volume_ways`]).
+#[derive(Clone, Copy)]
+struct Volumes {
+    balls: VolumePool,
+    clipped: VolumePool,
+    frusta: VolumePool,
+    shadowed: Option<VolumePool>,
+}
+
+impl Volumes {
+    fn load(cx: &MaterialBuild<'_>, sink: &mut SceneSink, look: &LightLook, counts: &VolumeCounts) -> Result<Self, String> {
+        let round = volume_ways(cx, VolumeKind::Ball, false, look)?;
+        let clipped = volume_ways(cx, VolumeKind::Clipped, false, look)?;
+        let frusta = volume_ways(cx, VolumeKind::Frustum, false, look)?;
+        let shadowed = counts.shadowed.map(|count| Ok::<_, String>((volume_ways(cx, VolumeKind::Frustum, true, look)?, count))).transpose()?;
+        // Nothing is put into the world before every shader is there.
+        let mut pool = |mesh: MeshDesc, ways: Vec<MaterialEntry>, count: u32| {
+            let mesh = with_ways(sink, mesh, ways);
+            let mesh = sink.mesh(mesh);
+            VolumePool::new(sink, mesh, DrawableTags::LIGHT_VOLUME, Layer::Lights, count)
+        };
+        Ok(Self {
+            balls: pool(light_sphere_mesh(MaterialId(0)), round, counts.balls as u32 + SPARE_VOLUMES),
+            clipped: pool(cube_mesh(MaterialId(0)), clipped, counts.clipped as u32 + SPARE_VOLUMES),
+            // A Reach frustum can have a rectangular section and a gel that
+            // fills it. The cube's vertex shader places the corners exactly.
+            frusta: pool(cube_mesh(MaterialId(0)), frusta, counts.frusta as u32 + SPARE_VOLUMES),
+            shadowed: shadowed.map(|(ways, count)| pool(cube_mesh(MaterialId(0)), ways, count)),
+        })
+    }
+}
+
+/// `mesh`, which has one part, with a part for each of `ways`.
+fn with_ways(sink: &mut SceneSink, mut mesh: MeshDesc, ways: Vec<MaterialEntry>) -> MeshDesc {
+    let whole = mesh.parts.pop();
+    for way in ways {
+        let material = sink.material(way);
+        mesh.parts.extend(whole.clone().map(|part| MeshPart { material, ..part }));
+    }
+    mesh
 }
 
 impl ReachLights {
@@ -235,28 +300,27 @@ impl ReachLights {
             shadows: !throttles.set.flags.disable_dynamic_light_shadows,
             high_shadow_quality: cx.options.video.high_shadow_quality,
         };
-        let preplaced = |frustum: bool| structure.iter().flatten()
-            .filter(|light| light.kind == MaxLightKind::ScreenSpace && light.screen.frustum.is_some() == frustum).count();
         let draws_again = caps.redrawn > 0
             && (lamps_draw_again(cx) || structure.iter().flatten().any(|light| light.kind == MaxLightKind::Rerender));
         let casts = caps.screen > 0 && caps.shadows && lamps_cast(cx);
         let lamp_side = if caps.high_shadow_quality { LAMP_MAP_SIDE_HIGH } else { LAMP_MAP_SIDE };
         let GelTable { known, images, .. } = table;
         let gels: Gels = images.into();
-        let plain = sink.material(light_material(&gels, false).map_err(LoadError::Failed)?);
-        let sphere = sink.mesh(light_sphere_mesh(plain));
-        // A Reach frustum can have a rectangular section and a gel that fills
-        // it. The cube's vertex shader places the four corners exactly.
-        let frustum = sink.mesh(cube_mesh(plain));
-        let volumes = |sink: &mut SceneSink, mesh, count| VolumePool::new(sink, mesh, DrawableTags::LIGHT_VOLUME, Layer::Lights, count);
-        let spheres = volumes(sink, sphere, (preplaced(false) + MOST_CHEAP_LIGHTS + caps.screen) as u32 + SPARE_VOLUMES);
-        let frusta = volumes(sink, frustum, (preplaced(true) + caps.screen) as u32 + SPARE_VOLUMES);
-        let shadowed = if casts {
-            let material = sink.material(light_material(&gels, true).map_err(LoadError::Failed)?);
-            let frustum = sink.mesh(cube_mesh(material));
-            Some(volumes(sink, frustum, MOST_SHADOWED))
-        } else {
-            None
+        let counts = VolumeCounts {
+            balls: preplaced(&structure, VolumeKind::Ball) + MOST_CHEAP_LIGHTS + caps.screen,
+            clipped: preplaced(&structure, VolumeKind::Clipped) + caps.screen,
+            frusta: preplaced(&structure, VolumeKind::Frustum) + caps.screen,
+            shadowed: casts.then_some(MOST_SHADOWED),
+        };
+        let albedo_blend = cx.tags.noted(cx.tags.tag((b"rasg", r"globals\rasterizer_globals"))).map_or(0.0, |globals| globals.root().real_or("cheap albedo blend", 0.0));
+        let names_shaders = over_picture(&structure).any(|light| light.screen.shader.is_some());
+        let look = LightLook { gels: gels.clone(), albedo_blend, map_side: lamp_side, names_shaders };
+        let volumes = match Volumes::load(cx.materials()?, sink, &look, &counts) {
+            Ok(volumes) => Some(volumes),
+            Err(why) => {
+                cx.note(format!("the lights over the picture are left out: {why}"));
+                None
+            }
         };
         let listings = cx.level.map(|level| level.assembly.lights.lights.iter().map(|light| LightListing::of_level(&level.level, &light.search)).collect());
         let mut lights = Self {
@@ -270,9 +334,7 @@ impl ReachLights {
             known_gels: known,
             gels,
             caps,
-            spheres,
-            frusta,
-            shadowed,
+            volumes,
             lamp_map_side: casts.then_some(lamp_side),
             draws_again,
         };
@@ -331,9 +393,7 @@ impl ReachLights {
         let tag = self.tags.get(&light.tag).filter(|tag| tag.casts && lit.frustum && !light.policy.no_shadow)?;
         let strength = shadow_strength(away, tag.shadow_cutoff)?;
         let side = tag.details.as_ref().map_or(REACH_RERENDER_MAP_SIDE, |details| details.shadow_side(self.caps.high_shadow_quality));
-        // The camera stands at the tip, as far behind the light as makes the
-        // frustum as wide as the light is there.
-        Some(LampShadow { strength, side, tip: distance(lit.position, lit.origin) })
+        Some(LampShadow { strength, side })
     }
 
     /// The light as the shader over the picture takes it.
@@ -424,14 +484,34 @@ fn gel_rows(form: &ReachScreenLight) -> [[f32; 4]; 3] {
     [flat(across, tangent), flat(high, tangent * aspect), along]
 }
 
+/// What a view draws one light over the picture with.
+struct OverLight<'a> {
+    light: u32,
+    form: &'a ReachScreenLight,
+    fade: f32,
+    gel: Option<u32>,
+    shadow: Option<LampShadow>,
+    /// [`LightRecord::tip`].
+    tip: f32,
+    moves: bool,
+}
+
+impl<'a> OverLight<'a> {
+    /// Whole, with no gel and no shadow.
+    fn plain(light: u32, form: &'a ReachScreenLight, moves: bool) -> Self {
+        Self { light, form, fade: 1.0, gel: None, shadow: None, tip: 0.0, moves }
+    }
+}
+
 /// The lights over the picture while a view gathers them.
 struct OverPicture<'a> {
-    lights: &'a ReachLights,
+    volumes: Volumes,
     view: &'a View,
     screen: Vec<ScreenLight>,
     /// Holds what each volume is drawn with.
     records: InlineLights,
-    spheres: usize,
+    balls: usize,
+    clipped: usize,
     frusta: usize,
     shadowed: usize,
     /// [`light_scale`].
@@ -439,12 +519,13 @@ struct OverPicture<'a> {
 }
 
 impl OverPicture<'_> {
-    fn add(&mut self, light: u32, form: &ReachScreenLight, fade: f32, gel: Option<u32>, shadow: Option<LampShadow>, moves: bool) {
+    fn add(&mut self, over: &OverLight<'_>) {
+        let &OverLight { light, form, fade, gel, shadow, tip, moves } = over;
         let Some(bounds) = light_volume(form).and_then(|volume| light_bounds(self.view, &volume)) else { return };
-        let mut record = LightRecord { rows: form.rows(), gel, shadow, moves, scissor: bounds.scissor };
-        scaled(&mut record.rows[4], self.scale);
+        let mut record = LightRecord { rows: form.rows(), gel, shadow, tip, moves, scissor: bounds.scissor, shader: form.shader.as_ref().map(shader_rows) };
+        scaled(&mut record.rows[4], self.scale * fade);
         // A frustum too wide for a camera has no map (`0x140B99580`).
-        let with_map = self.lights.shadowed.filter(|_| record.camera().is_some()).and_then(|pool| pool.slot(self.shadowed));
+        let with_map = self.volumes.shadowed.filter(|_| record.camera().is_some()).and_then(|pool| pool.slot(self.shadowed));
         let instance = match with_map {
             Some(instance) => {
                 self.shadowed += 1;
@@ -452,7 +533,11 @@ impl OverPicture<'_> {
             }
             None => {
                 record.shadow = None;
-                let (pool, used) = if form.frustum.is_some() { (&self.lights.frusta, &mut self.frusta) } else { (&self.lights.spheres, &mut self.spheres) };
+                let (pool, used) = match record.volume() {
+                    VolumeKind::Ball => (self.volumes.balls, &mut self.balls),
+                    VolumeKind::Clipped => (self.volumes.clipped, &mut self.clipped),
+                    VolumeKind::Frustum => (self.volumes.frusta, &mut self.frusta),
+                };
                 let Some(instance) = pool.slot(*used) else { return };
                 *used += 1;
                 instance
@@ -514,19 +599,20 @@ impl FrameFeature<ReachGame> for ReachLights {
         }
         self.light_transparents(cx, &find, scale, &mut records);
 
-        let mut over = OverPicture { lights: self, view, screen: Vec::new(), records, spheres: 0, frusta: 0, shadowed: 0, scale };
-        if self.caps.screen > 0 {
+        let mut screen = Vec::new();
+        if let Some(volumes) = self.volumes.filter(|_| self.caps.screen > 0) {
+            let mut over = OverPicture { volumes, view, screen, records, balls: 0, clipped: 0, frusta: 0, shadowed: 0, scale };
             let markers = cx.visible.into_iter().flat_map(|visible| &visible.clusters).filter_map(|cluster| {
                 Some(self.structure_cheap.get(&cluster.bsp)?.shining(cluster.cluster, cx.time))
             }).flatten().take(MOST_CHEAP_LIGHTS);
             let mut places = MOST_CHEAP_LIGHTS;
             let first_marker = first + running.len() as u32;
             for (number, form) in markers.enumerate() {
-                over.add(first_marker + number as u32, &form, 1.0, None, None, false);
+                over.add(&OverLight::plain(first_marker + number as u32, &form, false));
                 places -= 1;
             }
             for (number, lit, fade) in cheap_lights(cx, &running, places) {
-                over.add(first + number, &ReachScreenLight::of_lit(lit, None), fade, None, None, true);
+                over.add(&OverLight { fade, ..OverLight::plain(first + number, &ReachScreenLight::of_lit(lit, None), true) });
             }
             // The structure's go before the cap and take none of its places.
             for &(number, light) in &listed {
@@ -534,7 +620,7 @@ impl FrameFeature<ReachGame> for ReachLights {
                     && light.kind == MaxLightKind::ScreenSpace
                     && let Some(fade) = structure_fade(light)
                 {
-                    over.add(number, &light.screen, fade, light.gel, None, false);
+                    over.add(&OverLight { fade, gel: light.gel, ..OverLight::plain(number, &light.screen, false) });
                 }
             }
             // One that the camera is too near to keeps its place, dark.
@@ -543,10 +629,14 @@ impl FrameFeature<ReachGame> for ReachLights {
                 let away = distance(lit.position, eye);
                 let Some(fade) = near_fade(away, lit.near_fading) else { continue };
                 let shadow = if cx.input.layers.shown(Layer::Shadows) { self.shadow_of(light, lit, away) } else { None };
-                over.add(number, &self.screen_form(light, lit), fade, self.gel_of(lit), shadow, true);
+                // The tip stands as far behind the light as makes the frustum
+                // as wide as the light is there.
+                let tip = if lit.frustum { distance(lit.position, lit.origin) } else { 0.0 };
+                let form = self.screen_form(light, lit);
+                over.add(&OverLight { fade, gel: self.gel_of(lit), shadow, tip, ..OverLight::plain(number, &form, true) });
             }
+            OverPicture { screen, records, .. } = over;
         }
-        let OverPicture { screen, mut records, .. } = over;
         records.by_slot.sort_unstable();
 
         let redrawn = if self.caps.redrawn > 0 { by_priority(Way::DrawnAgain, self.caps.redrawn, &|_| true) } else { Vec::new() };
@@ -558,6 +648,10 @@ impl FrameFeature<ReachGame> for ReachLights {
         if let Some(side) = self.lamp_map_side {
             out.push(TargetDesc::sized(TargetId::LightShadowMap, wgpu::TextureFormat::Depth32Float, [side; 2]));
         }
+        if self.volumes.is_some() {
+            // `programs::DEPTH_COPY`.
+            out.push(TargetDesc::full(TargetId::ShadowDepth, wgpu::TextureFormat::Depth32Float));
+        }
         if self.caps.shadows && self.caps.redrawn > 0 {
             out.push(TargetDesc::sized(TargetId::RerenderShadowMap, wgpu::TextureFormat::Depth32Float, [REACH_RERENDER_MAP_SIDE; 2]));
         }
@@ -568,22 +662,27 @@ impl FrameFeature<ReachGame> for ReachLights {
         // Reach redraws the lit receivers before it lights the resolved surfaces
         // (`0x140B96C10`).
         self.push_redrawn(cx, &lights.rerender, out);
-        let plain: Vec<ScreenLight> = lights.screen.iter().filter(|light| light.shadow.is_none()).cloned().collect();
-        if !plain.is_empty() {
-            out.push(ReachSlot::ScreenLights, light_stage(&cx.input.view, &plain, false));
-        }
+        let is_ball = |light: &ScreenLight| LightRecord::of(&lights.inline, light.instance).is_some_and(|record| record.volume() == VolumeKind::Ball);
+        let (balls, marked): (Vec<ScreenLight>, Vec<ScreenLight>) =
+            lights.screen.iter().filter(|light| light.shadow.is_none()).cloned().partition(is_ball);
+        let shadowed = lights.screen.iter().any(|light| light.shadow.is_some());
+        push_plain(&cx.input.view, &lights.inline, [&balls, &marked], shadowed, out);
     }
 
     fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<ReachGame>) {
         let [width, height] = cx.input.view.size;
         let bounds = LightBounds { scissor: [0, 0, width, height], covered: 1.0 };
         let light = |instance: u32, shadow: Option<u32>| ScreenLight { light: 0, instance, bounds, fade: 1.0, subtract: false, shadow };
-        let plain: Vec<_> = [self.spheres, self.frusta].into_iter().filter_map(|pool| pool.slot(0)).map(|slot| light(slot, None)).collect();
-        if !plain.is_empty() {
-            out.push(ReachSlot::ScreenLights, light_stage(&cx.input.view, &plain, false));
-        }
-        if let Some(instance) = self.shadowed.and_then(|pool| pool.slot(0)) {
-            out.push(ReachSlot::ShadowedLights, light_stage(&cx.input.view, &[light(instance, Some(0))], true));
+        if let Some(volumes) = self.volumes {
+            let view = &cx.input.view;
+            // Without a record a volume is drawn in all its ways.
+            let records = InlineLights::default();
+            let one_of = |pools: &[VolumePool]| -> Vec<ScreenLight> { pools.iter().filter_map(|pool| pool.slot(0)).map(|slot| light(slot, None)).collect() };
+            let shadowed = volumes.shadowed.and_then(|pool| pool.slot(0));
+            push_plain(view, &records, [&one_of(&[volumes.balls]), &one_of(&[volumes.clipped, volumes.frusta])], shadowed.is_some(), out);
+            if let Some(instance) = shadowed {
+                out.push(ReachSlot::ShadowedLights, light_stage(view, &records, &[light(instance, Some(0))], LightDraw::Shadowed));
+            }
         }
         // Any material may be lit by a light that draws again: any of the
         // kinds a light's receivers are taken from ([`Self::draw_again`]), and
@@ -709,11 +808,27 @@ impl ReachLights {
 
 impl LayerOutput for ReachLights {
     fn rebase(&mut self, at: SceneBase) {
-        self.spheres.rebase(at);
-        self.frusta.rebase(at);
-        if let Some(pool) = &mut self.shadowed {
+        let Some(volumes) = &mut self.volumes else { return };
+        volumes.balls.rebase(at);
+        volumes.clipped.rebase(at);
+        volumes.frusta.rebase(at);
+        if let Some(pool) = &mut volumes.shadowed {
             pool.rebase(at);
         }
+    }
+}
+
+/// The lights without a shadow: the balls, then those whose volumes are marked.
+/// The depth copy before these serves the `shadowed` lights too, which follow.
+fn push_plain(view: &View, records: &InlineLights, [balls, marked]: [&[ScreenLight]; 2], shadowed: bool, out: &mut StageList<ReachGame>) {
+    if !balls.is_empty() {
+        out.push(ReachSlot::ScreenLights, light_stage(view, records, balls, LightDraw::Whole));
+    }
+    if shadowed || !marked.is_empty() {
+        out.push(ReachSlot::ScreenLights, depth_copy());
+    }
+    if !marked.is_empty() {
+        out.push(ReachSlot::ScreenLights, light_stage(view, records, marked, LightDraw::Marked));
     }
 }
 
@@ -731,7 +846,11 @@ pub fn moving_light_spheres(view: &ReachView) -> impl Iterator<Item = BoundingSp
 
 #[cfg(test)]
 mod tests {
+    use blam_sim::render::render_lights_reach::LightClip;
+
     use super::*;
+
+    use crate::render::render_frame_ids::StageId;
 
     fn frustum(frustum: Option<[f32; 2]>) -> ReachScreenLight {
         ReachScreenLight {
@@ -746,6 +865,7 @@ mod tests {
             specular: true,
             cheap: false,
             clip: None,
+            shader: None,
         }
     }
 
@@ -764,11 +884,51 @@ mod tests {
         assert_eq!(at(&rows, [5.0, 0.0, -1.0]), [4.0, 4.0, 4.0]);
     }
 
+    /// No light writes the scene's depth, so all that read its copy share one.
+    #[test]
+    fn the_lights_of_a_frame_copy_the_depth_once() {
+        let bounds = LightBounds { scissor: [0, 0, 8, 8], covered: 1.0 };
+        let light = ScreenLight { light: 0, instance: 0, bounds, fade: 1.0, subtract: false, shadow: None };
+        let copies = |marked: &[ScreenLight], shadowed: bool| {
+            let mut out = StageList::new();
+            push_plain(&View::default(), &InlineLights::default(), [std::slice::from_ref(&light), marked], shadowed, &mut out);
+            out.finish().iter().filter(|stage| stage.id == StageId::ShadowDepthCopy).count()
+        };
+        let marked = std::slice::from_ref(&light);
+        assert_eq!([copies(&[], false), copies(marked, false), copies(&[], true), copies(marked, true)], [0, 1, 1, 1]);
+    }
+
     /// A cube gel is looked up by the direction from the light alone, in its
     /// own axes.
     #[test]
     fn a_cube_gel_turns_with_the_light() {
         assert_eq!(at(&gel_rows(&frustum(None)), [5.0, 4.0, 4.0]), [1.0, 2.0, 4.0]);
+    }
+
+    /// A light of the structure has its volume counted by what it is drawn with;
+    /// one that is not drawn over the picture has none.
+    #[test]
+    fn a_clipped_structure_light_has_a_clipped_volume() {
+        let light = |kind: MaxLightKind, tangents: Option<[f32; 2]>, clipped: bool| {
+            let clip = clipped.then_some(LightClip { center: [0.0; 3], half: [1.0; 3] });
+            Some(StructureLight {
+                kind,
+                screen: ReachScreenLight { clip, ..frustum(tangents) },
+                rows: [[0.0; 4]; 5],
+                place: ReachLightPlace { bounds: BoundingSphere { center: [0.0; 3], radius: 1.0 }, rank: ReachLightRank::Preplaced },
+                fade: [0.0; 2],
+                gel: None,
+            })
+        };
+        let structure = [
+            light(MaxLightKind::ScreenSpace, None, true),
+            light(MaxLightKind::ScreenSpace, None, true),
+            light(MaxLightKind::ScreenSpace, None, false),
+            light(MaxLightKind::ScreenSpace, Some([1.0, 1.0]), false),
+            light(MaxLightKind::Inlined, None, true),
+            None,
+        ];
+        assert_eq!([VolumeKind::Ball, VolumeKind::Clipped, VolumeKind::Frustum].map(|volume| preplaced(&structure, volume)), [1, 2, 1]);
     }
 
     /// Only inlined lights go to the static pass; the others are drawn over the

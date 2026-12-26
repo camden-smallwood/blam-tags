@@ -923,8 +923,8 @@ mod game_tests {
         fn light(&self, at: [f32; 3]) -> SurroundingLight {
             GridSurroundings::default().light(at)
         }
-        fn sheltered(&self, at: [f32; 3]) -> bool {
-            GridSurroundings::default().sheltered(at)
+        fn sheltered(&self, at: [f32; 3], top: f32) -> bool {
+            GridSurroundings::default().sheltered(at, top)
         }
         fn light_listing(&self, search: &LightSearch) -> Option<LightListing> {
             GridSurroundings::default().light_listing(search)

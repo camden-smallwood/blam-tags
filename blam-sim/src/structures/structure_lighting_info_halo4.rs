@@ -174,7 +174,9 @@ impl Default for Halo4GoboPlacement {
     }
 }
 
-/// One `generic light instances` element.
+/// One `generic light instances` element. Its `fade out distance` holds back only
+/// a light datum without a `light` tag (Halo 4 Sapien `0x1412FBEB0`), and each
+/// placed light has one, made for it (`0x1412FCBB0`): none fades by it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Halo4LightInstance {
     pub definition: Option<u32>,
@@ -182,10 +184,6 @@ pub struct Halo4LightInstance {
     pub origin: [f32; 3],
     pub forward: [f32; 3],
     pub up: [f32; 3],
-    /// `fade out distance`, `fade start distance`; 0 and 0 in the tag are 255
-    /// and 200. A runtime light shows only while the first is greater than its
-    /// distance to the camera (`0x1412FBEB0`); nothing reads the second.
-    pub fade: (f32, f32),
 }
 
 /// A BSP's `stli`, finished.
@@ -352,11 +350,6 @@ fn read_definition(e: &TagStruct<'_>) -> Halo4LightDefinition {
 }
 
 fn read_instance(e: &TagStruct<'_>) -> Halo4LightInstance {
-    let mut fade = (e.real("fade out distance"), e.real("fade start distance"));
-    // The instance's load step (Halo 4 `0x1406E0550`, H2A `0x1406DEC40`).
-    if fade == (0.0, 0.0) {
-        fade = (255.0, 200.0);
-    }
     Halo4LightInstance {
         definition: u32::try_from(e.int_or("Light Definition Index", -1)).ok(),
         mode: match e.int("light mode") {
@@ -367,7 +360,6 @@ fn read_instance(e: &TagStruct<'_>) -> Halo4LightInstance {
         origin: e.read_point3d("origin").to_array(),
         forward: e.read_vec3("forward").to_array(),
         up: e.read_vec3("up").to_array(),
-        fade,
     }
 }
 
@@ -485,26 +477,9 @@ pub fn halo4_dynamic_lights(bsp: BspIndex, info: &Halo4LightingInfo) -> Vec<Halo
 mod tests {
     use super::*;
 
-    #[test]
-    fn unfinished_instances_default_to_a_255_unit_cutoff_in_both_games() {
-        use blam_tags::TagFile;
-        use blam_tags::game::GameId;
-        use blam_tags::test_kits::definition;
-
-        for game in [GameId::Halo4, GameId::Halo2Amp] {
-            let path = definition(&format!("{}/scenario_structure_lighting_info.json", game.as_str()));
-            let mut tag = TagFile::new(&path).expect("lighting-info layout");
-            let mut root = tag.root_mut();
-            let mut field = root.field_mut("generic light instances").expect("instances");
-            field.as_block_mut().expect("light-instance block").add_element();
-            let instances = tag.root().elements("generic light instances");
-            assert_eq!(read_instance(&instances[0]).fade, (255.0, 200.0), "{game:?}");
-        }
-    }
-
     fn info() -> Halo4LightingInfo {
         let def = Halo4LightDefinition { color: [0.5, 0.5, 0.5], intensity: 2.0, light_type: Halo4LightType::Spot, ..Halo4LightDefinition::default() };
-        let instance = |mode| Halo4LightInstance { definition: Some(0), mode, origin: [1.0, 2.0, 3.0], forward: [1.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], fade: (0.0, 0.0) };
+        let instance = |mode| Halo4LightInstance { definition: Some(0), mode, origin: [1.0, 2.0, 3.0], forward: [1.0, 0.0, 0.0], up: [0.0, 0.0, 1.0] };
         Halo4LightingInfo {
             definitions: vec![def],
             instances: vec![instance(Halo4LightMode::Dynamic), instance(Halo4LightMode::Static), instance(Halo4LightMode::Analytic)],

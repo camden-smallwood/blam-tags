@@ -7,10 +7,11 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use blam_tags::game::GameId;
 use blam_tags::math::real_math::{BoundingSphere, clamped_unit, cross, length};
 
 use crate::effects::effect_world::{CarriedNow, PartKey, PartLocation, RunningPart, WorldStep};
-use crate::effects::effects::definition::EffectPartKind;
+use crate::effects::effects::definition::{EffectDefinition, EffectPartKind};
 use crate::effects::effects::started::{EffectHost, PartAt};
 use crate::game::game_clock::{TimeWrap, game_time_input};
 use crate::math::random_math::Random;
@@ -71,7 +72,7 @@ impl VolumeLocation {
         let known = match &part.run.host {
             EffectHost::Object(at) => {
                 now.object = Some(at.object);
-                cx.states.effect_location(at.object)
+                cx.started.strip_location(at.object, cx.states)
             }
             EffectHost::World { cluster, .. } => PartLocation::known(*cluster),
             EffectHost::Flight { .. } => PartLocation::Unknown,
@@ -80,7 +81,8 @@ impl VolumeLocation {
             PartLocation::Cluster(_) | PartLocation::Outside => known,
             PartLocation::Unknown => PartLocation::found(cx.around.cluster([now.frame[9], now.frame[10], now.frame[11]])),
         };
-        Self { through_walls: part.run.definition.flags.through_walls, ..Self::new(now, part.run.scales, location) }
+        let through_walls = part.run.definition.flags.through_walls || runs_hidden(&part.run.definition, &part.run.host, part.run.placed);
+        Self { through_walls, ..Self::new(now, part.run.scales, location) }
     }
 
     pub(super) fn now(&self) -> CarriedNow<'_> {
@@ -102,6 +104,22 @@ impl VolumeLocation {
             through_walls: self.through_walls,
         }
     }
+}
+
+/// Whether an effect of Halo 4 or Halo 2 Anniversary runs on while the PVS hides
+/// it. Its light volumes and tracers are then still drawn: their submits read
+/// that it was stopped, never that it is hidden (Halo 4 Sapien 0x14064CD50). One
+/// that may `play even on hidden objects` is not stopped with its object
+/// (0x140652E00, Halo 2 Anniversary 0x140650CE0), and one of the structure meta
+/// is on no object and is made looping (0x140648120), so hiding does not delete
+/// it (0x140653A90, Halo 2 Anniversary 0x140651970).
+fn runs_hidden(definition: &EffectDefinition, host: &EffectHost, placed: Option<u32>) -> bool {
+    matches!(definition.game, GameId::Halo4 | GameId::Halo2Amp)
+        && match host {
+            EffectHost::Object(_) => definition.flags.on_hidden_objects,
+            EffectHost::World { .. } => placed.is_some(),
+            EffectHost::Flight { .. } => false,
+        }
 }
 
 pub(super) fn origin(frame: &[f32; 12]) -> [f32; 3] {
@@ -414,6 +432,38 @@ fn halo2_progress(duration: Option<f32>, progress: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::effects::effects::definition::EffectFlags;
+    use crate::objects::object_markers::{Follow, MarkerAt};
+    use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
+    use blam_tags_definitions::runtime::TagReference;
+
+    /// What of a hidden effect keeps its light volumes and tracers on the
+    /// screen; the controls: an effect on an object without the flag, one that
+    /// nothing placed, and the same in Halo 3.
+    #[test]
+    fn a_hidden_effect_that_is_not_stopped_runs_on() {
+        let effect = |game, on_hidden_objects| EffectDefinition {
+            tag: TagReference { group: Some(u32::from_be_bytes(*b"effe")), path: r"fx\beam".to_owned() },
+            game,
+            flags: EffectFlags { on_hidden_objects, ..EffectFlags::default() },
+            death_delay: [0.0; 2],
+            loop_start: None,
+            always_visible_distance: 0.0,
+            size_scale: 1.0,
+            locations: Vec::new(),
+            events: Vec::new(),
+        };
+        let object = EffectHost::Object(MarkerAt { object: ObjectIndex(0), marker: None, node: 0, local: IDENTITY_TRANSFORM, follow: Follow::Node });
+        let world = EffectHost::World { frame: IDENTITY_TRANSFORM, cluster: None };
+        for game in [GameId::Halo4, GameId::Halo2Amp] {
+            assert!(runs_hidden(&effect(game, true), &object, None), "{game:?}");
+            assert!(!runs_hidden(&effect(game, false), &object, None), "{game:?}");
+            assert!(runs_hidden(&effect(game, false), &world, Some(0)), "{game:?}");
+            assert!(!runs_hidden(&effect(game, true), &world, None), "{game:?}");
+        }
+        assert!(!runs_hidden(&effect(GameId::Halo3, true), &object, None));
+        assert!(!runs_hidden(&effect(GameId::Halo3, false), &world, Some(0)));
+    }
 
     /// A Halo 2 volume of an event of two seconds is at three quarters of its
     /// tint a quarter of the way in and out at its end; an event of a tick

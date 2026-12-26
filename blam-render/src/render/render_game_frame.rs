@@ -11,6 +11,8 @@ use std::sync::Arc;
 use blam_shade::interface::TextureKind;
 use blam_sim::render::camera_fx_settings::Measured;
 use blam_sim::render::render_view::View;
+use blam_sim::scenario::scenario_fog_halo2::OwnedSkies;
+use blam_sim::structures::structure_bsp_constants::ClusterReference;
 use blam_sim::visibility::visibility_collection::CameraClusterState;
 
 use crate::render::render_frame_graph::GraphCaps;
@@ -41,6 +43,11 @@ pub trait GameFrame: Send + Sync {
     /// Advance the game's features. The objects and the effects of `sim` were
     /// stepped before.
     fn step(&mut self, cx: &StepContext<'_>, sim: &mut SimWorld);
+    /// Halo 2: the clusters that own a sky one of `eyes` sees. `eyes`: where each
+    /// view stands and in which cluster, `None` outside the map.
+    fn owned_skies(&self, _eyes: &[([f32; 3], Option<ClusterReference>)]) -> OwnedSkies {
+        OwnedSkies::default()
+    }
     /// What the camera sees: the walk through the level, then what is the
     /// game's own. `state`: the level of detail of objects is chosen here and
     /// remembers the last frame's.

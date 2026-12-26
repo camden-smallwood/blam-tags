@@ -28,7 +28,7 @@ use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_instance::InstanceLighting;
 use crate::render::render_layer_filter::Layer;
 use crate::render::render_picking::pick_frame;
-use crate::render::render_stages::{HdrFormat, TargetDesc, TargetRef};
+use crate::render::render_stages::{DrawOverrides, HdrFormat, OverrideValue, StageKind, TargetDesc, TargetRef};
 use crate::render::render_structure::InstanceOrigin;
 use crate::render::render_visibility::camera_ray;
 use crate::render::render_world::WorldRef;
@@ -470,7 +470,7 @@ fn the_warm_frame_keeps_both_small_adds_whatever_the_sun_does() {
         let stages = &warm.frame.stages.stages;
         assert!(stages.iter().any(|stage| stage.id == StageId::LightShaftsMarch), "Zanzibar's sun casts shafts");
         let adds: Vec<bool> = stages.iter().filter(|stage| stage.id == StageId::BloomAdd)
-            .map(|stage| stage.targets.inputs.contains(&TargetRef::Frame(TargetId::LightShafts))).collect();
+            .map(|stage| stage.reads.iter().any(|(target, _)| *target == TargetRef::Frame(TargetId::LightShafts))).collect();
         assert!(adds.contains(&true) && adds.contains(&false), "turned {turn}: {adds:?}");
     }
 }
@@ -879,6 +879,18 @@ impl BloomLevel {
         let mix = |a: [f32; 4], b: [f32; 4], t: f32| -> [f32; 4] { std::array::from_fn(|k| a[k] * (1.0 - t) + b[k] * t) };
         mix(mix(self.at([x, y]), self.at([x + 1, y]), fx), mix(self.at([x, y + 1]), self.at([x + 1, y + 1]), fx), fy)
     }
+
+    /// How far a card's filtered read at `pos` may be from [`Self::sample`]: a
+    /// card keeps eight bits of the place between two texels, which is half of
+    /// 1/256 of their difference along each axis.
+    fn filter_slack(&self, pos: [f32; 2]) -> [f32; 4] {
+        let [x, y] = pos.map(|value| value.floor() as i32);
+        let corners = [[x, y], [x + 1, y], [x, y + 1], [x + 1, y + 1]].map(|at| self.at(at));
+        std::array::from_fn(|lane| {
+            let (low, high) = corners.iter().fold((f32::MAX, f32::MIN), |(low, high), corner| (low.min(corner[lane]), high.max(corner[lane])));
+            (high - low) / 256.0
+        })
+    }
 }
 
 /// Where the center of texel `at` of a level of `size` falls in `source`.
@@ -887,12 +899,11 @@ fn bloom_source_center(at: [u32; 2], size: [u32; 2], source: [u32; 2]) -> [f32; 
 }
 
 /// What `id` holds once the first stage `stage` that writes it has drawn: the
-/// stages after it that write it again are left out. With that stage's
-/// constants.
-fn bloom_written_by(shot: &mut WorldShot, input: &ViewInput, stage: StageId, id: TargetId) -> (BloomLevel, Vec<[f32; 4]>) {
-    use crate::render::render_stages::StageKind;
+/// stages after it that write it again are left out. With what that stage
+/// gives its shader.
+fn bloom_written_by(shot: &mut WorldShot, input: &ViewInput, stage: StageId, id: TargetId) -> (BloomLevel, DrawOverrides) {
     let target = TargetRef::Frame(id);
-    let (mut size, mut rows) = ([0u32; 2], Vec::new());
+    let (mut size, mut given) = ([0u32; 2], DrawOverrides::default());
     let texels = shot.target_changed(input, id, |frame| {
         let view = frame.view.size;
         size = frame.stages.targets.iter().find(|desc| desc.id == id).expect("the target is declared").size.at(view);
@@ -901,9 +912,8 @@ fn bloom_written_by(shot: &mut WorldShot, input: &ViewInput, stage: StageId, id:
             .iter()
             .position(|desc| desc.id == stage && desc.targets.color.contains(&target))
             .unwrap_or_else(|| panic!("no {stage:?} writes {id:?}"));
-        if let StageKind::FullScreen(draw) = &stages[at].kind {
-            rows = draw.constants.as_deref().unwrap_or_default().to_vec();
-        }
+        let StageKind::Draw(draw) = &stages[at].kind else { panic!("{stage:?} is a shader of the kit") };
+        given = draw.overrides.as_deref().expect("its constants").clone();
         let mut index = 0;
         stages.retain(|desc| {
             let keep = index <= at || !desc.targets.color.contains(&target);
@@ -912,7 +922,7 @@ fn bloom_written_by(shot: &mut WorldShot, input: &ViewInput, stage: StageId, id:
         });
     });
     assert_eq!(texels.len(), 4 * (size[0] * size[1]) as usize, "{id:?}: four channels a texel");
-    (BloomLevel { size, texels: texels.as_chunks::<4>().0.to_vec() }, rows)
+    (BloomLevel { size, texels: texels.as_chunks::<4>().0.to_vec() }, given)
 }
 
 /// Within two steps of a half float of `want`, or a few millionths near 0:
@@ -922,54 +932,104 @@ fn near_half(got: f32, want: f32) -> bool {
     got.is_finite() && want.is_finite() && ((got - want).abs() <= 4.0e-6 || (got - want).abs() <= 2.0 * step)
 }
 
-fn check_bloom_level(name: &str, level: &BloomLevel, expected: impl Fn([u32; 2]) -> [f32; 4]) {
+/// `expected`: the kit's value and the filter's slack.
+fn check_bloom_level(name: &str, level: &BloomLevel, expected: impl Fn([u32; 2]) -> [[f32; 4]; 2]) {
     for (at, got) in level.texels.iter().enumerate() {
         let texel = [at as u32 % level.size[0], at as u32 / level.size[0]];
-        let want = expected(texel);
-        for (lane, (&got, want)) in got.iter().zip(want).enumerate() {
-            assert!(near_half(got, want), "{name} {:?} at {texel:?}, lane {lane}: drawn {got}, the kit's {want}", level.size);
+        let [want, slack] = expected(texel);
+        for (lane, ((&got, want), slack)) in got.iter().zip(want).zip(slack).enumerate() {
+            assert!(near_half(got, want) || (got - want).abs() <= slack, "{name} {:?} at {texel:?}, lane {lane}: drawn {got}, the kit's {want}", level.size);
         }
     }
 }
 
-/// `sample3DLOD` of the alpha of table `first` (its rows as the curve has
-/// them: size and start, scale and weight, offset) at the light `c`.
-fn kit_table_alpha(rows: &[[f32; 4]], first: usize, c: [f32; 3]) -> f32 {
-    let size = [0, 1, 2].map(|k| rows[first][k] as i32);
-    let start = rows[first][3] as usize;
+/// The rows that `given` has under the shader's own `name`.
+fn given_rows(given: &DrawOverrides, name: &str) -> Vec<[f32; 4]> {
+    match given.values.iter().find(|(_, known, _)| *known == name) {
+        Some((_, _, OverrideValue::Vec4(row))) => vec![*row],
+        Some((_, _, OverrideValue::Rows(rows))) => rows.to_vec(),
+        other => panic!("{name}: {other:?}"),
+    }
+}
+
+/// A color grading table as the bloom's curve reads it.
+struct CurveTable {
+    size: [u32; 3],
+    alpha: Vec<u8>,
+    scale: [f32; 3],
+    weight: f32,
+    offset: [f32; 3],
+}
+
+/// What the bloom's curve is given: `ps_scale` (highlight, inherent, self
+/// illumination) and its tables, their texels from the kit's bitmaps.
+struct CurveGiven {
+    scale: [f32; 4],
+    tables: Vec<CurveTable>,
+}
+
+impl CurveGiven {
+    fn of(given: &DrawOverrides, game: GameId) -> Self {
+        let kit = test_kits::kit(game).expect("the kit that loaded the level");
+        let scales = given_rows(given, "ps_color_grading_scale_offset");
+        let offsets = given_rows(given, "ps_color_grading_half_texel_offset");
+        let tables = given.textures.iter().map(|(_, _, texture)| texture).filter(|texture| texture.frame_target().is_none());
+        let tables = tables.zip(scales.iter().zip(&offsets)).map(|(texture, (scale, offset))| {
+            let name = texture.source.name().expect("a bitmap of the kit");
+            let (path, _) = name.split_once(".bitmap").expect("a bitmap's name");
+            let tag = kit.tags().raw((b"bitm", path)).unwrap_or_else(|why| panic!("{path}: {why}"));
+            let bitmap = blam_tags::bitmap::Bitmap::new(&tag).expect("a bitmap");
+            let image = bitmap.image(0).expect("one image");
+            let size = [image.width(), image.height(), image.depth()];
+            let format = image.format().expect("a format");
+            let alpha = (0..size[2]).flat_map(|slice| {
+                let stored = image.volume_level_bytes(0, slice).expect("a slice");
+                let rgba = blam_tags::bitmap::decode::decode_to_rgba8(format, size[0], size[1], stored, bitmap.p8_palette()).expect("decodes");
+                rgba.as_chunks::<4>().0.iter().map(|texel| texel[3]).collect::<Vec<_>>()
+            }).collect();
+            let [r, g, b, weight] = *scale;
+            CurveTable { size, alpha, scale: [r, g, b], weight, offset: [offset[0], offset[1], offset[2]] }
+        });
+        Self { scale: given_rows(given, "ps_scale")[0], tables: tables.collect() }
+    }
+}
+
+/// `sample3DLOD` of the alpha of `table` at the light `c`, and how far a card's
+/// read may be from it: a step of the eight bits that it keeps of the place
+/// between two texels, along each axis, and half a step of what it returns,
+/// which for a texture of bytes has four bits more than they do (measured on an
+/// Apple M5: every read is a whole number of 1/4080).
+fn kit_table_alpha(table: &CurveTable, c: [f32; 3]) -> [f32; 2] {
+    let size = table.size.map(|side| side as i32);
     let texel = |i: [i32; 3]| {
         let [x, y, z] = [0, 1, 2].map(|k| i[k].clamp(0, size[k] - 1));
-        let k = (x + size[0] * (y + size[1] * z)) as usize;
-        let word = rows[start + k / 12][k / 3 % 4] as u32;
-        ((word >> (k % 3 * 8)) & 255) as f32 / 255.0
+        f32::from(table.alpha[(x + size[0] * (y + size[1] * z)) as usize]) / 255.0
     };
-    let p = [0, 1, 2].map(|k| (c[k] * rows[first + 1][k] + rows[first + 2][k]).clamp(0.0, 1.0) * size[k] as f32 - 0.5);
+    let p = [0, 1, 2].map(|k| (c[k] * table.scale[k] + table.offset[k]).clamp(0.0, 1.0) * size[k] as f32 - 0.5);
     let base = p.map(f32::floor);
-    let mut sum = 0.0;
-    for corner in 0..8usize {
-        let d = [corner & 1, (corner >> 1) & 1, (corner >> 2) & 1];
-        let weight: f32 = (0..3).map(|k| if d[k] == 1 { p[k] - base[k] } else { 1.0 - (p[k] - base[k]) }).product();
-        sum += weight * texel(std::array::from_fn(|k| base[k] as i32 + d[k] as i32));
-    }
-    sum
+    let corners: [f32; 8] = std::array::from_fn(|corner| texel(std::array::from_fn(|k| base[k] as i32 + ((corner >> k) & 1) as i32)));
+    let weight = |corner: usize| -> f32 { (0..3).map(|k| if (corner >> k) & 1 == 1 { p[k] - base[k] } else { 1.0 - (p[k] - base[k]) }).product() };
+    let sum = corners.iter().enumerate().map(|(corner, alpha)| weight(corner) * alpha).sum();
+    let steepest = |k: usize| (0..8usize).map(|corner| (corners[corner | (1 << k)] - corners[corner]).abs()).fold(0.0, f32::max);
+    [sum, (0..3).map(steepest).sum::<f32>() / 256.0 + 0.5 / 4080.0]
 }
 
 /// `apply_color_grading(..).a` (`final_composite_functions`): the first table
 /// alone, or the tables of weight weighed and `lerp`ed from the light's alpha,
-/// which the packed light does not have.
-fn kit_graded(rows: &[[f32; 4]], c: [f32; 3]) -> f32 {
-    let count = rows[1][3];
-    if count < 1.0 {
-        return 0.0;
-    }
-    let first = kit_table_alpha(rows, 2, c);
-    if count < 2.0 {
-        return first;
-    }
-    let (mut sum, mut weight) = (first * rows[3][3], rows[3][3]);
-    if rows[6][3] > 0.0 {
-        sum += kit_table_alpha(rows, 5, c) * rows[6][3];
-        weight += rows[6][3];
+/// which the packed light does not have. `way`: how much of the reads' slack is
+/// added.
+fn kit_graded(tables: &[CurveTable], c: [f32; 3], way: f32) -> f32 {
+    let alpha = |table: &CurveTable| {
+        let [read, slack] = kit_table_alpha(table, c);
+        read + way * slack
+    };
+    let Some(table) = tables.first() else { return 0.0 };
+    let first = alpha(table);
+    let Some(second) = tables.get(1) else { return first };
+    let (mut sum, mut weight) = (first * table.weight, table.weight);
+    if second.weight > 0.0 {
+        sum += alpha(second) * second.weight;
+        weight += second.weight;
     }
     sum * weight
 }
@@ -977,30 +1037,30 @@ fn kit_graded(rows: &[[f32; 4]], c: [f32; 3]) -> f32 {
 /// `downsample_block_bloom_2x2` of the packed light (159/8, 159/9 with a
 /// table): the light clamped and taken eight times, its intensity the tables'
 /// alpha, its self illumination a ramp on its luma, the sampled light off by
-/// `nudge` of itself.
-fn kit_bloom_curve_at(sample: [f32; 4], rows: &[[f32; 4]], nudge: f32) -> [f32; 4] {
+/// `nudge` of itself, the tables read `way` of their slack off.
+fn kit_bloom_curve_at(sample: [f32; 4], given: &CurveGiven, nudge: f32, way: f32) -> [f32; 4] {
     let c = [0, 1, 2].map(|k| (sample[k] * (1.0 + nudge)).clamp(0.0, 1.0) * 8.0);
     let luma = c[0] * 0.3086 + c[1] * 0.6094 + c[2] * 0.0820;
-    let ramp = ((luma - 1.8) * 10.0).clamp(0.0, 1.0) / 32.0;
-    let intensity = kit_graded(rows, c);
-    let [point, self_illum, inherent, _] = rows[1];
+    let ramp = ((luma - 1.8) * 10.0).clamp(0.0, 1.0);
+    let intensity = kit_graded(&given.tables, c, way);
+    let [point, inherent, self_illum, _] = given.scale;
     let k = point * intensity + self_illum * ramp + inherent;
     [c[0] * k, c[1] * k, c[2] * k, intensity]
 }
 
 /// `downsample_4x4_gaussian`: sixteen equal bilinear taps two texels apart
-/// around `center`, the sum started at 1e-8.
-fn kit_gaussian(source: &BloomLevel, center: [f32; 2]) -> [f32; 4] {
-    let mut sum = [1.0e-8f32; 4];
+/// around `center`, the sum started at 1e-8. With the filter's slack.
+fn kit_gaussian(source: &BloomLevel, center: [f32; 2]) -> [[f32; 4]; 2] {
+    let (mut sum, mut slack) = ([1.0e-8f32; 4], [0.0f32; 4]);
     for dy in [-3.0f32, -1.0, 1.0, 3.0] {
         for dx in [-3.0f32, -1.0, 1.0, 3.0] {
-            let tap = source.sample([center[0] + dx, center[1] + dy]);
-            for (total, value) in sum.iter_mut().zip(tap) {
+            let at = [center[0] + dx, center[1] + dy];
+            for (total, value) in sum.iter_mut().zip(source.sample(at)).chain(slack.iter_mut().zip(source.filter_slack(at))) {
                 *total += value;
             }
         }
     }
-    sum.map(|value| value / 16.0)
+    [sum, slack].map(|total| total.map(|value| value / 16.0))
 }
 
 /// `exposure_downsample`: the 12 x 8 centers of the meter, each weighed by the
@@ -1044,31 +1104,38 @@ fn kit_exposure_weights(game: GameId) -> BloomLevel {
 /// before it drew. Its tables are read at the centers of their first and last
 /// texels; Halo 2 Anniversary's samples by the scale alone (Sapien
 /// 0x140C47F90). Its constants and what it drew.
-fn bloom_curve_follows_the_kit(shot: &mut WorldShot, input: &ViewInput, game: GameId) -> (Vec<[f32; 4]>, BloomLevel) {
+fn bloom_curve_follows_the_kit(shot: &mut WorldShot, input: &ViewInput, game: GameId) -> (CurveGiven, BloomLevel) {
     let (half, _) = bloom_written_by(shot, input, StageId::BloomSource, TargetId::BloomHalf);
-    let (small, rows) = bloom_written_by(shot, input, StageId::BloomThreshold, TargetId::BloomSmallScratch);
-    let tables = rows[1][3] as usize;
-    assert!(tables == 0 || rows.len() > 2, "the camera's tables reach the curve");
-    for table in 0..tables.min(2) {
-        let first = 2 + 3 * table;
+    let (small, given) = bloom_written_by(shot, input, StageId::BloomThreshold, TargetId::BloomSmallScratch);
+    let given = CurveGiven::of(&given, game);
+    for (at, table) in given.tables.iter().enumerate() {
         for k in 0..3 {
-            let side = rows[first][k];
-            assert_eq!(rows[first + 1][k], (side - 1.0) / side, "the scale of table {table}");
+            let side = table.size[k] as f32;
+            assert_eq!(table.scale[k], (side - 1.0) / side, "the scale of table {at}");
             let offset = if game == GameId::Halo2Amp { 0.0 } else { 0.5 / side };
-            assert_eq!(rows[first + 2][k], offset, "the offset of table {table}");
+            assert_eq!(table.offset[k], offset, "the offset of table {at}");
         }
     }
     // The pass reads the half-size level through the sampler, and a filtered
     // tap of a half-float level may come back rounded to a half (a relative
     // 2^-11); the self illumination ramp rises by 10 a unit of luma from 1.8,
     // so at its knee that rounding moves the output by several half steps; the
-    // tables are looked up at the same rounded light. A texel passes at the
-    // kit's light or at the light one half rounding either way.
+    // tables are looked up at the same rounded light, through the card's filter
+    // too. A texel passes at the kit's light or at the light one half rounding
+    // and the filters' slack either way. Those roundings go both ways, so over
+    // the whole level the tables' alpha is the kit's much more closely.
     let slack = 2f32.powi(-11);
+    let mut intensity = [0.0f64; 2];
     for (at, got) in small.texels.iter().enumerate() {
         let texel = [at as u32 % small.size[0], at as u32 / small.size[0]];
-        let sample = half.sample(bloom_source_center(texel, small.size, half.size));
-        let wants = [0.0, -slack, slack].map(|nudge| kit_bloom_curve_at(sample, &rows, nudge));
+        let center = bloom_source_center(texel, small.size, half.size);
+        let (sample, filter) = (half.sample(center), half.filter_slack(center));
+        let wants = [(0.0f32, 0.0f32), (-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)].map(|(way, read)| {
+            let light = std::array::from_fn(|lane| sample[lane] + way * filter[lane]);
+            kit_bloom_curve_at(light, &given, way * slack, read)
+        });
+        intensity[0] += f64::from(got[3]);
+        intensity[1] += f64::from(wants[0][3]);
         for lane in 0..4 {
             let (low, high) = wants.iter().map(|want| want[lane]).fold((f32::MAX, f32::MIN), |(low, high), want| (low.min(want), high.max(want)));
             let got = got[lane];
@@ -1081,7 +1148,9 @@ fn bloom_curve_follows_the_kit(shot: &mut WorldShot, input: &ViewInput, game: Ga
             );
         }
     }
-    (rows, small)
+    let [drawn, kit] = intensity;
+    assert!((drawn - kit).abs() <= 0.002 * kit, "the tables' alpha over the curve {:?}: drawn {drawn}, the kit's {kit}", small.size);
+    (given, small)
 }
 
 /// `ca_gore_valley` at two sizes, each pass before the blur against the kit's
@@ -1094,16 +1163,18 @@ fn gore_valley_bloom_and_meter_follow_the_kits_shaders() {
     for size in [[480, 270], [640, 360]] {
         let camera = FlyingCamera { position: RealPoint3d { x: -20.0, y: 19.0, z: -1.0 }, yaw: std::f32::consts::PI, pitch: 0.0, ..FlyingCamera::default() };
         let input = shot.input(camera.view(&CameraRules::HALO4, size));
-        let (rows, small) = bloom_curve_follows_the_kit(&mut shot, &input, GameId::Halo4);
-        assert!(rows[1][3] >= 1.0, "ca_gore_valley grades its light");
+        let (given, small) = bloom_curve_follows_the_kit(&mut shot, &input, GameId::Halo4);
+        assert!(!given.tables.is_empty(), "ca_gore_valley grades its light");
         let (tiny, _) = bloom_written_by(&mut shot, &input, StageId::BloomDown, TargetId::BloomTinyScratch);
         check_bloom_level("the first gaussian", &tiny, |at| kit_gaussian(&small, bloom_source_center(at, tiny.size, small.size)));
         let (meter, _) = bloom_written_by(&mut shot, &input, StageId::BloomDown, TargetId::ExposureInput);
         check_bloom_level("the second gaussian", &meter, |at| kit_gaussian(&tiny, bloom_source_center(at, meter.size, tiny.size)));
         assert!(meter.texels.iter().any(|texel| texel[..3] != meter.texels[0][..3]), "the light of the view varies");
-        let (exposure, rows) = bloom_written_by(&mut shot, &input, StageId::Exposure, TargetId::Exposure);
-        let want = kit_exposure(&meter, &weights, rows[0][0]);
-        check_bloom_level("the meter", &exposure, |_| [want; 4]);
+        let (exposure, given) = bloom_written_by(&mut shot, &input, StageId::Exposure, TargetId::Exposure);
+        let want = kit_exposure(&meter, &weights, given_rows(&given, "ps_scale")[0][0]);
+        // A hundredth of a stop: the filter's rounding in the 96 taps of the
+        // meter and of its weights.
+        assert!(exposure.texels[0].iter().all(|got| (got - want).abs() <= 0.01), "the meter: drawn {:?}, the kit's {want}", exposure.texels[0]);
     }
 }
 
@@ -1114,8 +1185,8 @@ fn gore_valley_bloom_and_meter_follow_the_kits_shaders() {
 fn ascension_bloom_curve_follows_the_kit() {
     let Some(mut shot) = ascension() else { return };
     let input = shot.input(camera(GROUND));
-    let (rows, small) = bloom_curve_follows_the_kit(&mut shot, &input, GameId::Halo2Amp);
-    assert_eq!(rows[1][..3], [0.0, 30.0, 0.0]);
+    let (given, small) = bloom_curve_follows_the_kit(&mut shot, &input, GameId::Halo2Amp);
+    assert_eq!(given.scale[..3], [0.0, 0.0, 30.0 / 32.0]);
     assert!(small.texels.iter().any(|texel| texel[..3].iter().any(|&channel| channel > 0.0)), "the ramp lights nothing of the view");
 }
 
@@ -1139,15 +1210,12 @@ fn valhalla_bloom_curve_follows_the_kit() {
 
 /// The frame with its bloom curve at zero: nothing bright is taken out.
 fn without_bloom(frame: &mut crate::render::views::render_view_frame::ViewFrame) {
-    use crate::render::render_stages::StageKind;
     let mut found = false;
     for stage in frame.stages.stages.iter_mut().filter(|stage| stage.id == StageId::BloomThreshold) {
-        if let StageKind::FullScreen(draw) = &mut stage.kind
-            && let Some(rows) = &mut draw.constants
-        {
-            let mut zero = rows.to_vec();
-            zero[1] = [0.0, 0.0, 0.0, zero[1][3]];
-            *rows = zero.into();
+        let StageKind::Draw(draw) = &mut stage.kind else { continue };
+        let Some(given) = draw.overrides.as_mut().map(Arc::make_mut) else { continue };
+        for (_, _, value) in given.values.iter_mut().filter(|(_, name, _)| *name == "ps_scale") {
+            *value = OverrideValue::Vec4([0.0; 4]);
             found = true;
         }
     }
@@ -1175,23 +1243,20 @@ fn gore_valley_bloom_changes_the_picture() {
 
 /// `ca_gore_valley`'s curve reads the alpha of its camera's table,
 /// `gore_16_color_grading` (16³; its alpha is the graded color's luma: black
-/// 0, white 254, the texel at 5, 10, 3 is 143), through the stage's constants,
-/// sampled at its texels' centers.
+/// 0, white 254, the texel at 5, 10, 3 is 143), sampled at its texels' centers.
 #[test]
 fn gore_valley_bloom_curve_reads_its_grading_table() {
-    use crate::render::render_stages::StageKind;
     let Some(mut shot) = WorldShot::level(GameId::Halo4, GORE_VALLEY, None) else { return };
     let input = shot.input(shot.opening_camera().view(&CameraRules::HALO4, SMALL));
     let frame = shot.frame(&input);
     let curve = frame.stages.stages.iter().find(|stage| stage.id == StageId::BloomThreshold).expect("the bloom curve");
-    let StageKind::FullScreen(draw) = &curve.kind else { panic!("the curve is a pass") };
-    let rows = draw.constants.as_deref().expect("the curve's constants");
-    assert!(rows[1][3] >= 1.0 && rows.len() > 2, "the camera's table reaches the curve");
-    assert_eq!(rows[2], [16.0, 16.0, 16.0, 8.0]);
-    assert_eq!(rows[3][..3], [15.0 / 16.0; 3]);
-    assert_eq!(rows[4][..3], [0.5 / 16.0; 3]);
-    let alpha = |k: usize| (((rows[8 + k / 12][k / 3 % 4] as u32) >> (k % 3 * 8)) & 255) as u8;
-    assert_eq!((alpha(0), alpha(4095), alpha(5 + 10 * 16 + 3 * 256)), (0, 254, 143));
+    let StageKind::Draw(draw) = &curve.kind else { panic!("the curve is a shader of the kit") };
+    let given = CurveGiven::of(draw.overrides.as_deref().expect("the curve's constants"), GameId::Halo4);
+    let table = given.tables.first().expect("the camera's table reaches the curve");
+    assert_eq!(table.size, [16; 3]);
+    assert_eq!(table.scale, [15.0 / 16.0; 3]);
+    assert_eq!(table.offset, [0.5 / 16.0; 3]);
+    assert_eq!([0, 4095, 5 + 10 * 16 + 3 * 256].map(|at: usize| table.alpha[at]), [0, 254, 143]);
 }
 
 // ------------------------------------------- Ascension's sky in static light

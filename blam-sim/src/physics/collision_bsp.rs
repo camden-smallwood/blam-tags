@@ -23,6 +23,8 @@
 //! …), where a column serves every width under one name. Packed nodes go
 //! through `blam_tags::collision_codec`.
 
+use std::sync::Arc;
+
 use blam_tags::{Column, Reads, TagBlock, TagStruct, Want};
 use blam_tags::collision_codec::unpack_s15;
 use blam_tags::game::GameId;
@@ -333,23 +335,47 @@ impl CollisionBspModel {
     /// 0x82A92D40]`: the same walk in all three. Where the BSP has kd
     /// supernodes the walk starts in them (Reach MCC `[read reach_tag_test
     /// 0x1404B4D00, 0x1404B2590]`; see `VectorWalk::super_walk`). Breakable
-    /// surfaces are all taken as intact, and no collision material is
-    /// disabled.
+    /// surfaces are all taken as intact, and every collision material as
+    /// present, as the game casts at instances and objects (it passes them no
+    /// table of materials: Halo 3 Sapien `0x1403F5EC0`). A level's structure
+    /// is cast at with [`Self::test_vector_with_materials`].
     pub fn test_vector(&self, p: RealPoint3d, v: RealVector3d, max_t: f32, f: CollisionTestFlags) -> Option<BspHit> {
-        self.run_vector(p, v, max_t, f, None).hit
+        self.run_vector(p, v, max_t, f, &CollisionMaterialStates::default(), None).hit
+    }
+
+    /// [`Self::test_vector`] passing through the surfaces whose material is
+    /// absent by `materials`.
+    pub fn test_vector_with_materials(
+        &self,
+        p: RealPoint3d,
+        v: RealVector3d,
+        max_t: f32,
+        f: CollisionTestFlags,
+        materials: &CollisionMaterialStates,
+    ) -> Option<BspHit> {
+        self.run_vector(p, v, max_t, f, materials, None).hit
     }
 
     /// The leaves a vector passes through before its hit (or to its end), in
     /// order, as the game collects them (256 at most, the last slot
     /// overwritten when full).
     pub fn vector_leaves(&self, p: RealPoint3d, v: RealVector3d, max_t: f32, f: CollisionTestFlags) -> Vec<u32> {
-        self.run_vector(p, v, max_t, f, Some(Vec::new())).leaves.unwrap_or_default()
+        self.run_vector(p, v, max_t, f, &CollisionMaterialStates::default(), Some(Vec::new())).leaves.unwrap_or_default()
     }
 
     /// `leaves`: where to list the leaves passed, for a caller that asks.
-    fn run_vector(&self, p: RealPoint3d, v: RealVector3d, max_t: f32, f: CollisionTestFlags, leaves: Option<Vec<u32>>) -> VectorWalk<'_> {
+    fn run_vector<'a>(
+        &'a self,
+        p: RealPoint3d,
+        v: RealVector3d,
+        max_t: f32,
+        f: CollisionTestFlags,
+        materials: &'a CollisionMaterialStates,
+        leaves: Option<Vec<u32>>,
+    ) -> VectorWalk<'a> {
         let mut walk = VectorWalk {
             bsp: self,
+            materials,
             flags: f,
             p: xyz(p),
             v: [v.i, v.j, v.k],
@@ -539,7 +565,11 @@ impl CollisionBspModel {
     /// M:0x815AA0]`, H2 `[read 0x600CE0]`, H3 `[read halo3_cache_debug
     /// 0x82A92AD0]`). Without `check` the first matching reference answers,
     /// even with no surface; with it, a surface must also contain the point.
-    fn leaf_surface(&self, leaf: i32, plane: i32, p: [f32; 3], v: [f32; 3], t: f32, check: bool) -> i32 {
+    /// Either way a surface whose material is absent does not answer, and the
+    /// next reference is asked (Halo 3 Sapien `0x1403FD3A0`, ODST
+    /// `0x14045F750`, Reach `0x1404F0C50`, Halo 4 `0x1409055D0`).
+    #[allow(clippy::too_many_arguments, reason = "the walk's state at one crossing")]
+    fn leaf_surface(&self, leaf: i32, plane: i32, p: [f32; 3], v: [f32; 3], t: f32, check: bool, materials: &CollisionMaterialStates) -> i32 {
         let Some(l) = usize::try_from(leaf).ok().and_then(|l| self.leaves.get(l)) else {
             return NONE;
         };
@@ -560,6 +590,12 @@ impl CollisionBspModel {
             let q3 = [p[0] + v[0] * t, p[1] + v[1] * t, p[2] + v[2] * t];
             let q = bsp2d::project_point(q3, axis, sign);
             let surface = bsp2d::bsp2d_test_point(&self.bsp2d_nodes, q, reference.node);
+            if !materials.all_present()
+                && let Some(surface) = surface.and_then(|s| self.surfaces.get(s as usize))
+                && !materials.is_present(surface.material)
+            {
+                continue;
+            }
             if !check {
                 return surface.map_or(NONE, |s| s as i32);
             }
@@ -576,6 +612,46 @@ impl CollisionBspModel {
             }
         }
         NONE
+    }
+}
+
+/// Whether a structure's collision material is there for a level, by its seam
+/// (the game's per-BSP `collision materials extant` flags, made anew whenever
+/// BSPs activate: Halo 3 Sapien `0x140617AF0`, ODST `0x14069F520`, Reach
+/// `0x1405D4CF0`, Halo 4 `0x14082D6A0`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CollisionMaterialState {
+    #[default]
+    Present,
+    /// On a seam whose two BSPs are both active: the opening between them.
+    ConnectedSeam,
+    /// Reach onward: marked `is seam` but on no seam of the level's.
+    UnmappedSeam,
+}
+
+/// The [`CollisionMaterialState`] of each collision material of a structure
+/// BSP in one level. Holds nothing while all are present.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CollisionMaterialStates(Option<Arc<[CollisionMaterialState]>>);
+
+impl CollisionMaterialStates {
+    pub fn new(states: impl Iterator<Item = CollisionMaterialState> + Clone) -> Self {
+        let any = states.clone().any(|state| state != CollisionMaterialState::Present);
+        Self(any.then(|| states.collect()))
+    }
+
+    pub fn all_present(&self) -> bool {
+        self.0.is_none()
+    }
+
+    /// The state of a surface's `material`; one with none (−1) is present.
+    pub fn state(&self, material: i16) -> CollisionMaterialState {
+        let states = self.0.as_deref().unwrap_or_default();
+        usize::try_from(material).ok().and_then(|at| states.get(at)).copied().unwrap_or_default()
+    }
+
+    pub fn is_present(&self, material: i16) -> bool {
+        self.state(material) == CollisionMaterialState::Present
     }
 }
 
@@ -604,6 +680,7 @@ const MAXIMUM_LEAVES_PER_TEST: usize = 256;
 /// `collision_bsp_test_vector_recursive`'s state.
 struct VectorWalk<'a> {
     bsp: &'a CollisionBspModel,
+    materials: &'a CollisionMaterialStates,
     flags: CollisionTestFlags,
     p: [f32; 3],
     v: [f32; 3],
@@ -728,7 +805,7 @@ impl VectorWalk<'_> {
             (NONE, false)
         };
         if search != NONE {
-            let s = self.bsp.leaf_surface(search, self.plane, self.p, self.v, t, check);
+            let s = self.bsp.leaf_surface(search, self.plane, self.p, self.v, t, check, self.materials);
             if let Some(surface) = usize::try_from(s).ok().and_then(|i| self.bsp.surfaces.get(i)) {
                 let invisible = surface.flags & CollisionSurface::INVISIBLE != 0 && f.has(CollisionTestFlags::IGNORE_INVISIBLE);
                 let breakable = surface.flags & CollisionSurface::BREAKABLE != 0 && f.has(CollisionTestFlags::IGNORE_BREAKABLE);
@@ -1473,6 +1550,38 @@ pub(crate) mod tests {
         let down = |f| bsp.test_vector(pt(0.5, 0.5, 2.0), v(0.0, 0.0, -4.0), 1.0, f);
         assert!(down(CollisionTestFlags::front_facing()).is_some());
         assert!(down(CollisionTestFlags::new(CollisionTestFlags::FRONT_FACING | CollisionTestFlags::IGNORE_INVISIBLE)).is_none());
+    }
+
+    /// An absent material's surface does not answer on either path, and the
+    /// leaf's next reference on the plane is asked instead.
+    #[test]
+    fn a_surface_of_an_absent_material_gives_way_to_the_next_reference() {
+        use CollisionMaterialState::{ConnectedSeam, Present, UnmappedSeam};
+        let f = CollisionTestFlags::front_facing();
+        for mut bsp in [floor(), two_sided_floor()] {
+            let down = |b: &CollisionBspModel, states: &[CollisionMaterialState]| {
+                let materials = CollisionMaterialStates::new(states.iter().copied());
+                b.test_vector_with_materials(pt(0.5, 0.5, 2.0), v(0.0, 0.0, -4.0), 1.0, f, &materials).map(|hit| hit.surface)
+            };
+            assert_eq!(down(&bsp, &[Present]), Some(0));
+            assert_eq!(down(&bsp, &[ConnectedSeam]), None);
+            assert_eq!(down(&bsp, &[UnmappedSeam]), None);
+            assert_eq!(down(&bsp, &[Present, ConnectedSeam]), Some(0), "another material's state");
+            // A second surface of material 1 behind the first reference.
+            bsp.surfaces.push(CollisionSurface { material: 1, first_edge: 4, ..bsp.surfaces[0] });
+            let ring: Vec<_> = bsp.edges.iter().map(|edge| CollisionEdge { forward_edge: edge.forward_edge + 4, left_surface: 1, ..*edge }).collect();
+            bsp.edges.extend(ring);
+            bsp.bsp2d_refs.push(Bsp2dRef { plane: 0, node: leaf_ref(1) });
+            for leaf in &mut bsp.leaves {
+                leaf.bsp2d_reference_count = 2;
+            }
+            assert_eq!(down(&bsp, &[Present, Present]), Some(0));
+            assert_eq!(down(&bsp, &[ConnectedSeam, Present]), Some(1));
+            assert_eq!(down(&bsp, &[ConnectedSeam, ConnectedSeam]), None);
+            // No material at all is always present.
+            bsp.surfaces[0].material = -1;
+            assert_eq!(down(&bsp, &[ConnectedSeam, ConnectedSeam]), Some(0));
+        }
     }
 
     #[test]

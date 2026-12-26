@@ -363,7 +363,7 @@ impl View {
     /// The four numbers that turn a stored depth back into a distance from
     /// [`Self::position`] along [`Self::forward`]:
     /// `(k[0] + k[1] * depth) / (k[2] + k[3] * depth)`. The same form holds
-    /// with a far plane, with none and for the orthographic object view.
+    /// with a far plane, with none and for an object view without an eye.
     pub fn depth_to_distance(&self) -> [f32; 4] {
         // Along the axis clip z and w are both linear in the distance:
         // depth = (z0 + z1 d) / (w0 + w1 d).
@@ -371,6 +371,14 @@ impl View {
         let of = |row: [f32; 4], v: [f32; 4]| (0..4).map(|i| row[i] * v[i]).sum::<f32>();
         let (z, w) = (mat_row(&self.projection, 2), mat_row(&self.projection, 3));
         [of(z, eye), -of(w, eye), -of(z, along), of(w, along)]
+    }
+
+    /// `[a, b]` of `1 / distance = a + b * depth`, the form the games' depth
+    /// fades take ([`Self::depth_to_distance`] of a view that has an eye).
+    /// `None` without one, where depth is no such function of the distance.
+    pub fn inverse_distance(&self) -> Option<[f32; 2]> {
+        let [numerator, _, constant, slope] = self.depth_to_distance();
+        (slope != 0.0 && numerator.abs() > 1e-12).then(|| [constant / numerator, slope / numerator])
     }
 
     /// The matrix that takes `(pixel x, pixel y, depth, 1)` to the world less
@@ -392,8 +400,8 @@ impl View {
     }
 
     /// The same camera with other planes: depth 1 at `near` and 0 at `far`
-    /// (or at infinity), the picture otherwise the same. An orthographic
-    /// view, whose depth is no function of a near distance, keeps its own.
+    /// (or at infinity), the picture otherwise the same. A view without an
+    /// eye, whose depth is no function of a near distance, keeps its own.
     pub fn with_planes(&self, near: f32, far: Option<f32>) -> View {
         let w = mat_row(&self.projection, 3);
         // Clip w is the distance times this.
@@ -466,7 +474,8 @@ impl View {
     }
 
     /// A view of the orbiting camera's projection ([`OrbitProjection`]): the
-    /// matrix form of [`clip_position`].
+    /// matrix form of [`clip_position`], whose clip w is the distance along
+    /// the view in world units, as a level's camera has it.
     pub fn of_orbit(camera: &OrbitProjection, size: [u32; 2]) -> View {
         let s = camera.scale;
         let axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
@@ -480,12 +489,14 @@ impl View {
         view[3] = [t[0], t[1], t[2], 1.0];
         let (cs, off, persp) = (camera.clip_scale, camera.clip_offset, camera.perspective);
         let (ds, dm) = (camera.depth_scale, camera.depth_map);
+        let units = camera.clip_units();
         let projection = [
             [cs[0], 0.0, 0.0, 0.0],
             [off[0] * persp, off[1] * persp, ds * dm[0], persp],
             [0.0, cs[1], 0.0, 0.0],
             [off[0], off[1], dm[1], 1.0],
-        ];
+        ]
+        .map(|column| column.map(|value| value * units));
         View {
             position: eye_position(camera),
             view,
@@ -554,6 +565,7 @@ pub fn clip_position(
         view[1] * camera.depth_scale * camera.depth_map[0] + camera.depth_map[1],
         w,
     ]
+    .map(|value| value * camera.clip_units())
 }
 
 /// The frame sprites face from `camera`'s eye.
@@ -729,8 +741,8 @@ mod projection_tests {
         ];
         for (index, view) in views.iter().enumerate() {
             let k = view.depth_to_distance();
-            // The orthographic object view's eye stands far off, so its
-            // points are named from the model's side of it.
+            // The eye of an object view may stand far off, so its points are
+            // named from the model's side of it.
             let start = view.depth_of([1.0, -2.0, 0.5]).max(0.0);
             let from = if index < 3 { 0.0 } else { start };
             for ahead in [0.5, 2.0, 7.5] {
@@ -760,7 +772,7 @@ mod projection_tests {
         }
         let (before, after) = (at(&orbit, 9.0), at(&moved, 9.0));
         assert_eq!([before[0], before[1], before[3]], [after[0], after[1], after[3]]);
-        // Control: the orthographic object view has no near distance.
+        // Control: a view without an eye has no near distance.
         let flat = View::of_orbit(&an_orbit(0.0), [640, 480]);
         assert_eq!(flat.with_planes(0.5, Some(200.0)), flat);
     }
@@ -813,6 +825,45 @@ mod projection_tests {
             column[1] = column[0];
         }
         assert_eq!(invert(&flat), None);
+    }
+
+    /// An object page's clip w is the distance along its view in world units,
+    /// which the games' soft fades take it for, in perspective and
+    /// orthographic, near and far, and for a window of the picture.
+    #[test]
+    fn an_orbits_clip_w_is_the_distance_along_the_view() {
+        use crate::camera::orbiting_camera::OrbitingCamera;
+        use blam_tags::math::RealRectangle2d;
+
+        for perspective in [true, false] {
+            for scale in [0.2, 1.0, 30.0] {
+                let camera = OrbitingCamera {
+                    viewport: RealRectangle2d { x0: 0.0, x1: 640.0, y0: 0.0, y1: 480.0 },
+                    center: [1.0, -2.0, 0.5],
+                    radius: 0.7,
+                    depth_radius: 0.9,
+                    yaw: 0.6,
+                    pitch: -0.3,
+                    scale,
+                    perspective,
+                };
+                let whole = camera.projection();
+                for projection in [whole, whole.windowed([-0.5, 0.0, 0.0, 0.5])] {
+                    let view = View::of_orbit(&projection, [640, 480]);
+                    let eye = length(sub(view.position, camera.center));
+                    for behind in [0.0, 0.3, 0.9] {
+                        let point: [f32; 3] = std::array::from_fn(|i| camera.center[i] + view.forward[i] * behind);
+                        let clip = view.clip(point);
+                        let said = eye + behind;
+                        assert!((clip[3] - said).abs() < 1e-5 * said, "{perspective} at {scale}: {}, not {said}", clip[3]);
+                        let k = view.depth_to_distance();
+                        let depth = clip[2] / clip[3];
+                        let back = (k[0] + k[1] * depth) / (k[2] + k[3] * depth);
+                        assert!((back - said).abs() < 1e-3 * said.min(1.0) + 1e-5 * said, "{perspective} at {scale}: {back}, not {said}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -43,7 +43,7 @@ fn zanzibar_shafts_run_only_in_the_view_that_faces_the_sun() {
     assert_eq!(lit.stages.stages.iter().filter_map(|stage| ids.contains(&stage.id).then_some(stage.id)).collect::<Vec<_>>(), ids);
     assert!(dark.stages.stages.iter().all(|stage| !ids.contains(&stage.id)));
     let adds_shafts = |frame: &crate::render::views::render_view_frame::ViewFrame| {
-        frame.stages.stages.iter().any(|stage| stage.id == StageId::BloomAdd && stage.targets.inputs.contains(&RESULT))
+        frame.stages.stages.iter().any(|stage| stage.id == StageId::BloomAdd && stage.reads.iter().any(|(target, _)| *target == RESULT))
     };
     assert!(adds_shafts(&lit));
     assert!(!adds_shafts(&dark));

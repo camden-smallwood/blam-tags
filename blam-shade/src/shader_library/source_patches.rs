@@ -1,593 +1,303 @@
-//! The changes made to the games' **source**, because Direct3D 11 and naga's
-//! back ends differ or because our renderer gives a pass its values another
-//! way. There is no other place that changes a shader's text.
+//! The headers that the games' shaders include and no kit ships, or ships
+//! without what the shaders take from them. Every other
+//! text is compiled as the kit has it: where HLSL means something that our
+//! back ends do not, the translator has a rule for it ([`crate::hlsl`]), and
+//! what a pass is given (constants, vertices, textures) belongs to the pass.
 
-use std::borrow::Cow;
-use std::sync::Arc;
+use super::Gen3Dialect;
 
-use super::{Gen3Dialect, ShaderFile, SourceText};
-use crate::shader_compiler::material_shader_halo4::normalize_path;
-use crate::shader_compiler::shader_include_gen3::include_tag;
-
-/// One change of one file, made when a request reads it, whatever the request
-/// is, and before its text is hashed: a changed row makes other passes.
-///
-/// The file may hold `anchor` `count` times, or not at all (a mod's own
-/// version). Anything else means that the row no longer knows the file, and
-/// the request answers a fault.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SourcePatch {
-    pub dialect: Gen3Dialect,
+/// A header no kit has, or one that its `includer` finds emptied.
+struct MissingHeader {
+    dialect: Gen3Dialect,
     /// As the game's source names it in an `#include`.
-    pub file: &'static str,
-    /// Empty: `replacement` is the whole file, which no kit has.
-    pub anchor: &'static str,
-    pub replacement: &'static str,
-    pub count: u8,
+    file: &'static str,
+    /// How the path of the tag that includes it begins; empty for any.
+    includer: &'static str,
+    text: &'static str,
 }
 
-/// The light arrays of `lighting_data`, written through a counted index, the
-/// first light's: `[0]`, since both functions run before any other light is
-/// added. Metal's compiler faults on the write through a counter that naga
-/// bounds, on some machines.
-const FLOATING_SHADOW: &str = "lighting\\floating_shadow.fxh";
-const DYNAMIC_LIGHTING: &str = "entrypoints\\dynamic_lighting.fxh";
+/// Reach's `RainPS` and `RainVS`: names, types and order from the reflection
+/// data of the kit's compiled `weather` shaders (Sapien draws with those, so it
+/// never needs this header). `compiled_tests` compares every member with them.
+/// The last argument of `CBUFFER_CONST`, a name for the engine's C++, is ours:
+/// the kit's macro drops it.
+///
+/// The reflection does not have the macros. Their names are in the kit's text,
+/// and what each stands for is read off the compiled code, where the text uses
+/// it in an expression that no other number takes part in:
+/// - `render_rain_particles.vertex_shader`, `default`: `DROP_SIZE` divides the
+///   speed and scales the corner, `DROP_OFFSET` is added to the corner,
+///   `DROP_MAX_ASPECT` is in the `min`, `DROP_MIN_ASPECT` in the `max`,
+///   `DROP_NEAR_FADE_SCALE` and `_OFFSET` are the saturated `mad` of the
+///   distance, and `DROP_ALPHA_SCALE` the last factor of the alpha.
+/// - The same tag's `light_volume`: `LIGHT_CUBE_SIZE_IN_TXEL` divides the drop's
+///   index, `LIGHT_CUBE_TO_VIRTUAL_CUBE_OFFSET` is added to its place,
+///   `LIGHT_CUBE_SIZE_LENGTH` scales x and y, and `LIGHT_CUBE_Z_WRAP` is halved
+///   and wraps z.
+/// - `render_splash_particles.vertex_shader`: `SPLASH_SIZE` and `SPLASH_OFFSET`
+///   are the corner's `mad`, `SPLASH_NEAR_FADE_SCALE` and `_OFFSET` the
+///   distance's.
+/// - `update_rain_particles.pixel_shader`: `SPLASH_COLLISION_HALF_RANGE` is
+///   taken off the depth and compared with it, `SPLASH_HEIGHT` is added to z,
+///   and `camera_forward` is `camera_z` negated in the dot product.
+/// - `update_splash_particles.compute_shader`: `SPLASH_AGE_DELTA` is added to
+///   the age.
+const RAIN_REGISTERS: &str = r"
+CBUFFER_BEGIN(RainPS)
+    CBUFFER_CONST(RainPS, float4, center, k_ps_rain_center)
+    CBUFFER_CONST(RainPS, float4, virtual_offset, k_ps_rain_virtual_offset)
+    CBUFFER_CONST(RainPS, float4, shadow_proj, k_ps_rain_shadow_proj)
+    CBUFFER_CONST(RainPS, float4, shadow_depth, k_ps_rain_shadow_depth)
+    CBUFFER_CONST(RainPS, float4, export_stream_constant, k_ps_rain_export_stream_constant)
+    CBUFFER_CONST(RainPS, float4, rain_depth_constants, k_ps_rain_depth_constants)
+    CBUFFER_CONST(RainPS, float4, splash_collision, k_ps_rain_splash_collision)
+    CBUFFER_CONST(RainPS, float3, camera_x, k_ps_rain_camera_x)
+    CBUFFER_CONST(RainPS, float, camera_x_pad, k_ps_rain_camera_x_pad)
+    CBUFFER_CONST(RainPS, float3, camera_y, k_ps_rain_camera_y)
+    CBUFFER_CONST(RainPS, float, camera_y_pad, k_ps_rain_camera_y_pad)
+    CBUFFER_CONST(RainPS, float3, camera_z, k_ps_rain_camera_z)
+    CBUFFER_CONST(RainPS, float, camera_z_pad, k_ps_rain_camera_z_pad)
+    CBUFFER_CONST(RainPS, float3, camera_position, k_ps_rain_camera_position)
+    CBUFFER_CONST(RainPS, float, camera_position_pad, k_ps_rain_camera_position_pad)
+    CBUFFER_CONST(RainPS, float4, particle_tint, k_ps_rain_particle_tint)
+    CBUFFER_CONST(RainPS, float4, splash_tint, k_ps_rain_splash_tint)
+    CBUFFER_CONST(RainPS, float4, ripple_constants, k_ps_rain_ripple_constants)
+    CBUFFER_CONST(RainPS, float4x4, view_projection, k_ps_rain_view_projection)
+    CBUFFER_CONST(RainPS, bool, particle_alpha_blend, k_ps_rain_particle_alpha_blend)
+CBUFFER_END
+CBUFFER_BEGIN(RainVS)
+    CBUFFER_CONST(RainVS, float4, vs_center, k_vs_rain_center)
+    CBUFFER_CONST(RainVS, float4, vs_virtual_offset, k_vs_rain_virtual_offset)
+    CBUFFER_CONST(RainVS, float4, vs_shadow_proj, k_vs_rain_shadow_proj)
+    CBUFFER_CONST(RainVS, float4, vs_shadow_depth, k_vs_rain_shadow_depth)
+    CBUFFER_CONST(RainVS, float4, drop_constants, k_vs_rain_drop_constants)
+    CBUFFER_CONST(RainVS, float4, splash_constants, k_vs_rain_splash_constants)
+    CBUFFER_CONST(RainVS, float4, NaN, k_vs_rain_nan)
+    CBUFFER_CONST(RainVS, float4x4, vs_view_projection, k_vs_rain_view_projection)
+    CBUFFER_CONST(RainVS, float4, lighting_position_and_cutoff, k_vs_rain_lighting_position_and_cutoff)
+    CBUFFER_CONST(RainVS, float4, lighting_color_and_falloff_ratio, k_vs_rain_lighting_color_and_falloff_ratio)
+    CBUFFER_CONST(RainVS, float4, lighting_direction_and_attenuation, k_vs_rain_lighting_direction_and_attenuation)
+    CBUFFER_CONST(RainVS, float4, lighting_falloff_speed_view_direction, k_vs_rain_lighting_falloff_speed_view_direction)
+    CBUFFER_CONST(RainVS, float4, light_cube1, k_vs_rain_light_cube1)
+    CBUFFER_CONST(RainVS, float4, light_cube2, k_vs_rain_light_cube2)
+    CBUFFER_CONST(RainVS, float4, vs_ripple_constants, k_vs_rain_ripple_constants)
+    CBUFFER_CONST(RainVS, float4x4, position_to_previous_position, k_vs_rain_position_to_previous_position)
+    CBUFFER_CONST(RainVS, float4, drop_constants2, k_vs_rain_drop_constants2)
+CBUFFER_END
+#define DROP_SIZE (drop_constants.x)
+#define DROP_OFFSET (drop_constants.y)
+#define DROP_MIN_ASPECT (drop_constants.z)
+#define DROP_MAX_ASPECT (drop_constants.w)
+#define DROP_NEAR_FADE_SCALE (drop_constants2.x)
+#define DROP_NEAR_FADE_OFFSET (drop_constants2.y)
+#define DROP_ALPHA_SCALE (drop_constants2.z)
+#define SPLASH_SIZE (splash_constants.x)
+#define SPLASH_OFFSET (splash_constants.y)
+#define SPLASH_NEAR_FADE_SCALE (splash_constants.z)
+#define SPLASH_NEAR_FADE_OFFSET (splash_constants.w)
+#define SPLASH_COLLISION_HALF_RANGE (splash_collision.x)
+#define SPLASH_HEIGHT (splash_collision.y)
+#define SPLASH_AGE_DELTA (splash_collision.z)
+#define LIGHT_CUBE_SIZE_IN_TXEL (light_cube1.x)
+#define LIGHT_CUBE_SIZE_LENGTH (light_cube1.y)
+#define LIGHT_CUBE_TO_VIRTUAL_CUBE_OFFSET (light_cube1.zw)
+#define LIGHT_CUBE_Z_WRAP (light_cube2.x)
+#define camera_forward (-camera_z)
+";
 
-/// Both games use this include name, but only Halo 3 has the early depth return.
-pub const HALO3_WATER_SHADING: &str = "water_shading.fx";
-const WATER_DEPTH_TEST: &str = "if (depth_water > INTERPOLATORS.position.z)";
-const WATER_SCENE_RETURN: &str = "return convert_to_render_target(scene_ldr_texture_color, true, true);";
-const WATER_FINAL_RETURN: &str = "return convert_to_render_target(float4(output_color, 1.0f), true, true);";
-const CE_WATER_REFLECTION: &str = "shaders\\fx\\transparent_water_reflection.psh";
-const CE_RIPPLE_SAMPLE: &str = "Texture0.Sample(TexS0, Tex0.xy)";
-const CE_RIPPLE_SAMPLE_BIASED: &str = "Texture0.SampleBias(TexS0, Tex0.xy, c1.y)";
-const PARTICLE_ENTRYPOINTS: &str = "fx\\entrypoints\\particle.fxh";
-const SOFT_DEPTH: &str = "depth_fade.fxh";
-const SOFT_DEPTH_DECODE: &str = "float sceneDepth = 1.0f / ((psDepthConstants.x + psDepthConstants.y) - psDepthConstants.y * depthValue.x);";
-const HALO3_SOFT_FADE: &str = "common.fx";
-const HALO3_ENTRY_POINTS: &str = "entry_points.fx";
-const HALO3_Z_TO_W: &str = "return k.y / (z - k.x);";
+/// Reach's cheap particles: names, types, order and registers from the
+/// reflection data of the kit's compiled `cheap_particles` shaders, as in
+/// [`RAIN_REGISTERS`]. Two things of it are in no compiled shader, for nothing
+/// uses them: the samplers of the two type textures, which the text only loads
+/// from. They come with the macro, whose `GlobalTexture_` name is there.
+///
+/// The macros, whose names are in the kit's text:
+/// - `CS_CHEAP_PARTICLE_*_THREADS` is the thread group that each compiled
+///   compute shader declares.
+/// - `k_cheap_particle_row_shift` and `_mask` are the shift by 4 and the `and`
+///   with 15 of the thread's number in `cheap_particles_spawn.compute_shader`.
+/// - `spawn_*`, `*_texture_transform` and `*_in_local_space` read the emitter's
+///   row (`g_system_index`), whose members the reflection names. Which member
+///   each reads is the byte offset in the same shader's code: the transform at
+///   80 goes to the sample of `t0`, 96 to `t1` and 112 to `t2`; the flags at
+///   128, 132 and 136 pick the normalized velocity, the turned position and the
+///   turned velocity; the up at 172 and the forward at 156 make the axes.
+const CHEAP_PARTICLE_REGISTERS: &str = r"
+#define CS_CHEAP_PARTICLE_INIT_THREADS 64
+#define CS_CHEAP_PARTICLE_SPAWN_THREADS 64
+#define CS_CHEAP_PARTICLE_UPDATE_THREADS 64
+#define k_cheap_particle_row_shift 4
+#define k_cheap_particle_row_mask 15
+struct s_cheap_particle_data
+{
+    float4 position_age;
+    uint2 velocity_delta_age;
+    uint parameters;
+};
+struct s_particle_row
+{
+    uint start;
+    uint system_count;
+};
+struct s_cheap_particle_spawn_params
+{
+    float4 position_parameters_;
+    float4 velocity_parameters_;
+    float4 time_parameters_;
+    float4 type_thresholds_;
+    float4 type_constants_;
+    float4 random_sampler_transform_;
+    float4 position_sampler_transform_;
+    float4 velocity_sampler_transform_;
+    bool spawn_velocity_normalize_;
+    bool position_in_local_space_;
+    bool velocity_in_local_space_;
+    float4 position_;
+    float4 forward_;
+    float4 up_;
+};
+CBUFFER_BEGIN(CheapParticleGlobalVS)
+    CBUFFER_CONST(CheapParticleGlobalVS, float4, delta_time, k_vs_cheap_particle_delta_time)
+    CBUFFER_CONST(CheapParticleGlobalVS, float4, collision_depth_constants, k_vs_cheap_particle_collision_depth_constants)
+    CBUFFER_CONST(CheapParticleGlobalVS, float4, turbulence_transform, k_vs_cheap_particle_turbulence_transform)
+    CBUFFER_CONST(CheapParticleGlobalVS, float4, NaN, k_vs_cheap_particle_nan)
+    CBUFFER_CONST(CheapParticleGlobalVS, float4x4, view_projection, k_vs_cheap_particle_view_projection)
+    CBUFFER_CONST(CheapParticleGlobalVS, float4, vs_array_texture_parameters, k_vs_cheap_particle_array_texture_parameters)
+    CBUFFER_CONST(CheapParticleGlobalVS, float3x3, vs_worldspace_normal_axis, k_vs_cheap_particle_worldspace_normal_axis)
+    CBUFFER_CONST(CheapParticleGlobalVS, float, vs_worldspace_normal_axis_pad, k_vs_cheap_particle_worldspace_normal_axis_pad)
+CBUFFER_END
+CBUFFER_BEGIN(CheapParticleIndexRange)
+    CBUFFER_CONST(CheapParticleIndexRange, uint4, particle_index_range, k_cheap_particle_index_range)
+CBUFFER_END
+COMPUTE_TEXTURE_AND_SAMPLER(_2D, random_texture, k_cs_cheap_particle_random_texture, 0)
+COMPUTE_TEXTURE_AND_SAMPLER(_2D, position_texture, k_cs_cheap_particle_position_texture, 1)
+COMPUTE_TEXTURE_AND_SAMPLER(_2D, velocity_texture, k_cs_cheap_particle_velocity_texture, 2)
+COMPUTE_TEXTURE_AND_SAMPLER(_2D, cs_type_texture, k_cs_cheap_particle_type_texture, 3)
+COMPUTE_TEXTURE_AND_SAMPLER(_2D, collision_depth_buffer, k_cs_cheap_particle_collision_depth_buffer, 0)
+COMPUTE_TEXTURE_AND_SAMPLER(_2D, collision_normal_buffer, k_cs_cheap_particle_collision_normal_buffer, 1)
+VERTEX_TEXTURE_AND_SAMPLER(_2D, vs_type_texture, k_vs_cheap_particle_type_texture, 0)
+VERTEX_TEXTURE_AND_SAMPLER(_2D, fog_table, k_vs_cheap_particle_fog_table, 1)
+PIXEL_TEXTURE_AND_SAMPLER(_2D_ARRAY, render_texture, k_ps_cheap_particle_render_texture, 0)
+STRUCTURED_BUFFER(cheap_particle_row_buffer, k_cs_cheap_particle_row_buffer, s_particle_row, 4)
+STRUCTURED_BUFFER(spawn_params_buffer, k_cs_cheap_particle_spawn_params_buffer, s_cheap_particle_spawn_params, 5)
+STRUCTURED_BUFFER(vs_particle_state_buffer, k_vs_particle_state_buffer, s_cheap_particle_data, 16)
+RW_STRUCTURED_BUFFER(cs_particle_state_buffer, k_cs_particle_state_buffer, s_cheap_particle_data, 0)
+static uint g_system_index;
+#define spawn_position_parameters (spawn_params_buffer[g_system_index].position_parameters_)
+#define spawn_velocity_parameters (spawn_params_buffer[g_system_index].velocity_parameters_)
+#define spawn_time_parameters (spawn_params_buffer[g_system_index].time_parameters_)
+#define spawn_type_thresholds (spawn_params_buffer[g_system_index].type_thresholds_)
+#define spawn_type_constants (spawn_params_buffer[g_system_index].type_constants_)
+#define random_texture_transform (spawn_params_buffer[g_system_index].random_sampler_transform_)
+#define position_texture_transform (spawn_params_buffer[g_system_index].position_sampler_transform_)
+#define velocity_texture_transform (spawn_params_buffer[g_system_index].velocity_sampler_transform_)
+#define spawn_velocity_normalize (spawn_params_buffer[g_system_index].spawn_velocity_normalize_)
+#define position_in_local_space (spawn_params_buffer[g_system_index].position_in_local_space_)
+#define velocity_in_local_space (spawn_params_buffer[g_system_index].velocity_in_local_space_)
+#define spawn_position (spawn_params_buffer[g_system_index].position_)
+#define spawn_forward (spawn_params_buffer[g_system_index].forward_)
+#define spawn_up (spawn_params_buffer[g_system_index].up_)
+";
 
-pub static SOURCE_PATCHES: &[SourcePatch] = &[
-    SourcePatch {
-        dialect: Gen3Dialect::Halo4,
-        file: FLOATING_SHADOW,
-        anchor: "light_direction_specular_scalar[shader_data.lighting_data.light_component_count]",
-        replacement: "light_direction_specular_scalar[0]",
-        count: 3,
-    },
-    SourcePatch {
-        dialect: Gen3Dialect::Halo4,
-        file: FLOATING_SHADOW,
-        anchor: "light_intensity_diffuse_scalar[shader_data.lighting_data.light_component_count]",
-        replacement: "light_intensity_diffuse_scalar[0]",
-        count: 3,
-    },
-    SourcePatch {
-        dialect: Gen3Dialect::Halo4,
-        file: DYNAMIC_LIGHTING,
-        anchor: "light_direction_specular_scalar[lighting_data.light_component_count]",
-        replacement: "light_direction_specular_scalar[0]",
-        count: 1,
-    },
-    SourcePatch {
-        dialect: Gen3Dialect::Halo4,
-        file: DYNAMIC_LIGHTING,
-        anchor: "light_intensity_diffuse_scalar[lighting_data.light_component_count]",
-        replacement: "light_intensity_diffuse_scalar[0]",
-        count: 1,
-    },
-    // Halo 3's and ODST's patchy fog: the quad is the fixed (x, y, 1, 1), and
-    // this matrix, the draw's own, puts it into the view, so that
-    // `View_Projection` stays the one every pass of the view reads.
-    SourcePatch {
-        dialect: Gen3Dialect::Halo3,
-        file: "patchy_fog.hlsl",
-        anchor: "struct s_vertex_in",
-        replacement: "float4x4 baboon_patchy_world;\nstruct s_vertex_in",
-        count: 1,
-    },
-    SourcePatch {
-        dialect: Gen3Dialect::Halo3,
-        file: "patchy_fog.hlsl",
-        anchor: "vertex_out.position= mul(vertex_in.position, View_Projection);",
-        replacement: "vertex_in.position= mul(vertex_in.position, baboon_patchy_world);\n\tvertex_out.position= mul(vertex_in.position, View_Projection);",
-        count: 1,
-    },
-    // Halo 3 and ODST pass the offset through a helper parameter, which naga
-    // cannot use as a constant sample offset. FXAA samples mip zero, so shift
-    // the UV by the offset times the reciprocal frame size before sampling.
-    SourcePatch {
-        dialect: Gen3Dialect::Halo3,
-        file: "fxaa3_11.fx",
-        anchor: "#define FxaaTexOff(_t, _p, _o, _r) sample2DlodOffset(_t, _p, 0.0, _o)",
-        replacement: "#define FxaaTexOff(_t, _p, _o, _r) sample2Dlod(_t, (_p) + float2(_o) * (_r), 0.0)",
-        count: 1,
-    },
+/// Reach's five shaders for Cortana on the HUD, left over from Halo 3. They take
+/// their constants from `hlsl_constant_mapping`, all of which Reach put in a
+/// comment, so they compile neither here nor with the game's own compiler.
+/// - `g_exposure` is in Reach's `hlsl_constant_globals`, which its other HUD
+///   shaders include in that place.
+/// - `CHUDCortanaPS` is the block of Halo 3's and ODST's `chud_registers`
+///   (equal in both), which Reach's `chud_registers` has dropped.
+///
+/// Nothing proves this one: Reach ships no compiled version of the five, and no
+/// tag names them.
+const CORTANA_CONSTANTS: &str = r#"
+#include "hlsl_constant_globals.fx"
+CBUFFER_BEGIN(CHUDCortanaPS)
+    CBUFFER_CONST(CHUDCortanaPS, float4, cortana_back_colormix_result, k_ps_cortana_back_colormix_result)
+    CBUFFER_CONST(CHUDCortanaPS, float4, cortana_back_hsv_result, k_ps_cortana_back_hsv_result)
+    CBUFFER_CONST(CHUDCortanaPS, float4, cortana_texcam_colormix_result, k_ps_cortana_texcam_colormix_result)
+    CBUFFER_CONST(CHUDCortanaPS, float4, cortana_comp_solarize_inmix, k_ps_cortana_comp_solarize_inmix)
+    CBUFFER_CONST(CHUDCortanaPS, float4, cortana_comp_solarize_outmix, k_ps_cortana_comp_solarize_outmix)
+    CBUFFER_CONST(CHUDCortanaPS, float4, cortana_comp_solarize_result, k_ps_cortana_comp_solarize_result)
+    CBUFFER_CONST(CHUDCortanaPS, float4, cortana_comp_doubling_inmix, k_ps_cortana_comp_doubling_inmix)
+    CBUFFER_CONST(CHUDCortanaPS, float4, cortana_comp_doubling_outmix, k_ps_cortana_comp_doubling_outmix)
+    CBUFFER_CONST(CHUDCortanaPS, float4, cortana_comp_doubling_result, k_ps_cortana_comp_doubling_result)
+    CBUFFER_CONST(CHUDCortanaPS, float4, cortana_comp_colorize_inmix, k_ps_cortana_comp_colorize_inmix)
+    CBUFFER_CONST(CHUDCortanaPS, float4, cortana_comp_colorize_outmix, k_ps_cortana_comp_colorize_outmix)
+    CBUFFER_CONST(CHUDCortanaPS, float4, cortana_comp_colorize_result, k_ps_cortana_comp_colorize_result)
+    CBUFFER_CONST(CHUDCortanaPS, float4, cortana_texcam_bloom_inmix, k_ps_cortana_texcam_bloom_inmix)
+    CBUFFER_CONST(CHUDCortanaPS, float4, cortana_texcam_bloom_outmix, k_ps_cortana_texcam_bloom_outmix)
+    CBUFFER_CONST(CHUDCortanaPS, float4, cortana_texcam_bloom_result, k_ps_cortana_texcam_bloom_result)
+    CBUFFER_CONST(CHUDCortanaPS, float4, cortana_vignette_data, k_ps_cortana_vignette_data)
+CBUFFER_END
+"#;
+
+static MISSING_HEADERS: &[MissingHeader] = &[
     // Reach's `decorators.hlsl` includes this header, which the include rule
     // cuts to `decorators\decorators`: the decorator source itself. No kit has
     // it. It only sets the alpha test, and Reach's compiled decorator shaders
     // clip at 0.5.
-    SourcePatch {
+    MissingHeader {
         dialect: Gen3Dialect::Reach,
         file: "decorators\\decorators.h",
-        anchor: "",
-        replacement: "#define k_decorator_alpha_test_threshold 0.5f\n",
-        count: 1,
+        includer: "",
+        text: "#define k_decorator_alpha_test_threshold 0.5f\n",
     },
-    // Keep every lane in the quad running through the implicit-derivative
-    // samples after the depth test. Select the original result at the end,
-    // so the shoreline's mip choice no longer depends on divergent returns.
-    SourcePatch {
-        dialect: Gen3Dialect::Halo3,
-        file: HALO3_WATER_SHADING,
-        anchor: WATER_DEPTH_TEST,
-        replacement: "\n#define BABOON_WATER_DEPTH_SELECT 1\n\
-                      bool baboon_water_behind = (depth_water > INTERPOLATORS.position.z);\n\
-                      float4 baboon_water_scene_color = float4(0.0f, 0.0f, 0.0f, 0.0f);\n",
-        count: 1,
+    // The kit's rain shaders include a header it does not ship.
+    MissingHeader {
+        dialect: Gen3Dialect::Reach,
+        file: "weather\\rain_registers.h",
+        includer: "",
+        text: RAIN_REGISTERS,
     },
-    SourcePatch {
-        dialect: Gen3Dialect::Halo3,
-        file: HALO3_WATER_SHADING,
-        anchor: WATER_SCENE_RETURN,
-        replacement: "baboon_water_scene_color = scene_ldr_texture_color;",
-        count: 1,
+    MissingHeader {
+        dialect: Gen3Dialect::Reach,
+        file: "effects\\cheap_particle_system_registers.h",
+        includer: "",
+        text: CHEAP_PARTICLE_REGISTERS,
     },
-    SourcePatch {
-        dialect: Gen3Dialect::Halo3,
-        file: HALO3_WATER_SHADING,
-        anchor: WATER_FINAL_RETURN,
-        replacement: "\n#ifdef BABOON_WATER_DEPTH_SELECT\n\
-                      return convert_to_render_target(baboon_water_behind ? baboon_water_scene_color : float4(output_color, 1.0f), true, true);\n\
-                      #undef BABOON_WATER_DEPTH_SELECT\n\
-                      #else\n\
-                      return convert_to_render_target(float4(output_color, 1.0f), true, true);\n\
-                      #endif\n",
-        count: 1,
-    },
-    // In both MCC particle_base tags, only the particle model reads these
-    // values to unpack mesh_vertices. They describe that buffer, not an object.
-    SourcePatch {
-        dialect: Gen3Dialect::Halo4,
-        file: PARTICLE_ENTRYPOINTS,
-        anchor: "#include \"fx/particle_index_registers.fxh\"",
-        replacement: "#include \"fx/particle_index_registers.fxh\"\n\
-                      float4 baboon_particle_position_scale;\n\
-                      float4 baboon_particle_position_offset;\n\
-                      float4 baboon_particle_uv_scale_offset;",
-        count: 1,
-    },
-    SourcePatch {
-        dialect: Gen3Dialect::Halo4,
-        file: PARTICLE_ENTRYPOINTS,
-        anchor: "pos_sample.xyz * vs_mesh_position_compression_scale.xyz + vs_mesh_position_compression_offset.xyz",
-        replacement: "pos_sample.xyz * baboon_particle_position_scale.xyz + baboon_particle_position_offset.xyz",
-        count: 1,
-    },
-    SourcePatch {
-        dialect: Gen3Dialect::Halo4,
-        file: PARTICLE_ENTRYPOINTS,
-        anchor: "uv_sample.xy * vs_mesh_uv_compression_scale_offset.xy + vs_mesh_uv_compression_scale_offset.zw",
-        replacement: "uv_sample.xy * baboon_particle_uv_scale_offset.xy + baboon_particle_uv_scale_offset.zw",
-        count: 1,
-    },
-    // ComputeDepthFade in both kits assumes Sapien's perspective projection
-    // (H4-Q62). Only change its depth decode. Other users of psDepthConstants
-    // still get the kit's original register, including its pixel scale.
-    SourcePatch {
-        dialect: Gen3Dialect::Halo4,
-        file: SOFT_DEPTH,
-        anchor: "float ComputeDepthFade(float2 screenCoords, float inputDepth)",
-        replacement: "float4 baboon_soft_depth_to_distance;\nfloat ComputeDepthFade(float2 screenCoords, float inputDepth)",
-        count: 1,
-    },
-    SourcePatch {
-        dialect: Gen3Dialect::Halo4,
-        file: SOFT_DEPTH,
-        anchor: SOFT_DEPTH_DECODE,
-        replacement: "float sceneDepth = (baboon_soft_depth_to_distance.x + baboon_soft_depth_to_distance.y * depthValue.x) / \
-                      (baboon_soft_depth_to_distance.z + baboon_soft_depth_to_distance.w * depthValue.x);",
-        count: 1,
-    },
-    // Halo 3's soft fade turns the scene's depth into distance with the game
-    // camera's planes, compiled in (`z_to_w_coeffs`: 0.0078125 and 10240). An
-    // object page draws its depth with its own camera, perspective or
-    // orthographic, so the drawing view gives the numbers: the game's own in a
-    // level. The fade itself is the game's.
-    SourcePatch {
-        dialect: Gen3Dialect::Halo3,
-        file: HALO3_SOFT_FADE,
-        anchor: "float z_to_w(float z)",
-        replacement: "float4 baboon_soft_depth_to_distance;\n\
-                      float baboon_view_distance(float4 position)\n\
-                      {\n\
-                      \tif (baboon_soft_depth_to_distance.w != 0.0f) { return position.w; }\n\
-                      \treturn (baboon_soft_depth_to_distance.x * position.w + baboon_soft_depth_to_distance.y * position.z) / \
-                      (baboon_soft_depth_to_distance.z * position.w + baboon_soft_depth_to_distance.w * position.z);\n\
-                      }\n\
-                      float z_to_w(float z)",
-        count: 1,
-    },
-    SourcePatch {
-        dialect: Gen3Dialect::Halo3,
-        file: HALO3_SOFT_FADE,
-        anchor: HALO3_Z_TO_W,
-        replacement: "return (baboon_soft_depth_to_distance.x + baboon_soft_depth_to_distance.y * z) / \
-                      (baboon_soft_depth_to_distance.z + baboon_soft_depth_to_distance.w * z);",
-        count: 1,
-    },
-    // The fade's own distance is the vertex's clip w, which an orthographic
-    // view holds at 1: there it is the distance from the same numbers. In a
-    // perspective view (`w` of the numbers not 0) it stays the clip w.
-    SourcePatch {
-        dialect: Gen3Dialect::Halo3,
-        file: HALO3_ENTRY_POINTS,
-        anchor: "float3(vertex.texcoord, vsout.position.w)",
-        replacement: "float3(vertex.texcoord, baboon_view_distance(vsout.position))",
-        count: 5,
-    },
-    SourcePatch {
-        dialect: Gen3Dialect::Halo3,
-        file: HALO3_ENTRY_POINTS,
-        anchor: "vsout.texcoord.z = vsout.position.w;",
-        replacement: "vsout.texcoord.z = baboon_view_distance(vsout.position);",
-        count: 1,
-    },
-    // Object PCA is applied before uploading the ordinary rigid/skinned
-    // vertex. Its two extra channels ride in position.w and normal.w.
-    SourcePatch {
-        dialect: Gen3Dialect::Halo4,
-        file: "deform.fxh",
-        anchor: "deform_flat_rigid(vertex, vertexColor, local_to_world_transform);\n}\n\nvoid deform_previous_rigid(",
-        replacement: "if (vertex.normal.w >= 2.0) {\n\
-                         vertexColor = float4(1.0 - vertex.position.w, 1.0, 1.0 - f16tof32((uint)(vertex.normal.w - 2.0)), 1.0);\n\
-                         vertex.position.w = 1.0;\n\
-                         vertex.normal.w = 1.0;\n\
-                      }\n\
-                      deform_flat_rigid(vertex, vertexColor, local_to_world_transform);\n}\n\nvoid deform_previous_rigid(",
-        count: 1,
-    },
-    SourcePatch {
-        dialect: Gen3Dialect::Halo4,
-        file: "deform.fxh",
-        anchor: "deform_flat_skinned(vertex, vertexColor, local_to_world_transform);\n}\n\nvoid deform_previous_skinned(",
-        replacement: "if (vertex.normal.w >= 2.0) {\n\
-                         vertexColor = float4(1.0 - vertex.position.w, 1.0, 1.0 - f16tof32((uint)(vertex.normal.w - 2.0)), 1.0);\n\
-                         vertex.position.w = 1.0;\n\
-                         vertex.normal.w = 1.0;\n\
-                      }\n\
-                      deform_flat_skinned(vertex, vertexColor, local_to_world_transform);\n}\n\nvoid deform_previous_skinned(",
-        count: 1,
+    MissingHeader {
+        dialect: Gen3Dialect::Reach,
+        file: "hlsl_constant_mapping.fx",
+        includer: "shaders\\chud\\chud_cortana_",
+        text: CORTANA_CONSTANTS,
     },
 ];
 
-impl SourcePatch {
-    /// Whether `file` is the one this row changes.
-    pub fn is_of(&self, file: &ShaderFile) -> bool {
-        if self.anchor.is_empty() {
-            return false;
-        }
-        match file {
-            ShaderFile::Include(name) => {
-                self.dialect != Gen3Dialect::Halo4 && name.eq_ignore_ascii_case(&include_tag(self.dialect, self.file))
-            }
-            ShaderFile::Embedded { file, .. } => {
-                let path = normalize_path(file);
-                let folder = path.strip_suffix(self.file);
-                self.dialect == Gen3Dialect::Halo4 && folder.is_some_and(|folder| folder.is_empty() || folder.ends_with('\\'))
-            }
-            ShaderFile::Kit(_) | ShaderFile::Tag { .. } => false,
-        }
-    }
-}
-
-/// The text for an `#include` that no kit has a file for.
-pub(super) fn whole_file(dialect: Gen3Dialect, name: &str) -> Option<&'static str> {
+/// The text for an `#include` in the tag `includer` that no kit has a file for,
+/// or only an emptied one.
+pub(super) fn whole_file(dialect: Gen3Dialect, name: &str, includer: &str) -> Option<&'static str> {
     let name = name.replace('/', "\\");
-    let row = SOURCE_PATCHES.iter().find(|patch| patch.anchor.is_empty() && patch.dialect == dialect && patch.file.eq_ignore_ascii_case(&name));
-    row.map(|patch| patch.replacement)
-}
-
-/// `source`, the text of `file`, as our passes compile it.
-pub(super) fn patched(file: &ShaderFile, source: Arc<SourceText>) -> Result<Arc<SourceText>, String> {
-    if let ShaderFile::Include(name) = file
-        && name.eq_ignore_ascii_case(&include_tag(Gen3Dialect::Halo3, HALO3_WATER_SHADING))
-        && !water_depth_select(&source.text)?
-    {
-        return Ok(source);
-    }
-    let mut text = Cow::Borrowed(&*source.text);
-    if let ShaderFile::Kit(path) = file
-        && path.replace('/', "\\").eq_ignore_ascii_case(CE_WATER_REFLECTION)
-    {
-        // wgpu does not have a sampler MipLODBias. Carry the water-only
-        // stage-0 state in an unused lane of the reflection's fog register.
-        match text.matches(CE_RIPPLE_SAMPLE).count() {
-            0 => {}
-            1 => text = Cow::Owned(text.replace(CE_RIPPLE_SAMPLE, CE_RIPPLE_SAMPLE_BIASED)),
-            found => return Err(format!("{path}: expected one ripple sample, found {found}")),
-        }
-    }
-    if let ShaderFile::Kit(path) = file
-        && matches!(path.replace('/', "\\").to_ascii_lowercase().as_str(), "shaders\\psh\\fog.psh" | "shaders\\psh\\fog_akill.psh")
-    {
-        // D3D splats the returned scalar into RGBA; the GLSL linker needs
-        // the conversion written out. Leave the base-map clip alone.
-        let scalar = "return lerp(1 - input.T0.x, result, fog_c.y);";
-        if text.contains(scalar) {
-            text = Cow::Owned(text.replace(scalar, "return float4(lerp(1 - input.T0.x, result, fog_c.y));"));
-        }
-    }
-    for patch in SOURCE_PATCHES.iter().filter(|patch| patch.is_of(file)) {
-        let found = text.matches(patch.anchor).count();
-        if found == 0 {
-            continue;
-        }
-        if found != usize::from(patch.count) {
-            return Err(format!("{}: {found} times \"{}\", which our change of it expects {} times", patch.file, patch.anchor, patch.count));
-        }
-        text = Cow::Owned(text.replace(patch.anchor, patch.replacement));
-    }
-    let changed = match text {
-        Cow::Borrowed(_) => None,
-        Cow::Owned(text) => Some(Arc::new(SourceText::of(&text))),
+    let is_it = |header: &&MissingHeader| {
+        let begins = includer.get(..header.includer.len()).is_some_and(|start| start.eq_ignore_ascii_case(header.includer));
+        header.dialect == dialect && header.file.eq_ignore_ascii_case(&name) && begins
     };
-    Ok(changed.unwrap_or(source))
-}
-
-/// The three changes are one rewrite. ODST and modified shaders that have
-/// neither early anchor keep their own final return unchanged.
-fn water_depth_select(text: &str) -> Result<bool, String> {
-    let depth = text.find(WATER_DEPTH_TEST);
-    let early = text.find(WATER_SCENE_RETURN);
-    match (depth, early, text.find(WATER_FINAL_RETURN)) {
-        (None, None, _) => Ok(false),
-        (Some(depth), Some(early), Some(last)) if depth < early && early < last => Ok(true),
-        _ => Err(format!("{HALO3_WATER_SHADING}: incomplete or out-of-order depth-select anchors")),
-    }
+    MISSING_HEADERS.iter().find(is_it).map(|header| header.text)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn source(text: &str) -> Arc<SourceText> {
-        Arc::new(SourceText::of(text))
-    }
-
-    fn embedded(file: &str) -> ShaderFile {
-        ShaderFile::Embedded { shader: "shaders\\a".to_owned(), file: file.to_owned() }
-    }
-
-    #[test]
-    fn a_patch_finds_its_file_and_no_other() {
-        let shadow = &SOURCE_PATCHES[0];
-        assert!(shadow.is_of(&embedded("data\\shaders\\material_shaders\\include\\materials\\..\\lighting\\Floating_Shadow.fxh")));
-        assert!(!shadow.is_of(&embedded("data\\shaders\\material_shaders\\include\\lighting\\dynamic_lighting.fxh")));
-        assert!(!shadow.is_of(&embedded("include\\old_lighting\\floating_shadow.fxh")));
-        let fog = &SOURCE_PATCHES[4];
-        assert!(fog.is_of(&ShaderFile::Include("shaders\\patchy_fog_hlsl".to_owned())));
-        assert!(!fog.is_of(&ShaderFile::Include("shaders\\explicit\\patchy_fog".to_owned())), "Reach's");
-        assert!(!fog.is_of(&ShaderFile::Kit("shaders\\patchy_fog_hlsl".to_owned())));
-    }
-
-    #[test]
-    fn a_patch_is_made_as_often_as_it_says_or_not_at_all() {
-        let file = embedded("include\\entrypoints\\dynamic_lighting.fxh");
-        let line = SOURCE_PATCHES[2].anchor;
-        let raw = source(&format!("a.{line} = 1;"));
-        let once = patched(&file, Arc::clone(&raw)).unwrap();
-        assert_eq!(&*once.text, "a.light_direction_specular_scalar[0] = 1;");
-        assert_ne!(once.hash, raw.hash, "another text, another pass");
-        let none = source("a mod's own");
-        assert!(Arc::ptr_eq(&patched(&file, Arc::clone(&none)).unwrap(), &none));
-        assert!(patched(&file, source(&format!("{line} {line}"))).is_err());
-    }
-
-    #[test]
-    fn halo4_effect_patches_leave_the_legacy_depth_register_and_object_compression_alone() {
-        let depth = source(&format!(
-            "float ComputeDepthFade(float2 screenCoords, float inputDepth) {{\n\
-             {SOFT_DEPTH_DECODE}\n\
-             return saturate(sceneDepth - inputDepth);\n}}\n\
-             float2 DepthFadePixels(float2 screenCoords) {{ return screenCoords * psDepthConstants.z; }}"
-        ));
-        let patched_depth = patched(&embedded("include\\depth_fade.fxh"), depth).unwrap();
-        assert!(patched_depth.text.contains("float4 baboon_soft_depth_to_distance;"));
-        assert!(patched_depth.text.contains("return saturate(sceneDepth - inputDepth);"));
-        assert!(patched_depth.text.contains("screenCoords * psDepthConstants.z"));
-        assert!(!patched_depth.text.contains(SOFT_DEPTH_DECODE));
-
-        let particle = source(
-            "#include \"fx/particle_index_registers.fxh\"\n\
-             vertex_pos = pos_sample.xyz * vs_mesh_position_compression_scale.xyz + vs_mesh_position_compression_offset.xyz;\n\
-             vertex_uv = uv_sample.xy * vs_mesh_uv_compression_scale_offset.xy + vs_mesh_uv_compression_scale_offset.zw;",
-        );
-        let patched_particle = patched(&embedded("include\\fx\\entrypoints\\particle.fxh"), Arc::clone(&particle)).unwrap();
-        assert!(patched_particle.text.contains("pos_sample.xyz * baboon_particle_position_scale.xyz + baboon_particle_position_offset.xyz"));
-        assert!(patched_particle.text.contains("uv_sample.xy * baboon_particle_uv_scale_offset.xy + baboon_particle_uv_scale_offset.zw"));
-        assert!(Arc::ptr_eq(&patched(&embedded("include\\core\\model.fxh"), Arc::clone(&particle)).unwrap(), &particle));
-    }
-
-    /// Halo 3's soft fade reads the drawing view's numbers in place of the
-    /// planes compiled into `z_to_w_coeffs`, and its own distance from them in
-    /// every entry that hands it on.
-    #[test]
-    fn halo3_soft_fade_reads_the_drawing_views_depth() {
-        let include = |file: &str| ShaderFile::Include(include_tag(Gen3Dialect::Halo3, file));
-        let common = source(&format!(
-            "float2 z_to_w_coeffs()\r\n{{\r\n\tconst float zf = 0.007812500f;\r\n}}\r\n\
-             float z_to_w(float z)\r\n{{\r\n\tfloat2 k = z_to_w_coeffs();\r\n\t{HALO3_Z_TO_W}\r\n}}\r\n"
-        ));
-        let patched_common = patched(&include(HALO3_SOFT_FADE), common).unwrap();
-        assert!(patched_common.text.contains("float4 baboon_soft_depth_to_distance;"));
-        assert!(patched_common.text.contains("float baboon_view_distance(float4 position)"));
-        assert!(!patched_common.text.contains(HALO3_Z_TO_W));
-        assert_eq!(patched_common.text.matches("float z_to_w(float z)").count(), 1);
-
-        let entry = |file: &str| {
-            let lines = "vsout.texcoord = float3(vertex.texcoord, vsout.position.w);\r\n".repeat(2)
-                + &"vsout.texcoord= float3(vertex.texcoord, vsout.position.w);\r\n".repeat(3)
-                + "vsout.texcoord.z = vsout.position.w;\r\nvsout.normal.w = vsout.position.w;\r\n";
-            patched(&include(file), source(&lines)).unwrap()
-        };
-        let entries = entry(HALO3_ENTRY_POINTS);
-        assert_eq!(entries.text.matches("baboon_view_distance(vsout.position)").count(), 6);
-        assert!(entries.text.contains("vsout.normal.w = vsout.position.w;"), "only the fade's distance");
-        assert!(!entry("entry_points.hlsl").text.contains("baboon_view_distance"), "another file");
-    }
-
-    #[test]
-    fn ce_water_bias_only_changes_the_reflections_ripple_sample() {
-        let file = ShaderFile::Kit(CE_WATER_REFLECTION.to_owned());
-        let cube = "Texture3.Sample(TexS3, uvw2.xyz)";
-        let reflection = patched(&file, source(&format!("{CE_RIPPLE_SAMPLE}; {cube};"))).unwrap();
-        assert_eq!(&*reflection.text, format!("{CE_RIPPLE_SAMPLE_BIASED}; {cube};"));
-        assert!(patched(&file, source(&format!("{CE_RIPPLE_SAMPLE}; {CE_RIPPLE_SAMPLE};"))).is_err());
-    }
-
-    #[test]
-    fn ce_fog_akill_keeps_the_base_map_clip_when_linked() {
-        use crate::hlsl::{emit::Stage, naga_check::naga_check};
-        use crate::link_dx9::link_dx9;
-        use crate::shader_library::{Halo1Vertex, ShaderSources, SourceError};
-        use crate::translate::translate_halo1::translate_halo1;
-
-        struct NoIncludes;
-        impl ShaderSources for NoIncludes {
-            fn file(&self, _: &ShaderFile) -> Result<Arc<SourceText>, SourceError> {
-                Err(SourceError::Missing)
-            }
-        }
-
-        let path = "shaders\\psh\\fog_akill.psh";
-        let shader = source(
-            "SamplerState S0 : register(s0);\nTexture2D S0Tex : register(t0);\n\
-             SamplerState S1 : register(s1);\nTexture2D S1Tex : register(t1);\n\
-             struct PS_INPUT {\nfloat4 T0 : TEXCOORD0;\nfloat4 T1 : TEXCOORD1;\n};\n\
-             float4 fog_c : register(c0);\n\
-             half4 main(PS_INPUT input) : SV_TARGET\n{\n\
-             half4 tex1 = S1Tex.Sample(S1, input.T1.xy);\n\
-             clip(tex1.a - 0.001);\n\
-             half4 tex = S0Tex.Sample(S0, input.T0.xy);\n\
-             half result = 1 - lerp(fog_c.x, 1, tex.b);\n\
-             return lerp(1 - input.T0.x, result, fog_c.y);\n}\n",
-        );
-        let shader = patched(&ShaderFile::Kit(path.to_owned()), shader).unwrap();
-        let pixel = translate_halo1(path, &shader.text, "main", None, &NoIncludes).unwrap();
-        assert!(pixel.text.contains("clip(tex1.a - 0.001);"));
-        assert_eq!(pixel.samplers.iter().map(|binding| binding.slot).collect::<Vec<_>>(), [0, 1]);
-        let vertex = Halo1Vertex::Kit("model_fog_screen.vsh".to_owned()).for_mesh(true);
-        let linked = link_dx9(&vertex.text(&NoIncludes).unwrap(), &pixel, &vertex.link_rules()).unwrap();
-        naga_check(&linked.vertex, Stage::Vertex).unwrap();
-        naga_check(linked.pixel.as_deref().unwrap(), Stage::Pixel).unwrap();
-    }
-
-    #[test]
-    fn halo4_facial_channels_are_read_only_when_the_morph_stream_marks_them() {
-        let file = embedded("data\\shaders\\material_shaders\\include\\deform.fxh");
-        for kind in ["rigid", "skinned"] {
-            let call = format!("deform_flat_{kind}(vertex, vertexColor, local_to_world_transform);");
-            let words = format!("{call}\n}}\n\nvoid deform_previous_{kind}(");
-            let edited = patched(&file, source(&words)).unwrap();
-            let guard = edited.text.find("if (vertex.normal.w >= 2.0)").unwrap();
-            let color = edited.text.find("1.0 - f16tof32((uint)(vertex.normal.w - 2.0))").unwrap();
-            assert!(guard < color && color < edited.text.find(&call).unwrap());
-            assert!(edited.text.contains("vertexColor = float4(1.0 - vertex.position.w, 1.0,"));
-            assert!(edited.text.contains("vertex.normal.w = 1.0;"));
-        }
-    }
-
-    #[test]
-    fn halo3_water_keeps_sampling_before_selecting_the_original_result() {
-        use crate::hlsl::emit::{Stage, TranslateOptions, translate};
-        use crate::hlsl::parse::parse;
-        use crate::hlsl::pre::Preprocessor;
-
-        let file = ShaderFile::Include("shaders\\water_shading_fx".to_owned());
-        let shader = format!(
-            "Texture2D refraction; SamplerState linear_sampler;\n\
-             struct Interpolators {{ float4 position : SV_Position; float2 uv : TEXCOORD0; }};\n\
-             float4 convert_to_render_target(float4 color, bool a, bool b) {{ return color; }}\n\
-             float4 main_ps(Interpolators INTERPOLATORS) : SV_Target {{\n\
-             #ifndef OMIT_DEPTH_TEST\n\
-                 float depth_water = 0.5f;\n\
-                 {WATER_DEPTH_TEST} {{\n\
-                     float4 scene_ldr_texture_color = refraction.SampleLevel(linear_sampler, INTERPOLATORS.uv, 0.0f);\n\
-                     {WATER_SCENE_RETURN}\n\
-                 }}\n\
-             #endif\n\
-                 float3 output_color = refraction.Sample(linear_sampler, INTERPOLATORS.uv).rgb;\n\
-                 {WATER_FINAL_RETURN}\n\
-             }}"
-        );
-        let changed = patched(&file, source(&shader)).unwrap();
-        let emit = |defines: &[(&str, &str)]| {
-            let mut include = |_: &str, _: &str| None;
-            let tokens = Preprocessor::new(defines, &mut include).run(&changed.text).unwrap();
-            let program = parse(&tokens).unwrap();
-            translate(&program, "main_ps", Stage::Pixel, &TranslateOptions::default()).unwrap().source
-        };
-        let emitted = emit(&[]);
-        let sample = emitted.find("texture(").unwrap();
-        let select = emitted.find("? l_baboon_water_scene_color").unwrap();
-        assert!(sample < select);
-        assert_eq!(emitted.matches("return ").count(), 2, "one helper return and one pixel-function return");
-        assert!(!emit(&[("OMIT_DEPTH_TEST", "1")]).contains("baboon_water_"));
-    }
-
-    #[test]
-    fn odst_water_shared_return_is_unchanged_and_a_partial_rewrite_is_refused() {
-        let file = ShaderFile::Include("shaders\\water_shading_fx".to_owned());
-        let odst = source(WATER_FINAL_RETURN);
-        assert!(Arc::ptr_eq(&patched(&file, Arc::clone(&odst)).unwrap(), &odst));
-        let partial = source(&format!("{WATER_DEPTH_TEST} {{}}\n{WATER_FINAL_RETURN}"));
-        assert!(patched(&file, partial).is_err());
-        let reversed = source(&format!("{WATER_SCENE_RETURN}\n{WATER_DEPTH_TEST}\n{WATER_FINAL_RETURN}"));
-        assert!(patched(&file, reversed).is_err());
-    }
-
-    #[test]
-    fn the_first_light_uses_literal_indices_without_removing_later_counted_work() {
-        use crate::hlsl::emit::{Stage, TranslateOptions, translate};
-        use crate::hlsl::naga_check::naga_check;
-        use crate::hlsl::parse::parse;
-        use crate::hlsl::pre::tokenize;
-
-        let file = embedded("data\\shaders\\material_shaders\\include\\entrypoints\\dynamic_lighting.fxh");
-        let text = source(
-            "struct Lighting {
-                 float4 light_direction_specular_scalar[4];
-                 float4 light_intensity_diffuse_scalar[4];
-                 int light_component_count;
-             };
-             float4 main_ps(float4 position : SV_Position) : SV_Target {
-                 Lighting lighting_data;
-                 lighting_data.light_component_count = 0;
-                 lighting_data.light_direction_specular_scalar[lighting_data.light_component_count] = float4(1, 2, 3, 4);
-                 lighting_data.light_intensity_diffuse_scalar[lighting_data.light_component_count] = float4(4, 3, 2, 1);
-                 float4 result = float4(0, 0, 0, 0);
-                 for (int i = 0; i <= lighting_data.light_component_count; ++i) {
-                     result += lighting_data.light_direction_specular_scalar[i] + lighting_data.light_intensity_diffuse_scalar[i];
-                 }
-                 return result;
-             }",
-        );
-        let patched = patched(&file, text).unwrap();
-        assert!(!patched.text.contains("[lighting_data.light_component_count]"));
-        let program = parse(&tokenize(&patched.text)).unwrap();
-        let stage = translate(&program, "main_ps", Stage::Pixel, &TranslateOptions::default()).unwrap();
-        assert!(stage.source.contains("light_direction_specular_scalar[0]"));
-        assert!(stage.source.contains("light_intensity_diffuse_scalar[0]"));
-        assert!(stage.source.contains("for ("));
-        naga_check(&stage.source, Stage::Pixel).unwrap();
-    }
-
     #[test]
     fn the_header_no_kit_has_goes_by_the_name_in_the_include() {
-        assert!(whole_file(Gen3Dialect::Reach, "decorators/decorators.h").is_some());
-        assert!(whole_file(Gen3Dialect::Reach, "decorators\\decorators.hlsl").is_none());
-        assert!(whole_file(Gen3Dialect::Halo3, "decorators\\decorators.h").is_none());
+        assert!(whole_file(Gen3Dialect::Reach, "decorators/decorators.h", "").is_some());
+        assert!(whole_file(Gen3Dialect::Reach, "decorators\\decorators.hlsl", "").is_none());
+        assert!(whole_file(Gen3Dialect::Halo3, "decorators\\decorators.h", "").is_none());
+        assert!(whole_file(Gen3Dialect::Reach, "weather\\rain_registers.h", "").is_some());
+        assert!(whole_file(Gen3Dialect::Reach, "weather\\rain_registers.hlsl", "").is_none());
+        assert!(whole_file(Gen3Dialect::Reach, "effects\\cheap_particle_system_registers.h", "").is_some());
+    }
+
+    /// Reach's skin includes the same emptied header, and lacks nothing.
+    #[test]
+    fn the_emptied_header_is_filled_for_cortana_alone() {
+        let of = |includer: &str| whole_file(Gen3Dialect::Reach, "hlsl_constant_mapping.fx", includer);
+        assert!(of("shaders\\chud\\chud_cortana_composite").is_some_and(|text| text.contains("cortana_back_colormix_result")));
+        assert!(of("shaders\\templated\\materials\\skin").is_none());
+        assert!(whole_file(Gen3Dialect::Halo3, "hlsl_constant_mapping.fx", "shaders\\chud_cortana_composite_hlsl").is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "source_patches_compiled_tests.rs"]
+mod compiled_tests;

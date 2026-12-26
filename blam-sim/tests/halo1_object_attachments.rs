@@ -156,7 +156,9 @@ fn a_shadow_box_holds_its_caster() {
         let mut casters = 0;
         for (index, object) in level.objects.iter() {
             let ObjectLight::Halo1(light) = level.lighter.light_one(&level.objects, index, &object.transform) else { continue };
-            let (center, radius) = light.sphere;
+            let Some(definition) = level.objects.definition_of(index) else { continue };
+            let sphere = definition.lighting_bounds.world(&object.transform);
+            let (center, radius) = (sphere.center, sphere.radius);
             if !light.casts_shadow || radius <= 0.0 {
                 continue;
             }

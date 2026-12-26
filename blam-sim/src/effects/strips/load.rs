@@ -187,34 +187,12 @@ pub enum StripShape {
 }
 
 impl StripShape {
-    pub(super) fn strips(self) -> usize {
+    /// How many strips the profiles are drawn as (Halo 3 Sapien 0x140850A10).
+    pub fn strips(self) -> usize {
         match self {
             Self::Ribbon => 1,
             Self::Cross => 2,
             Self::Ngon(sides) => sides,
-        }
-    }
-
-    /// `strip_and_offset_to_cross_sectional_offset`.
-    pub(super) fn across(self, strip: usize, offset: usize) -> [f32; 2] {
-        match self {
-            Self::Ribbon | Self::Cross => {
-                let side = offset as f32 - 0.5;
-                if strip == 0 { [side, 0.0] } else { [0.0, side] }
-            }
-            Self::Ngon(sides) => {
-                let (sin, cos) =
-                    (std::f32::consts::TAU * (strip + offset) as f32 / sides as f32).sin_cos();
-                [0.5 * cos, -0.5 * sin]
-            }
-        }
-    }
-
-    /// `profile_offset_to_texcoord`'s `v_shift`.
-    pub(super) fn v_shift(self, strip: usize, offset: usize) -> f32 {
-        match self {
-            Self::Ribbon | Self::Cross => offset as f32 - 0.5,
-            Self::Ngon(sides) => (strip + offset) as f32 / sides as f32 - 0.5,
         }
     }
 }
@@ -241,32 +219,11 @@ pub struct StripLook {
     pub shader: Arc<SpriteShader>,
 }
 
-/// HLSL's `saturate`, which takes a NaN to 0 where Rust's `clamp` passes it
-/// through [inferred: the DirectX 10+ rule].
-pub(super) fn saturate(value: f32) -> f32 {
-    if value.is_nan() {
-        0.0
-    } else {
-        value.clamp(0.0, 1.0)
-    }
-}
-
 impl StripLook {
-    /// A fade's `saturate`. Reach's step fades (a range of 0) meet a NaN at
-    /// the cutoff, which comes out 0.
-    pub(super) fn fade(&self, value: f32) -> f32 {
-        if self.own_terms {
-            saturate(value)
-        } else {
-            value.clamp(0.0, 1.0)
-        }
-    }
-
-    /// How far the texture has scrolled at `time`: Reach's clock wraps at
-    /// `period`, Halo 3's runs on.
-    pub(super) fn scrolled(&self, period: f64, time: f64) -> [f32; 2] {
-        let time = if self.own_terms { time.rem_euclid(period) } else { time };
-        self.scroll.map(|speed| (time * f64::from(speed)) as f32)
+    /// The clock the texture scrolls by at `time`: Reach's wraps at `period`,
+    /// Halo 3's runs on.
+    pub(super) fn scroll_time(&self, period: f64, time: f64) -> f32 {
+        (if self.own_terms { time.rem_euclid(period) } else { time }) as f32
     }
 }
 
@@ -461,14 +418,7 @@ fn read_strip(cx: &BuildContext<'_>, element: TagStruct<'_>, beam: bool, place: 
     } else {
         StripKind::Contrail(ContrailDefinition::read(element)?)
     };
-    let mut shader = SpriteShader::read(cx, element.descend("actual shader?")?, place)?;
-    if own_terms && beam {
-        // `effects__beam.hlsl`'s `sample_diffuse` (l.373–458): the strip's one
-        // texcoord, a `particle_alpha` of 1, and no palette shift.
-        shader.palette_shift = None;
-        shader.plasma_second_sprite = false;
-        shader.unit_particle_alpha = true;
-    }
+    let shader = SpriteShader::read(cx, element.descend("actual shader?")?, place)?;
     let shape = match &*element.option("profile shape") {
         "cross" => StripShape::Cross,
         "n-gon" => StripShape::Ngon(element.int("number of n-gon sides").max(3) as usize),

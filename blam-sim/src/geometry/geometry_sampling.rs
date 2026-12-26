@@ -835,6 +835,8 @@ pub struct CollisionMaterialInfo {
     pub render_method: Option<TagReference>,
     pub runtime_global_material: i16,
     pub seam_mapping: Option<u16>,
+    /// `flags`' `is seam`: Reach onward.
+    pub is_seam: bool,
 }
 
 /// What the sampler reads of a material's albedo (`sample_diffuse_textures`,

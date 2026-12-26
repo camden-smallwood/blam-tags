@@ -14,7 +14,7 @@ use blam_tags::render_method::AlphaBlendMode;
 use crate::effects::effect_feed::{DefinitionId, EffectStage};
 use crate::gpu_particle::particle_emitter_gpu_halo4::{
     EffectBatch, EffectRoute, NativeConstants, NativeEffect, billboard_indices, model_indices,
-    native_instance, owner_fade, part_seen, sort_key, storage_of,
+    native_instance, owner_shown, part_seen, sort_key, storage_of,
 };
 use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
 use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList};
@@ -101,9 +101,9 @@ impl H4Particles {
                 for (index, &variant) in model.variants[1..].iter().enumerate() {
                     constants.value(format!("vsMeshVariantList.m_meshVariants[{index}].m_data"), variant);
                 }
-                constants.value("baboon_particle_position_scale", model.position[0]);
-                constants.value("baboon_particle_position_offset", model.position[1]);
-                constants.value("baboon_particle_uv_scale_offset", model.texcoord);
+                constants.value("vs_mesh_position_compression_scale", model.position[0]);
+                constants.value("vs_mesh_position_compression_offset", model.position[1]);
+                constants.value("vs_mesh_uv_compression_scale_offset", model.texcoord);
             }
             constants.row("particle_index_range", RANGE);
             constants.row("vsRenderState.gameTime", GAME_TIME);
@@ -139,7 +139,7 @@ impl H4Particles {
         for part in world.parts() {
             let Some(draw) = self.looks.get(&DefinitionId::of(part.definition)) else { continue };
             if (draw.route == EffectRoute::Distortion) != distorting
-                || owner_fade(cx, part.now.object) == 0.0
+                || !owner_shown(cx, part.now.object)
                 || !part_seen(cx, &part)
             {
                 continue;
@@ -159,6 +159,8 @@ impl H4Particles {
                 if count == 0 {
                     continue;
                 }
+                #[cfg(test)]
+                crate::harness::drawn_parts::note(crate::harness::drawn_parts::DrawnKind::Particles, part.key);
                 let base = packed.len() as u32;
                 let rows = emitter_rows(draw, &emitter, base, part.now.time, lighting);
                 packed.extend(emitter.particles.iter().map(pack_particle_state));

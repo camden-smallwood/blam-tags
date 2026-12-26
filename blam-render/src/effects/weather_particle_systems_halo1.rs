@@ -12,6 +12,7 @@ use blam_sim::render::render_fog_halo1::vertex_fog_survival;
 use blam_sim::render_methods::render_method_forms::BitmapUse;
 use blam_sim::scenario::scenario_level_assembly::LevelAssembly;
 use blam_sim::scenario::scenario_zone_state::Level;
+use blam_sim::structures::structure_bsp_constants::ClusterReference;
 use blam_sim::tag_files::tag_options_halo1::{CeOption, FadeMode, ParticleOrientation};
 use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 
@@ -23,10 +24,11 @@ use crate::render::render_frame_slots::Halo1Slot;
 use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList, ViewContext};
 use crate::render::render_instance::{DrawableTags, Instance, PartChoice, PickId};
 use crate::render::render_layer_filter::Layer;
-use crate::render::render_quad_batches::{QuadKey, QuadList, QuadLook, QuadProgram, QuadRecord, QuadSource, quad_indices, quad_mesh};
+use crate::render::render_quad_batches::{QuadKey, QuadList, QuadLook, QuadProgram, QuadRecord, QuadShaders, quad_indices, quad_mesh};
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_sort::SortKey;
 use crate::render::render_transparents_halo1::ce_effect_stage;
+use crate::render::render_visibility::VisibleLevel;
 use crate::render::views::game_views::{Halo1Game, Halo1View, Halo1ViewState};
 use crate::render_methods::render_method_submit::{MaterialSort, StorageData};
 
@@ -69,7 +71,9 @@ impl CeWeather {
     pub fn load(cx: &LoadCx<'_>, sink: &mut SceneSink) -> Result<Option<Self>, LoadError> {
         let Some(level) = cx.level else { return Ok(None) };
         let Some(assembly) = level.assembly.halo1() else { return Ok(None) };
-        let textures = cx.materials()?.textures;
+        let build = cx.materials()?;
+        let textures = build.textures;
+        let mut shaders = QuadShaders::new(build);
         let mut program = QuadProgram::new();
         let mut instances = Vec::new();
         let sampler = SamplerState { filter: Filter::Trilinear, address: [wgpu::AddressMode::Repeat; 3], ..SamplerState::LINEAR_CLAMP };
@@ -80,11 +84,12 @@ impl CeWeather {
                 let source = BitmapUse::Tag(cx.tags.noted(cx.tags.key(bitmap))?);
                 let look = QuadLook::Halo1 {
                     blend: weather_blend(definition), nonlinear_tint: definition.nonlinear_tint, second: None,
-                    fades: FadeMode::from_number(usize::from(definition.fade_mode)).unwrap_or_default(), writes_depth: false,
+                    fades: FadeMode::from_number(usize::from(definition.fade_mode)).unwrap_or_default(),
                 };
                 let pages = (0..sheet.sizes.len()).map(|page| {
                     let image = textures.get(cx.tags, &source, page as u32, TextureKind::D2, sampler)?;
-                    let key = program.key(sink, &QuadSource { look, image, second: None });
+                    let source = shaders.source(look, image, None)?;
+                    let key = program.key(sink, &source);
                     if !instances.iter().any(|(known, _)| *known == key) {
                         let mesh = sink.mesh(quad_mesh(program.material(key)?));
                         let slot = sink.instance(Instance {
@@ -118,7 +123,9 @@ impl FrameFeature<Halo1Game> for CeWeather {
     fn view(&self, cx: &ViewContext<'_>, state: &mut Halo1ViewState, out: &mut Halo1View) {
         let weather = &mut state.light.weather.halo1;
         let Some(assembly) = self.assembly.halo1() else { return };
-        let Some(cluster) = cx.visible.filter(|visible| !visible.outside).and_then(|visible| visible.start) else {
+        // From outside the map too, by the cluster the walk starts at: the one
+        // the camera was in last (0x5FD810 reads what 0x66E3F0 does).
+        let Some(cluster) = weather_cluster(cx.visible) else {
             weather.active = None;
             return;
         };
@@ -190,14 +197,14 @@ impl FrameFeature<Halo1Game> for CeWeather {
             }
         }
         if !feed.records.is_empty() {
-            out.weather.feeds.push(WeatherDraw::Quads { feed: Arc::new(feed), weight: 1.0 });
+            out.weather.feeds.push(WeatherDraw::Quads { feed: Arc::new(feed) });
         }
     }
 
     fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo1Game>) {
         let Some(view) = cx.game.halo1() else { return };
         for weather in &view.weather.feeds {
-            let WeatherDraw::Quads { feed, .. } = weather else { continue };
+            let WeatherDraw::Quads { feed } = weather else { continue };
             let mut indices = Vec::new();
             let mut draws = Vec::with_capacity(feed.batches.len());
             for batch in &feed.batches {
@@ -207,18 +214,23 @@ impl FrameFeature<Halo1Game> for CeWeather {
                 draws.push(EffectStageDraw::new(*instance, start..indices.len() as u32, Some(batch.sort)));
             }
             if !draws.is_empty() {
-                let effect = EffectStage::new(draws, indices, empty_storage(), Default::default(), &cx.input.view);
+                let effect = EffectStage::new(draws, indices, empty_storage(), Default::default());
                 out.push(Halo1Slot::Transparents, ce_effect_stage(Arc::new(effect)));
             }
         }
     }
 
-    fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo1Game>) {
+    fn warm_stages(&self, _cx: &FrameContext<'_>, out: &mut StageList<Halo1Game>) {
         let indices: Vec<_> = quad_indices(0..1).collect();
         let draws = self.instances.iter().map(|&(_, instance)| EffectStageDraw::new(instance, 0..indices.len() as u32, None)).collect();
-        let effect = EffectStage::new(draws, indices, empty_storage(), Default::default(), &cx.input.view);
+        let effect = EffectStage::new(draws, indices, empty_storage(), Default::default());
         out.push(Halo1Slot::Transparents, ce_effect_stage(Arc::new(effect)));
     }
+}
+
+/// The cluster whose weather a view draws.
+pub(crate) fn weather_cluster(visible: Option<&VisibleLevel>) -> Option<ClusterReference> {
+    visible?.start
 }
 
 // Weather binds its immutable QuadList from the view. EffectStage owns the
@@ -231,6 +243,16 @@ fn empty_storage() -> StorageData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Halo CE 0x5FD810 and Halo 2 0x80E650 ask for a cluster and not whether
+    /// the camera is inside the map.
+    #[test]
+    fn weather_falls_for_a_camera_that_left_the_map() {
+        let at = ClusterReference { bsp: 0, cluster: 3 };
+        let left = VisibleLevel { start: Some(at), outside: true, ..VisibleLevel::default() };
+        assert_eq!(weather_cluster(Some(&left)), Some(at));
+        assert_eq!(weather_cluster(Some(&VisibleLevel::default())), None, "in no cluster yet");
+    }
 
     #[test]
     fn animation_keeps_pages_in_the_sequence() {

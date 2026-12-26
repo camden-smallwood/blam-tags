@@ -3,20 +3,17 @@
 //! transition band, instance imposters, a decorator LOD's two levels). One
 //! mechanism for every Reach layer that fades this way.
 //!
-//! # The pattern (`rasterizer_stipple_initialize`, X `0x827630D8`)
+//! # The pattern (`rasterizer_stipple_initialize`, X `0x827630D8`, Sapien
+//! `0x140BD2BA0`)
 //!
 //! `c_player_view::render` (X `0x82729D1C`) lays it twice: after the
 //! initial clear (before the z prepass) and after the screen shadow buffer
 //! (before the mask goes onto the single-pass output), the SSAO's stamp
-//! having written the low bits (mode 32 writes 0xF7). MCC's explicit 89
-//! (`explicit\stipple_pattern`) writes `((y & 2) >> 1) | ((x ^ y) & 2)` at
-//! pixel `(x, y)` into the stencil: 0–3 over a 4×4 tile, bit 2 clear.
-//! Here: three full-screen stages ([`pattern_stages`]) over the depth
-//! target, depth untouched: the low three bits set to 0 (write 0x07), then
-//! bit 0 and bit 1 replaced where the pattern has them. The game rewrites
-//! the surface; here bits 3–7 are kept [inferred: nothing between the
-//! clear and the second pattern needs them gone, and the objects' 0x20
-//! survives for the static-lighting decals].
+//! having written the low bits (mode 32 writes 0xF7). Each time the whole
+//! stencil is cleared to 0 (Sapien `0x140BD2920`, `0x140B04FB0`), then
+//! explicit 45 (`explicit\stencil_stipple`) runs twice, for bit 0 and bit 1.
+//! Together they leave `((y & 2) >> 1) | ((x ^ y) & 2)` at pixel `(x, y)`:
+//! 0–3 over a 4×4 tile, bit 2 clear. [`StipplePattern`] draws it.
 //!
 //! # The fade (`rasterizer_stipple_set_fade_byte`, X `0x827634C8`)
 //!
@@ -56,17 +53,25 @@
 //! mode 0 (`0x140B62780` → `0x140B40630`), so a fading instance's draw whole,
 //! and its byte only says whether they draw at all.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
-use blam_shade::stage::ShaderStage;
+use blam_shade::shader_library::engine_shaders::{EngineShaderId, REACH_STENCIL_STIPPLE};
+use blam_shade::uniform_writer::UniformValue;
+use blam_sim::render::render_view::View;
 
-use crate::rasterizer::rasterizer_stencil_modes::pattern_stage;
-use crate::render::render_frame_ids::StageId;
-use crate::render::render_stages::StageDesc;
+use crate::main::preview_load::{LoadCx, LoadError};
 #[cfg(test)]
 use crate::rasterizer::rasterizer_states::StencilKey;
+use crate::rasterizer::rasterizer_stencil_modes::pattern_state;
+use crate::render::render_frame_ids::{StageId, TargetId};
+use crate::render::render_scene_sink::SceneSink;
+use crate::render::render_stages::{ClearValues, DrawOverrides, StageDesc, TargetRef, TargetSet};
+use crate::render::screen_postprocess::{SCREEN_QUAD, ScreenQuad, corner_layout, corner_mesh};
+use crate::render_methods::material_build::MaterialBuild;
+use crate::render_methods::shader_pass::ShaderPass;
 
 /// The stencil bits the pattern holds (the modes' read mask).
+#[cfg(test)]
 pub const PATTERN_BITS: u32 = 0x07;
 /// The bits a fade draw writes (the modes' write mask).
 pub const FADE_WRITE_BITS: u32 = 0xF8;
@@ -80,7 +85,7 @@ pub const MODE_FADE: u8 = 16;
 /// Mode 20: the inverted fade.
 pub const MODE_FADE_INVERTED: u8 = 20;
 
-/// The pattern at pixel `(x, y)` (MCC's `explicit\stipple_pattern`): 0–3
+/// The pattern at pixel `(x, y)` (`explicit\stencil_stipple`): 0–3
 /// over a 4×4 tile.
 #[cfg(test)]
 pub fn stipple_pattern(x: u32, y: u32) -> u32 {
@@ -157,81 +162,67 @@ pub fn stencil_test(key: StencilKey, reference: u32, stencil: u32) -> bool {
 // ---------------------------------------------------------------------------
 // The pattern stages
 
-const PATTERN_WGSL: &str = r#"
-fn baboon_stipple_pattern(p: vec4<f32>) -> u32 {
-    let q = vec2<u32>(p.xy);
-    return ((q.y & 2u) >> 1u) | ((q.x ^ q.y) & 2u);
+/// The stencil's write mask and `odd_bits` of the two draws.
+const PATTERN_PASSES: [(u32, bool); 2] = [(0x01, false), (0x02, true)];
+/// `block_size`: pixels that a bit stays the same for.
+const PATTERN_BLOCK: f32 = 2.0;
+
+/// A draw of a game's `stencil_stipple` over the screen, for the stencil bits
+/// `write_mask`. Halo 3's works as Reach's does.
+pub(crate) fn pattern_pass(cx: &MaterialBuild<'_>, shader: EngineShaderId, write_mask: u32, block_size: f32, odd_bits: bool) -> Result<Arc<ShaderPass>, String> {
+    ShaderPass::engine(cx, shader, 0)?
+        .entry(SCREEN_QUAD)
+        .layout(corner_layout().id())
+        .state(pattern_state(write_mask))
+        .value("block_size", UniformValue::Float(block_size))
+        .value("odd_bits", UniformValue::Bool(odd_bits))
+        .build()
 }
 
-@fragment
-fn fs_clear(@builtin(position) p: vec4<f32>) {
+fn pattern_passes(cx: &MaterialBuild<'_>) -> Result<Vec<Arc<ShaderPass>>, String> {
+    PATTERN_PASSES.into_iter().map(|(write_mask, odd_bits)| pattern_pass(cx, REACH_STENCIL_STIPPLE, write_mask, PATTERN_BLOCK, odd_bits)).collect()
 }
 
-@fragment
-fn fs_bit0(@builtin(position) p: vec4<f32>) {
-    if (baboon_stipple_pattern(p) & 1u) == 0u {
-        discard;
-    }
+/// `rasterizer_stipple_initialize` (module doc).
+pub struct StipplePattern {
+    bits: Vec<ScreenQuad>,
 }
 
-@fragment
-fn fs_bit1(@builtin(position) p: vec4<f32>) {
-    if (baboon_stipple_pattern(p) & 2u) == 0u {
-        discard;
-    }
-}
-"#;
-
-/// The write mask and the reference of each of the pattern's stages: the low
-/// bits cleared, bit 0, bit 1.
-const PATTERN_PASSES: [(u32, u32); 3] = [(PATTERN_BITS, 0), (0x01, 0x01), (0x02, 0x02)];
-
-static PATTERN_SHADERS: LazyLock<[Arc<ShaderStage>; 3]> = LazyLock::new(|| {
-    let source: Arc<str> = Arc::from(PATTERN_WGSL);
-    ["fs_clear", "fs_bit0", "fs_bit1"].map(|entry| ShaderStage::wgsl("reach stipple pattern", source.clone(), entry))
-});
-
-/// The fragment stage of each of the pattern's stages, for
-/// [`FrameDesc::shaders`](crate::render::render_stages::FrameDesc::shaders).
-pub fn pattern_shaders() -> Vec<Arc<ShaderStage>> {
-    PATTERN_SHADERS.to_vec()
-}
-
-/// `rasterizer_stipple_initialize` as three full-screen stages over the depth
-/// target (module doc). The frame lays them twice, under the same `id`.
-pub fn pattern_stages(id: StageId) -> Vec<StageDesc> {
-    PATTERN_SHADERS
-        .iter()
-        .zip(PATTERN_PASSES)
-        .map(|(shader, (write_mask, reference))| StageDesc { id, ..pattern_stage(shader.id(), write_mask, reference) })
-        .collect()
-}
-
-/// The stencil the pattern stages leave at pixel `(x, y)` over `before`:
-/// each stage's replace under its write mask where its shader keeps the
-/// pixel (the CPU reference of [`pattern_stages`]).
-#[cfg(test)]
-pub fn pattern_after(x: u32, y: u32, before: u32) -> u32 {
-    let pattern = stipple_pattern(x, y);
-    let mut stencil = before;
-    for (i, (write, reference)) in PATTERN_PASSES.into_iter().enumerate() {
-        let kept = match i {
-            0 => true,
-            1 => pattern & 1 != 0,
-            _ => pattern & 2 != 0,
-        };
-        if kept {
-            stencil = (stencil & !write) | (reference & write);
+impl StipplePattern {
+    /// `None`: the kit has not the shader, and that was said. Then a fading
+    /// instance draws whole.
+    pub fn load(cx: &LoadCx<'_>, sink: &mut SceneSink) -> Result<Option<Self>, LoadError> {
+        match pattern_passes(cx.materials()?) {
+            Ok(passes) => Ok(Some(Self { bits: passes.into_iter().map(|pass| ScreenQuad::on(sink, SCREEN_QUAD, pass, corner_mesh)).collect() })),
+            Err(why) => {
+                cx.note(format!("fading instances have no stipple: {why}"));
+                Ok(None)
+            }
         }
     }
-    stencil
+
+    /// The stencil cleared, then a draw for each bit. The frame lays it twice.
+    pub fn stages(&self, view: &View) -> Vec<StageDesc> {
+        let clear = StageDesc {
+            targets: TargetSet { depth: Some(TargetRef::Depth), ..TargetSet::default() },
+            clear: Some(ClearValues { stencil: Some(0), ..ClearValues::default() }),
+            ..StageDesc::clear(StageId::StipplePattern)
+        };
+        // The shader has a color, which its state writes nowhere.
+        let targets = || TargetSet { color: vec![TargetRef::Frame(TargetId::Albedo)], depth: Some(TargetRef::Depth), inputs: Vec::new() };
+        let draw = |bit: &ScreenQuad| StageDesc {
+            stencil_reference: 0xFF,
+            ..bit.draw(StageId::StipplePattern, view, targets(), &[], DrawOverrides::default())
+        };
+        std::iter::once(clear).chain(self.bits.iter().map(draw)).collect()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::rasterizer::rasterizer_stencil_modes::reach_stencil_mode;
-    use crate::render::render_stages::{FullScreenShader, StageKind};
+    use crate::render::render_stages::StageKind;
 
     /// The value `set_fade_byte` sets, per the decompile: whole is level 4,
     /// 0 is 0, the steps at 85 and 170; the bits keep only 0xF8. Control:
@@ -265,10 +256,9 @@ mod tests {
             let mut covered = 0;
             for y in 0..8 {
                 for x in 0..8 {
-                    // Stale high bits under the pattern, as an object leaves.
-                    let stencil = pattern_after(x, y, 0xE5);
-                    assert_eq!(stencil & PATTERN_BITS, stipple_pattern(x, y));
-                    assert_eq!(stencil & !PATTERN_BITS, 0xE0, "the pattern keeps bits 3–7");
+                    // The pattern clears the whole stencil before it.
+                    let stencil = stipple_pattern(x, y);
+                    assert_eq!(stencil & !PATTERN_BITS, 0);
                     let instance = stencil_test(fade, fade_value(byte, 0), stencil);
                     let imposter = stencil_test(inverted, fade_value(byte, SINGLE_PASS_BITS), stencil);
                     assert_ne!(instance, imposter, "byte {byte} at ({x}, {y})");
@@ -284,17 +274,55 @@ mod tests {
         assert!(control_holes > 0, "control: two uninverted draws are not complementary");
     }
 
-    /// Every stage writes what its row says, by the shader of its place.
+    /// The stencil goes to 0, then each bit has its draw.
     #[test]
-    fn the_pattern_takes_three_stages() {
-        let (stages, shaders) = (pattern_stages(StageId::StipplePattern), pattern_shaders());
-        assert_eq!((stages.len(), shaders.len()), (3, 3));
-        for ((stage, shader), (write_mask, reference)) in stages.iter().zip(&shaders).zip(PATTERN_PASSES) {
-            assert_eq!((stage.id, stage.stencil_reference), (StageId::StipplePattern, reference));
-            assert_eq!(stage.state.as_ref().unwrap().stencil.state().write_mask, write_mask);
-            let StageKind::FullScreen(full) = &stage.kind else { panic!("the pattern covers the screen") };
-            assert!(matches!(full.shader, FullScreenShader::One(id) if id == shader.id()));
+    fn the_pattern_clears_the_stencil_first() {
+        let pattern = StipplePattern { bits: vec![ScreenQuad::placed(0, SCREEN_QUAD), ScreenQuad::placed(1, SCREEN_QUAD)] };
+        let stages = pattern.stages(&View::default());
+        assert_eq!(stages.len(), 1 + PATTERN_PASSES.len());
+        let cleared = stages[0].clear.expect("a clear");
+        assert_eq!((cleared.stencil, cleared.depth, cleared.color), (Some(0), None, None));
+        for stage in &stages[1..] {
+            assert!(stage.clear.is_none() && matches!(stage.kind, StageKind::Draw(_)));
+            assert_eq!((stage.id, stage.stencil_reference), (StageId::StipplePattern, 0xFF));
         }
-        naga::front::wgsl::parse_str(PATTERN_WGSL).expect("the pattern's shaders parse");
+    }
+
+    /// The bit that `explicit\stencil_stipple` keeps at a pixel: of `y`, or of
+    /// `x ^ y` for `odd_bits`. Both together are the pattern.
+    #[test]
+    fn the_two_draws_make_the_pattern() {
+        for (x, y) in (0..8).flat_map(|y| (0..8).map(move |x| (x, y))) {
+            let block = PATTERN_BLOCK as u32;
+            let laid = PATTERN_PASSES.into_iter().filter(|&(_, odd)| ((if odd { x ^ y } else { y }) / block) & 1 != 0).map(|(bit, _)| bit).sum::<u32>();
+            assert_eq!(laid, stipple_pattern(x, y), "({x}, {y})");
+        }
+    }
+
+    /// With a Reach kit: its shader builds and has both constants.
+    #[test]
+    fn the_kits_shader_lays_the_pattern() {
+        use blam_shade::shader_library::{ShaderLibrary, ShaderLibraryConfig};
+        use blam_sim::tag_files::test_kits;
+        use blam_tags::game::GameId;
+
+        use crate::cache::texture_table::TextureTable;
+        use crate::main::load_pool::RequestSink;
+        use crate::render::render_world::MaterialStores;
+        use crate::render_methods::material_build::PassStore;
+
+        let Some(kit) = test_kits::kit(GameId::HaloReach) else { return };
+        let tags = kit.tags();
+        let stores = MaterialStores {
+            shaders: ShaderLibrary::new(ShaderLibraryConfig::default()),
+            passes: PassStore::default(),
+            textures: TextureTable::new(kit),
+            anisotropy_level: 1.0,
+            sink: RequestSink::none(),
+        };
+        let session = stores.session(&tags);
+        let cx = stores.build(GameId::HaloReach, &tags, &session);
+        let passes = pattern_passes(&cx).unwrap_or_else(|why| panic!("{why}"));
+        assert_eq!(passes.len(), PATTERN_PASSES.len());
     }
 }

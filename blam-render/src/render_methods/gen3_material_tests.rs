@@ -17,7 +17,7 @@ use blam_sim::tag_files::test_kits::kit;
 use blam_sim::tag_files::{TagKit, Tags};
 use blam_tags::game::GameId;
 use blam_tags::{OpenTag, OpenTags, TagFieldData, TagFile, TagStore, TagVersion};
-use blam_tags::render_method::GlobalRenderMethodFlags;
+use blam_tags::render_method::{AlphaBlendMode, GlobalRenderMethodFlags};
 
 use crate::cache::texture_table::TextureTable;
 use crate::main::load_pool::RequestSink;
@@ -338,6 +338,8 @@ fn engine_pictures_are_known_by_name() {
         ("lightprobe_texture_array", ExternTexture::LightmapDirection),
         ("ps_bsp_lightprobe_hdr_color_texture", ExternTexture::LightmapIntensity),
         ("dynamic_environment_map_1", ExternTexture::DynamicCube1),
+        ("tex_ripple_buffer_slope_height_vs_texture", ExternTexture::RippleSlope),
+        ("tex_ripple_buffer_slope_height_ps_texture", ExternTexture::RippleSlope),
     ] {
         assert_eq!(flat(name), Some(role), "{name}");
     }
@@ -455,6 +457,55 @@ fn halo4_foliage_casts_through_its_own_alpha_tested_shadow_generate() {
     assert!(pass.fragment.is_none(), "a solid caster writes its depth alone");
 }
 
+/// Halo 3 and ODST draw every opaque part into a shadow map with its shader's
+/// own `shadow_generate`, one without holes too: that one by its depth alone.
+/// The marine's equipment and the grounds have no alpha test.
+#[test]
+fn a_solid_part_of_halo3_and_odst_casts_with_its_own_shadow_generate() {
+    use crate::render::render_lightmap_shadows::Halo3Casters;
+    use crate::render::render_instance::DrawableTags;
+    use crate::render::render_mesh::MeshPart;
+    use crate::render::render_shadow_pass::{CasterRules, CasterShape, SHADOW_GENERATE};
+    use crate::render_methods::gen3_entries::{HALO3_STRUCTURE, ODST_STRUCTURE};
+    use crate::render_methods::render_method_submit::{MaterialEntry, MaterialId};
+
+    type Lists = (&'static [EntrySpec], &'static [EntrySpec]);
+    let games: [(GameId, &str, Lists); 2] = [
+        (GameId::Halo3, r"objects\levels\multi\isolation\shaders\cust_wall", (HALO3_OBJECT, HALO3_STRUCTURE)),
+        (GameId::Halo3Odst, r"levels\atlas\sc110\shaders\park_bowl_1", (ODST_OBJECT, ODST_STRUCTURE)),
+    ];
+    for (game, ground, (object, structure)) in games {
+        let Some(bench) = Bench::of(game) else { continue };
+        let parts = [(*b"rmsh", EQUIPMENT, object, VertexKind::Skinned), (*b"rmtr", ground, structure, VertexKind::World)];
+        for (group, name, entries, vertex) in parts {
+            let material = bench.made(&surface(&bench.method(group, name)), entries);
+            let pass = material.pass(SHADOW_GENERATE, vertex).unwrap_or_else(|| panic!("{game:?} {name}: no caster pass"));
+            assert!(pass.fragment.is_none(), "{game:?} {name}: a solid caster writes its depth alone");
+            assert!(pass.state.depth_write, "{game:?} {name}");
+            let entry = MaterialEntry { passes: material, origin: None, wants_scope_camera: false };
+            let shape = Halo3Casters.shape(&entry, &MeshPart::new(0, 3, MaterialId(0)), DrawableTags::OBJECT);
+            assert_eq!(shape, Some(CasterShape::Cutout), "{game:?} {name}");
+        }
+    }
+}
+
+/// The levels' rain blockers are drawn into the shelter map with their own
+/// material's `shadow_generate`. `invis` adds and has no holes: it casts all
+/// the same, by its depth alone.
+#[test]
+fn a_rain_blocker_of_reach_casts_with_its_own_shadow_generate() {
+    use crate::render::render_shadow_pass::SHADOW_GENERATE;
+    use crate::render_methods::gen3_entries::REACH_RAIN_BLOCKER;
+
+    let Some(bench) = Bench::of(GameId::HaloReach) else { return };
+    let method = bench.method(*b"rmsh", r"levels\shared\shaders\simple\invis");
+    assert_ne!(method.blend, AlphaBlendMode::Opaque, "it is a blended surface");
+    let material = bench.made(&surface(&method), REACH_RAIN_BLOCKER);
+    let pass = material.pass(SHADOW_GENERATE, VertexKind::Rigid).expect("the blocker casts");
+    assert!(pass.fragment.is_none(), "a solid caster writes its depth alone");
+    assert!(pass.state.depth_write);
+}
+
 /// Rescue's vertex-lit foliage is single-pass: it draws in the albedo pass
 /// alone, writing its depth, and no light or shadow pass takes it
 /// (`part_is_renderable_for_pass`, Halo 4 Sapien 0x140C28C40). On an instance
@@ -542,14 +593,14 @@ fn reach_water_layer_binds_the_maps_its_options_declare() {
 }
 
 /// With each game's kit: every pass of a material binds at most
-/// [`MAX_SAMPLERS`] samplers. Halo 3, ODST and Reach give each texture a
-/// sampler of its own (`SamplerSlots::PerTexture`): their shaders, written for
-/// sixteen sampler registers, read 16 textures at most (the candidates read 13
-/// at most). Halo 4 and Halo 2 Anniversary share samplers by state in a pass of
-/// more (`SharedAbove16`; their `next_texture_only.fxh` declares textures from
-/// 16 on without a sampler), so there at least one candidate must read past 16
-/// textures, or the grouping decided nothing: the layered terrains and the
-/// water with the most bitmap parameters of their kits.
+/// [`MAX_SAMPLERS`] samplers. A sampled texture has one of its own, and a pass
+/// that samples more shares them by state. The Halo 3, ODST and Reach
+/// candidates read 13 textures at most
+/// ([`lightmapped_surfaces_of_many_textures_draw`] has the larger ones). Halo 4
+/// and Halo 2 Anniversary declare textures from 16 on without a sampler
+/// (`next_texture_only.fxh`), so there at least one candidate must read past 16
+/// textures, or the case is not covered: the layered terrains and the water
+/// with the most bitmap parameters of their kits.
 ///
 /// [`MAX_SAMPLERS`]: blam_shade::interface::MAX_SAMPLERS
 #[test]
@@ -557,7 +608,7 @@ fn sampler_groups_fit_every_kit_material_pass() {
     use std::collections::BTreeSet;
 
     use blam_shade::interface::MAX_SAMPLERS;
-    use crate::render_methods::gen3_entries::{H4_OBJECT, H4_WATER, HALO3_STRUCTURE, ODST_STRUCTURE, REACH_WATER};
+    use crate::render_methods::gen3_entries::{H4_OBJECT, H4_WATER_WITH_RIPPLES, HALO3_STRUCTURE, ODST_STRUCTURE, REACH_WATER};
 
     type Sweep = (GameId, [u8; 4], &'static [&'static str], &'static [EntrySpec]);
     let methods: [Sweep; 3] = [
@@ -575,7 +626,7 @@ fn sampler_groups_fit_every_kit_material_pass() {
         // `srf_ca_layered_three_height_detailnormalx2`: 12 bitmaps.
         (GameId::Halo4, r"levels\multi\ca_forge_bonanza\shaders\ca_bonanza_terrain01", H4_OBJECT),
         // `water_complete`: 11 bitmaps, and the water's own targets.
-        (GameId::Halo4, r"environments\shared\materials\desert\desert_river", H4_WATER),
+        (GameId::Halo4, r"environments\shared\materials\desert\desert_river", H4_WATER_WITH_RIPPLES),
         (GameId::Halo2Amp, r"environments\shared\crates\unsc\unsc_fuel_canister\material\unsc_fuel_canister_dmg", H4_OBJECT),
         // `srf_pbr_ca_terrain_macrocolor_paintrough_on_alpha`: 12 bitmaps.
         (GameId::Halo2Amp, r"levels\sway\ca_relic\materials\natural\ca_relic_terrain_section_1", H4_OBJECT),
@@ -588,7 +639,7 @@ fn sampler_groups_fit_every_kit_material_pass() {
         // `srf_pbr_ice_up_detail_parallax`: 11, with parallax.
         (GameId::Halo2Amp, r"levels\sway\ca_lockout\materials\ca_lockout_icecliff", H4_OBJECT),
     ];
-    let shares_samplers = |game: GameId| matches!(game, GameId::Halo4 | GameId::Halo2Amp);
+    let passes_sixteen = |game: GameId| matches!(game, GameId::Halo4 | GameId::Halo2Amp);
     let mut made = Vec::new();
     for (game, group, names, entries) in methods {
         let Some(bench) = Bench::of(game) else { continue };
@@ -632,21 +683,79 @@ fn sampler_groups_fit_every_kit_material_pass() {
         for (entry, _, pass) in passes(&material) {
             let interface = pass.interface.as_deref().expect("a translated pass");
             textures = textures.max(interface.textures.len());
-            let samplers: BTreeSet<u32> = interface.textures.iter().map(|binding| binding.sampler_slot).collect();
-            assert!(samplers.len() <= MAX_SAMPLERS as usize, "{game:?} {name}, {entry:?}: {} samplers", samplers.len());
-            if !shares_samplers(game) {
-                assert!(interface.textures.len() <= MAX_SAMPLERS as usize, "{game:?} {name}, {entry:?}: {} textures, each with its own sampler", interface.textures.len());
-            }
+            let samplers = interface.samplers.len();
+            assert!(samplers <= MAX_SAMPLERS as usize, "{game:?} {name}, {entry:?}: {samplers} samplers");
         }
         most.push((game, name, textures));
     }
-    let games: BTreeSet<GameId> = most.iter().map(|(game, ..)| *game).filter(|game| shares_samplers(*game)).collect();
+    let games: BTreeSet<GameId> = most.iter().map(|(game, ..)| *game).filter(|game| passes_sixteen(*game)).collect();
     for game in games {
         let of_game: Vec<_> = most.iter().filter(|(of, ..)| *of == game).map(|(_, name, textures)| (*name, *textures)).collect();
         assert!(
             of_game.iter().any(|(_, textures)| *textures > MAX_SAMPLERS as usize),
-            "{game:?}: no pass of {of_game:?} reads more than {MAX_SAMPLERS} textures, so the grouping decided nothing"
+            "{game:?}: no pass of {of_game:?} reads more than {MAX_SAMPLERS} textures"
         );
+    }
+}
+
+/// With Halo 4's kit: only the entries of a rippled water read the ripples, its
+/// color their slope and the vertices of both their height.
+#[test]
+fn halo4_water_reads_the_ripples_only_in_its_rippled_entries() {
+    use crate::render_methods::gen3_entries::{H4_WATER_WITH_RIPPLES, WATER, WATER_DEPTH, WATER_DEPTH_RIPPLES, WATER_RIPPLES};
+
+    let Some(bench) = Bench::of(GameId::Halo4) else { return };
+    let name = r"environments\shared\materials\desert\desert_river";
+    let form = bench.tags.runtime::<FinishedMaterial>((b"mat ", name), &MethodPlace::Tag).unwrap_or_else(|error| panic!("{name}: {error}"));
+    let material = bench.made(&SurfaceShader::Material(form), H4_WATER_WITH_RIPPLES);
+    // The calm entries' code still names the picture, behind a constant.
+    for (entry, rippled) in [(WATER, false), (WATER_DEPTH, false), (WATER_RIPPLES, true), (WATER_DEPTH_RIPPLES, true)] {
+        assert_eq!(material.entry_reads(entry, VertexKind::World, ExternTexture::RippleSlope), rippled, "{entry:?}");
+    }
+}
+
+/// With each game's kit: the lightmapped surfaces that read the most textures
+/// have their pass. They read 17, of which the game's own shaders sample 14
+/// (Halo 3's template `_7_2_0_2_1_2_0_3_1_0`, whose albedo and normal are
+/// loaded) and 15 (Reach's `_5_4_0_1_1_1_9`, whose per-vertex wetness is).
+#[test]
+fn lightmapped_surfaces_of_many_textures_draw() {
+    use blam_shade::interface::MAX_SAMPLERS;
+    use crate::render_methods::gen3_entries::{HALO3_STRUCTURE, ODST_STRUCTURE, REACH_STRUCTURE, SINGLE_PASS_FAR};
+
+    const WATERFALLS: [&str; 4] = [
+        r"levels\solo\100_citadel\shaders\water\waterfall_010_long",
+        r"levels\solo\100_citadel\shaders\water\waterfall_040_long",
+        r"levels\solo\100_citadel\shaders\water\waterfall_040_bottom",
+        r"levels\solo\050_floodvoi\shaders\factory_drain_water",
+    ];
+    type Sweep = (GameId, &'static [&'static str], &'static [EntrySpec], EntryName, &'static str);
+    let sweeps: [Sweep; 4] = [
+        (GameId::Halo3, &[r"levels\multi\s3d_sky_bridgenew\shaders\sbr_window_02_ext"], HALO3_STRUCTURE, TRANSPARENT_ENTRY, "albedo_texture"),
+        (GameId::Halo3, &WATERFALLS, HALO3_STRUCTURE, TRANSPARENT_ENTRY, "albedo_texture"),
+        (GameId::Halo3Odst, &WATERFALLS, ODST_STRUCTURE, TRANSPARENT_ENTRY, "albedo_texture"),
+        (
+            GameId::HaloReach,
+            &[r"levels\multi\dlc\dlc_invasion\shaders\terrain\dlc_ice_cliff_illum"],
+            REACH_STRUCTURE,
+            SINGLE_PASS_FAR,
+            "GlobalTexture_k_vs_sampler_per_vertex_wetness",
+        ),
+    ];
+    for (game, names, entries, wanted, loaded) in sweeps {
+        let Some(bench) = Bench::of(game) else { continue };
+        for &name in names {
+            let shader = surface(&bench.method(*b"rmsh", name));
+            let session = bench.stores.session(&bench.tags);
+            let cx = bench.stores.build(game, &bench.tags, &session);
+            let material = Gen3Material::new(&cx, &shader, entries, LightKind::PerPixel, PrtKind::None, SurfaceInputs::default()).expect("a pass is left");
+            let pass = passes(&material).into_iter().find(|(entry, ..)| *entry == wanted).unwrap_or_else(|| panic!("{game:?} {name}: no {wanted:?}")).2;
+            let interface = pass.interface.as_deref().expect("a translated pass");
+            assert!(interface.textures.len() > MAX_SAMPLERS as usize, "{game:?} {name}: control, {} textures", interface.textures.len());
+            assert!(interface.samplers.len() <= MAX_SAMPLERS as usize, "{game:?} {name}: {} samplers", interface.samplers.len());
+            let slot = interface.textures.iter().find(|binding| binding.name == loaded).unwrap_or_else(|| panic!("{game:?} {name}: no {loaded}")).sampler_slot;
+            assert!(interface.samplers.iter().all(|sampler| sampler.slot != slot), "{game:?} {name}: {loaded} is only loaded");
+        }
     }
 }
 

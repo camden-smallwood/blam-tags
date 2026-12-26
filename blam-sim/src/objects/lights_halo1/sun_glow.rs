@@ -5,6 +5,7 @@
 
 use blam_tags::math::real_math::{dot, minus, plus, scaled, unit_unless_tiny};
 
+use crate::camera::camera_rules::CameraRules;
 use crate::effects::lens_flares::{FlareCamera, FlareInput, LensFlareDefinition, OcclusionSize};
 use crate::render::render_view::View;
 
@@ -28,7 +29,9 @@ pub struct SunGlowSquare {
     pub fade: f32,
 }
 
-/// The fade of a flare at `to_flare` from the eye (module doc).
+/// The fade of a flare at `to_flare` from the eye. The view counts by the
+/// observer's half field of view up, whatever the picture's shape: the render
+/// camera's over 0.785 (Sapien 0x756D63).
 pub fn sun_glow_fade(view: &View, to_flare: [f32; 3]) -> f32 {
     let sine = dot(unit_unless_tiny(to_flare), unit_unless_tiny(view.forward)).clamp(-1.0, 1.0).acos().sin();
     let reference = |a: f32, divide: bool| {
@@ -36,9 +39,9 @@ pub fn sun_glow_fade(view: &View, to_flare: [f32; 3]) -> f32 {
         (a.sin() * a.sin() + other.sin() * other.sin()).sqrt()
     };
     let camera = FlareCamera::of(view);
-    let half_fov = (1.0 / camera.focal[0].max(1e-6)).atan();
+    let half_up = (1.0 / camera.focal[1].max(1e-6)).atan() / CameraRules::HALO1.render_factor;
     let [w, h] = camera.size;
-    let x = sine * (reference(40f32.to_radians(), true) / reference(half_fov, false)) * ((4.0 / 3.0) / (w / h));
+    let x = sine * (reference(40f32.to_radians(), true) / reference(half_up, false)) * ((4.0 / 3.0) / (w / h));
     if x.is_nan() || x > 1.0 {
         return 0.0;
     }
@@ -132,6 +135,23 @@ mod tests {
         let small = LensFlareDefinition::bare(&FlareRules::HALO1, Vec::new());
         assert!(!draws_sun_glow(&small), "a radius of 1 without `sun`");
         assert!(sun_glow_square(&sun(), &sky([-1.0, 0.0, 0.0]), &v).is_none(), "behind the eye");
+    }
+
+    /// The usual camera's sun 30 degrees to the side, 4:3 and 16:9.
+    #[test]
+    fn the_fade_goes_by_the_height_of_the_view() {
+        let camera = crate::camera::flying_camera::FlyingCamera {
+            position: blam_tags::math::RealPoint3d { x: 0.0, y: 0.0, z: 0.0 },
+            yaw: 0.0,
+            pitch: 0.0,
+            field_of_view: 70.0,
+            speed: 1.0,
+        };
+        let to_sun = [30f32.to_radians().cos(), 30f32.to_radians().sin(), 0.0];
+        for (size, expected) in [([960, 720], 0.402), ([1280, 720], 0.678)] {
+            let fade = sun_glow_fade(&camera.view(&CameraRules::HALO1, size), to_sun);
+            assert!((fade - expected).abs() < 1e-3, "{size:?}: {fade}");
+        }
     }
 
     /// The fade falls off the view axis and is 0 well before the edge of a

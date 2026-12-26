@@ -277,7 +277,26 @@ pub(crate) fn combine_samples(standing: &mut Vec<FacialSample>, submitted: Vec<F
     }
 }
 
+/// The meshes of a render model that an animation graph has facial tracks for.
+/// No clip of the graph moves the face of another mesh.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FacialMeshes {
+    pub render: TagKey,
+    /// Ascending.
+    pub meshes: Arc<[usize]>,
+}
+
+impl FacialMeshes {
+    pub fn contains(&self, mesh: usize) -> bool {
+        self.meshes.binary_search(&mesh).is_ok()
+    }
+}
+
 impl FacialModel {
+    pub(crate) fn mesh_indices(&self) -> impl Iterator<Item = usize> {
+        self.meshes.keys().copied()
+    }
+
     pub(crate) fn clip(&self, name: &str) -> Option<Arc<FacialClip>> {
         let meshes: Box<[_]> = self.meshes.iter().filter_map(|(&mesh_index, mesh)| {
             Some(FacialClipMesh {

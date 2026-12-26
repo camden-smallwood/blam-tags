@@ -1,26 +1,43 @@
-//! Materials for the corners emitted by the trail and volume worlds.
+//! Halo 3's, ODST's and Reach's light volumes, beams, contrails and leaves, for
+//! levels and object previews. The simulation leaves the profiles; the kit's
+//! own shaders make the corners and the colors of them.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use blam_shade::interface::TextureKind;
-use blam_sim::effects::particles::shader::{ParticleCorner, SpriteShader};
-use blam_sim::render_methods::surface_shader::SurfaceShader;
+use blam_sim::effects::effect_world::RunningPart;
+use blam_sim::effects::light_volumes::LightVolumeDefinition;
+use blam_sim::effects::particles::shader::SpriteShader;
+use blam_sim::effects::strips::load::{StripDefinition, StripKind};
+use blam_sim::effects::trail_world::TrailDefinition;
 use blam_tags::game::GameId;
-use blam_tags::render_method::AlphaBlendMode;
+use blam_tags::math::real_math::{Plane, SphereTest, sphere_test};
 
-use super::light_volume_gpu::VolumeMaterials;
-use crate::effects::effect_feed::{CornerRecord, DefinitionId, EffectDraw, EffectFeed, EffectLayer, EffectMaterial, EffectRecords, EffectStage, EffectView, FeedPart, ParticleDrawProperties, RecordKind};
-use crate::effects::particle_emitter_material::{ParticleMaterial, ParticleReads};
+use super::contrail_gpu::{LEAVES, gather_leaves, gather_strips, leaf_instance, strip_constants};
+use super::light_volume_gpu::{gather_volumes, volume_constants};
+use super::particle_emitter_gpu_halo4::{EffectBatch, NativeConstants, NativeEffect, method_instance, part_seen, storage_of};
+use crate::effects::effect_feed::{CornerRecord, DefinitionId, EffectDraw, EffectRecords, EffectStage, EffectView, EffectViewTerms, FeedPart, ParticleDrawProperties, ParticleFog, RecordKind, carried_shown, in_stored_pvs, stage_with_effects};
 use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
+use crate::rasterizer::rasterizer_states::CullKey;
+use crate::render::render_frame_ids::{StageId, TargetId};
+use crate::render::render_frame_slots::{Halo3Slot, Halo4Slot, ReachSlot};
 use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList};
 use crate::render::render_scene_sink::SceneSink;
+use crate::render::render_stages::{DrawOrder, DrawStage, Read, StageDesc, TargetRef, TargetSet};
+use crate::render::render_transparents::{TRANSPARENT_ENTRY, transparents_stage};
 use crate::render::render_view_features::FeatureGame;
-use crate::render_methods::material_build::{MaterialBuild, guarded_result};
-use crate::render_methods::render_method_submit::MaterialTexture;
+use crate::render::views::game_views::{Halo3Game, Halo4Game, ReachGame};
+use crate::render_methods::engine_rows::fade_depth_constants;
+
+const PROFILES_PER_ROW: usize = 16;
+/// `k_max_rows_per_strip`.
+pub(crate) const ROWS: usize = 8;
+/// What the shaders are given rows for.
+pub(crate) const PROFILES: usize = PROFILES_PER_ROW * ROWS;
+
+const FOG_TABLE: TargetRef = TargetRef::Frame(TargetId::FogTable);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u16)]
 pub enum TrailSource {
     Volume,
     PointToPoint,
@@ -28,166 +45,245 @@ pub enum TrailSource {
 }
 
 impl TrailSource {
-    pub(crate) const fn element(self) -> u16 {
-        self as u16
-    }
-}
-
-/// A feed names a source kind. EffectLayer indexes the registered materials
-/// for a shader densely, even when only one of its source kinds is present.
-struct TrailFeeds {
-    feeds: Vec<Box<dyn EffectFeed>>,
-    slots: HashMap<DefinitionId, [Option<u16>; 3]>,
-}
-
-impl EffectFeed for TrailFeeds {
-    fn gather(&self, view: &EffectView<'_>, seen: &dyn Fn(&FeedPart) -> bool, out: &mut EffectRecords) {
-        let first = out.draws.len();
-        for feed in &self.feeds {
-            feed.gather(view, &|part| self.slot(&part.look, part.element).is_some() && seen(part), out);
-        }
-        for draw in &mut out.draws[first..] {
-            draw.element = self.slot(&draw.look, draw.element).unwrap_or(u16::MAX);
+    pub(super) fn of(strip: &StripDefinition) -> Self {
+        match &strip.kind {
+            StripKind::Beam(_) => Self::PointToPoint,
+            StripKind::Contrail(_) => Self::Trail,
         }
     }
 }
 
-impl TrailFeeds {
-    fn slot(&self, look: &DefinitionId, element: u16) -> Option<u16> {
-        self.slots.get(look)?.get(usize::from(element)).copied().flatten()
+/// `g_strip` and the named members of `g_all_state`, then Reach's
+/// `depth_constants`, as [`state_rows`] lays them out.
+pub(super) fn state_constants(members: &[&str]) -> NativeConstants {
+    let mut constants = NativeConstants::empty();
+    constants.draw.push(("g_strip.m_row".to_owned(), 0..ROWS));
+    for (index, member) in members.iter().enumerate() {
+        constants.row(format!("g_all_state.{member}"), ROWS + index);
+    }
+    constants.row("depth_constants", ROWS + members.len());
+    constants
+}
+
+pub(crate) fn scalar(value: f32) -> [f32; 4] {
+    [value, 0.0, 0.0, 0.0]
+}
+
+pub(crate) fn xyz([x, y, z]: [f32; 3]) -> [f32; 4] {
+    [x, y, z, 0.0]
+}
+
+/// The strip's own rows, whose profiles start at row `base` of the buffer.
+pub(crate) fn strip_rows(base: u32) -> impl Iterator<Item = [f32; 4]> {
+    (0..ROWS as u32).map(move |row| scalar((base + row) as f32))
+}
+
+pub(super) fn state_rows(base: u32, members: impl IntoIterator<Item = [f32; 4]>, depth: [f32; 4]) -> Vec<[f32; 4]> {
+    strip_rows(base).chain(members).chain([depth]).collect()
+}
+
+/// One frame's profiles, each system's packed as its own shader unpacks them.
+#[derive(Default)]
+pub(crate) struct ProfileArena {
+    pub words: Vec<u32>,
+}
+
+impl ProfileArena {
+    /// The row the profiles start at: `profile_index_to_buffer_index` takes
+    /// rows of sixteen, so records of other sizes can stand before them.
+    pub fn append<const WORDS: usize>(&mut self, records: impl IntoIterator<Item = [u32; WORDS]>) -> u32 {
+        let row_words = PROFILES_PER_ROW * WORDS;
+        let row = self.words.len().div_ceil(row_words);
+        self.words.resize(row * row_words, 0);
+        self.words.extend(records.into_iter().flatten());
+        row as u32
     }
 }
 
-/// Strips, beams, volumes, leaves and tracers read the same corner buffer.
-#[derive(Clone)]
+/// What one view is shown of the running parts.
+pub(super) struct TrailGather<'a, 'c> {
+    pub cx: &'a FrameContext<'c>,
+    pub terms: &'a EffectViewTerms,
+    /// Reach's `depth_constants`, which turn the scene's depth into a distance.
+    pub depth: [f32; 4],
+    pub arena: ProfileArena,
+    pub batch: EffectBatch,
+    frustum: Vec<Plane>,
+    instances: &'a HashMap<(DefinitionId, TrailSource), u32>,
+}
+
+impl TrailGather<'_, '_> {
+    pub fn instance(&self, shader: &Arc<SpriteShader>, source: TrailSource) -> Option<u32> {
+        self.instances.get(&(DefinitionId::of(shader), source)).copied()
+    }
+
+    /// Whether the view shows a part, by its sphere if it `has_bounds`.
+    pub fn seen<D>(&self, part: &RunningPart<'_, D>, has_bounds: bool) -> bool {
+        if has_bounds {
+            sphere_test(&self.frustum, &part.bounds) != SphereTest::Outside && part_seen(self.cx, part)
+        } else {
+            carried_shown(self.cx.input, self.cx.world.objects, part.now.object) && in_stored_pvs(self.cx, part.pvs_location()).unwrap_or(true)
+        }
+    }
+}
+
+/// The scene instances of a world's light volumes, beams, contrails and leaves.
+#[derive(Clone, Default)]
 pub struct TrailLayer {
-    layer: EffectLayer,
-    volumes: VolumeMaterials,
+    instances: HashMap<(DefinitionId, TrailSource), u32>,
+    leaves: HashMap<DefinitionId, u32>,
+    /// Reach's fogged shaders read the level's fog table.
+    reads_fog: bool,
+    /// Halo 3 and ODST draw into the dark target too.
+    dark: bool,
 }
 
 impl TrailLayer {
-    pub fn new(sink: &mut SceneSink, feeds: Vec<Box<dyn EffectFeed>>, looks: Vec<(TrailSource, Arc<SpriteShader>)>) -> Self {
-        Self::build(sink, feeds, looks, None, VolumeMaterials::default())
-    }
-
-    /// In a loaded world, use its exact game family and resolve maps by tag
-    /// version through the material build's texture table.
-    pub(crate) fn load(cx: &LoadCx<'_>, sink: &mut SceneSink, feeds: Vec<Box<dyn EffectFeed>>, mut looks: Vec<(TrailSource, Arc<SpriteShader>)>) -> Result<Self, LoadError> {
+    pub(crate) fn load(cx: &LoadCx<'_>, sink: &mut SceneSink) -> Result<Option<Self>, LoadError> {
         let game = cx.known_game()?;
-        let volumes = if matches!(game, GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach) {
-            let volumes = VolumeMaterials::load(cx, sink, &looks)?;
-            looks.retain(|(source, shader)| *source != TrailSource::Volume || !volumes.contains(shader));
-            volumes
-        } else {
-            VolumeMaterials::default()
-        };
-        Ok(Self::build(sink, feeds, looks, Some((game, cx.materials()?)), volumes))
-    }
-
-    fn build(sink: &mut SceneSink, feeds: Vec<Box<dyn EffectFeed>>, looks: Vec<(TrailSource, Arc<SpriteShader>)>, build: Option<(GameId, &MaterialBuild<'_>)>, volumes: VolumeMaterials) -> Self {
-        let mut slots: HashMap<DefinitionId, [Option<u16>; 3]> = HashMap::new();
-        let mut materials = Vec::new();
-        for (source, shader) in looks {
-            let id = DefinitionId::of(&shader);
-            let elements = slots.entry(id.clone()).or_default();
-            let source = usize::from(source.element());
-            if elements[source].is_some() {
-                continue;
-            }
-            let game = build.map_or_else(|| shader_game(&shader), |(game, _)| game);
-            let reads = ParticleReads { depth: true, behind: true, fog: true };
-            // An alpha-tested leaf writes depth before transparent effects.
-            // Keep registration on the simulation's unchanged shader Arc.
-            let shader = if shader.alpha_test && shader.blend != AlphaBlendMode::Opaque {
-                Arc::new(SpriteShader { blend: AlphaBlendMode::Opaque, ..(*shader).clone() })
-            } else {
-                shader
-            };
-            let make = || ParticleMaterial::of(&shader, None, game, reads).map(|material| match build {
-                Some((_, build)) => material.with_textures(build),
-                None => material,
-            });
-            // A panic while it is made costs this look alone. Without a world
-            // there is no report to note it in.
-            let made = match build {
-                Some((_, build)) => guarded_result(build.tags, None, make),
-                None => make(),
-            };
-            match made {
-                Ok(material) => {
-                    elements[source] = Some(elements.iter().flatten().count() as u16);
-                    materials.push((id, EffectMaterial::Particles(Arc::new(material))));
-                }
-                Err(error) => {
-                    if let Some((_, build)) = build {
-                        build.tags.note(error);
-                    }
-                }
+        if !matches!(game, GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach) {
+            return Ok(None);
+        }
+        let runnable = cx.effects.runnable();
+        let mut layer = Self { dark: game != GameId::HaloReach, ..Self::default() };
+        for volume in runnable.volumes.iter().flat_map(LightVolumeDefinition::elements) {
+            if let LightVolumeDefinition::Later(volume) = &**volume {
+                // A profile faces the camera from everywhere.
+                layer.add(cx, sink, &volume.shader, TrailSource::Volume, CullKey::NONE);
             }
         }
-        let layer = EffectLayer::new(sink, vec![Box::new(TrailFeeds { feeds, slots })], materials);
-        Self { layer, volumes }
+        for trail in runnable.trails.iter().flat_map(TrailDefinition::elements) {
+            if let TrailDefinition::Strip(strip) = &**trail {
+                // Halo 3 Sapien 0x140850A10 lifts the cull for `double sided` alone.
+                let cull = if strip.look.double_sided { CullKey::NONE } else { CullKey::BACK };
+                layer.add(cx, sink, &strip.look.shader, TrailSource::of(strip), cull);
+            }
+        }
+        for shader in runnable.leaves.iter().flat_map(|leaves| leaves.looks.iter().flatten()) {
+            match leaf_instance(cx, sink, game, shader) {
+                Ok(instance) => {
+                    layer.leaves.insert(DefinitionId::of(shader), instance);
+                }
+                Err(why) => cx.note(format!("leaves: {why}")),
+            }
+        }
+        Ok((!layer.instances.is_empty() || !layer.leaves.is_empty()).then_some(layer))
     }
 
-    pub(crate) fn distortion<G: FeatureGame>(&self, cx: &FrameContext<'_>) -> Option<Arc<EffectStage>> {
-        self.layer.distortion::<G>(cx)
+    fn add(&mut self, cx: &LoadCx<'_>, sink: &mut SceneSink, shader: &Arc<SpriteShader>, source: TrailSource, cull: CullKey) {
+        let key = (DefinitionId::of(shader), source);
+        if self.instances.contains_key(&key) {
+            return;
+        }
+        let (kind, constants) = match source {
+            TrailSource::Volume => (NativeEffect::LightVolume, volume_constants()),
+            TrailSource::PointToPoint => (NativeEffect::Beam, strip_constants()),
+            TrailSource::Trail => (NativeEffect::Contrail, strip_constants()),
+        };
+        match method_instance(cx, sink, shader, kind, cull, constants) {
+            Ok(instance) => {
+                self.reads_fog |= shader.reach_fog;
+                self.instances.insert(key, instance);
+            }
+            Err(why) => cx.note(format!("{source:?} shader: {why}")),
+        }
     }
-}
 
-fn shader_game(shader: &SpriteShader) -> GameId {
-    match &shader.material {
-        SurfaceShader::Material(_) => GameId::Halo4,
-        SurfaceShader::Method(method) if method.method.version >= 9 => GameId::HaloReach,
-        SurfaceShader::Method(_) | SurfaceShader::Failed { .. } => GameId::Halo3,
-        SurfaceShader::Halo1(_) => GameId::HaloCe,
-        SurfaceShader::Halo2(_) => GameId::Halo2,
+    fn targets(&self) -> TargetSet {
+        let mut color = vec![TargetRef::Hdr];
+        if self.dark {
+            color.push(TargetRef::Frame(TargetId::Dark));
+        }
+        TargetSet { color, depth: Some(TargetRef::Depth), inputs: Vec::new() }
+    }
+
+    fn sorted_stage(&self, effects: Arc<EffectStage>) -> StageDesc {
+        let mut stage = transparents_stage(StageId::Transparents, self.targets(), TRANSPARENT_ENTRY);
+        if self.reads_fog && matches!(&effects.terms.fog, ParticleFog::Reach(_)) {
+            stage.reads.push((FOG_TABLE, Read::Material));
+        }
+        stage_with_effects(stage, effects)
+    }
+
+    /// Leaves are cut out, not blended: they write depth before the transparents.
+    fn leaves_stage(&self, effects: Arc<EffectStage>) -> StageDesc {
+        let draw = DrawStage { entry: LEAVES, order: DrawOrder::FrontToBack, ..DrawStage::default() };
+        stage_with_effects(StageDesc { targets: self.targets(), ..StageDesc::draw(StageId::SolidParticles, draw) }, effects)
+    }
+
+    fn stages<G: FeatureGame>(&self, cx: &FrameContext<'_>, out: &mut StageList<G>, solid: G::Slot) {
+        let view = &cx.input.view;
+        let terms = Arc::new(G::effect_terms(cx));
+        let mut gather = TrailGather {
+            cx,
+            terms: &terms,
+            depth: fade_depth_constants(view),
+            arena: ProfileArena::default(),
+            batch: EffectBatch::default(),
+            frustum: view.frustum(),
+            instances: &self.instances,
+        };
+        gather_volumes(&mut gather);
+        gather_strips(&mut gather);
+        let mut corners = Vec::new();
+        let leaves = gather_leaves(&gather, &self.leaves, &mut corners);
+        let TrailGather { arena, batch, .. } = gather;
+        if let Some(effects) = leaves.stage_with(storage_of(&corners), terms.clone()) {
+            out.push(solid, self.leaves_stage(effects));
+        }
+        if let Some(effects) = batch.stage_with(storage_of(&arena.words), terms.clone()) {
+            out.push(G::TRANSPARENTS, self.sorted_stage(effects));
+        }
+    }
+
+    fn warm_stages<G: FeatureGame>(&self, cx: &FrameContext<'_>, out: &mut StageList<G>, solid: G::Slot) {
+        let terms = Arc::new(G::effect_terms(cx));
+        let warm = |instances: &mut dyn Iterator<Item = u32>| {
+            let (batch, storage) = EffectBatch::warm(instances);
+            batch.stage_with(storage, terms.clone())
+        };
+        if let Some(effects) = warm(&mut self.leaves.values().copied()) {
+            out.push(solid, self.leaves_stage(effects));
+        }
+        if let Some(effects) = warm(&mut self.instances.values().copied()) {
+            out.push(G::TRANSPARENTS, self.sorted_stage(effects));
+        }
     }
 }
 
 impl LayerOutput for TrailLayer {
     fn rebase(&mut self, at: SceneBase) {
-        self.layer.rebase(at);
-        self.volumes.rebase(at);
+        for instance in self.instances.values_mut().chain(self.leaves.values_mut()) {
+            *instance += at.instance;
+        }
     }
 }
 
-impl<G: FeatureGame> FrameFeature<G> for TrailLayer
-where
-    EffectLayer: FrameFeature<G>,
-{
-    fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<G>) {
-        <EffectLayer as FrameFeature<G>>::stages(&self.layer, cx, out);
-        if let Some(stage) = self.volumes.stage::<G>(cx, false) {
-            out.push(G::TRANSPARENTS, stage);
-        }
-    }
+macro_rules! feature {
+    ($($game:ty => $solid:expr),+ $(,)?) => {$(
+        impl FrameFeature<$game> for TrailLayer {
+            fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<$game>) {
+                self.stages::<$game>(cx, out, $solid);
+            }
 
-    fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<G>) {
-        <EffectLayer as FrameFeature<G>>::warm_stages(&self.layer, cx, out);
-        if let Some(stage) = self.volumes.stage::<G>(cx, true) {
-            out.push(G::TRANSPARENTS, stage);
+            fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<$game>) {
+                self.warm_stages::<$game>(cx, out, $solid);
+            }
         }
-    }
-
-    fn images(&self, cx: &FrameContext<'_>, visit: &mut dyn FnMut(MaterialTexture, TextureKind)) {
-        <EffectLayer as FrameFeature<G>>::images(&self.layer, cx, visit);
-    }
+    )+};
 }
+
+feature!(
+    Halo3Game => Halo3Slot::SolidParticles,
+    ReachGame => ReachSlot::SolidParticles,
+    Halo4Game => Halo4Slot::SolidParticles,
+);
 
 pub(super) fn corner(position: [f32; 3], uv: [f32; 2], color: [f32; 4]) -> CornerRecord {
     CornerRecord { position, uv, color, fade: 1.0, ..CornerRecord::default() }
 }
 
-pub(super) fn particle_corner(particle: ParticleCorner) -> CornerRecord {
-    CornerRecord {
-        black_point: particle.extra[2],
-        palette: particle.extra[1],
-        ..corner(particle.place, particle.sprite, particle.color)
-    }
-}
-
-/// Appends one complete draw. The caller supplies four corners per quad or
-/// three per triangle according to the material registered for the part.
+/// Appends one complete draw of Halo CE's or Halo 2's quads, four corners each.
 pub(super) fn draw_corners(
     part: &FeedPart,
     view: &EffectView<'_>,
@@ -207,7 +303,7 @@ pub(super) fn draw_corners(
     out.push_particle_draw(EffectDraw {
         look: part.look.clone(),
         element: part.element,
-        kind: RecordKind::Corners,
+        kind: RecordKind::Quads,
         base,
         count,
         sort: Some(part.sort(view.view)),
@@ -218,15 +314,26 @@ pub(super) fn draw_corners(
 mod tests {
     use super::*;
 
+    /// Records of other sizes stand in one buffer, each run at a row of
+    /// sixteen of its own.
     #[test]
-    fn source_kind_is_not_the_dense_material_slot() {
-        let look = DefinitionId::of(&Arc::new(7u8));
-        let feeds = TrailFeeds {
-            feeds: Vec::new(),
-            slots: HashMap::from([(look.clone(), [None, Some(0), Some(1)])]),
-        };
-        assert_eq!(feeds.slot(&look, TrailSource::Volume.element()), None);
-        assert_eq!(feeds.slot(&look, TrailSource::PointToPoint.element()), Some(0));
-        assert_eq!(feeds.slot(&look, TrailSource::Trail.element()), Some(1));
+    fn profiles_start_at_a_row_of_their_own_size() {
+        let mut arena = ProfileArena::default();
+        assert_eq!(arena.append([[1u32; 8]; 3]), 0);
+        assert_eq!(arena.append([[2u32; 12]; 17]), 1);
+        assert_eq!(arena.words[PROFILES_PER_ROW * 12], 2);
+        let row = arena.append([[3u32; 16]]) as usize;
+        assert_eq!(arena.words[row * PROFILES_PER_ROW * 16], 3);
+    }
+
+    #[test]
+    fn the_rows_follow_the_names() {
+        let constants = state_constants(&["m_offset", "m_origin"]);
+        let rows = state_rows(5, [scalar(2.0), xyz([1.0, 2.0, 3.0])], [9.0; 4]);
+        let of = |name: &str| constants.draw.iter().find(|(known, _)| known == name).map(|(_, range)| &rows[range.clone()]);
+        assert_eq!(of("g_strip.m_row").expect("the strip's rows")[7], scalar(12.0));
+        assert_eq!(of("g_all_state.m_offset"), Some(&[scalar(2.0)][..]));
+        assert_eq!(of("g_all_state.m_origin"), Some(&[[1.0, 2.0, 3.0, 0.0]][..]));
+        assert_eq!(of("depth_constants"), Some(&[[9.0; 4]][..]));
     }
 }

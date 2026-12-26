@@ -19,7 +19,6 @@ use blam_tags::math::RealPoint3d;
 use blam_tags_definitions::runtime::TagReference;
 
 use crate::ai::ai_flocks::FlockInstance;
-use crate::game::game_rules::GameRules;
 use crate::scenario::scenario::{LightPlacement, PlacementSource, ScenarioCubemap, ScenarioDecal, ScenarioModel, ScenarioParts};
 use crate::scenario::scenario_fog_halo2::read_fog_palette;
 use crate::scenario::scenario_layers::{Category, ScenarioLayers, reference};
@@ -123,7 +122,7 @@ impl Part<'_> {
             Part::Lights(lights) => d.lights(lights),
             Part::Decals(decals) => d.decals(decals),
             Part::Cubemaps(cubemaps) => d.cubemaps(cubemaps),
-            Part::Palettes(palettes) => d.palettes(game, palettes),
+            Part::Palettes(palettes) => d.palettes(palettes),
             // Only Halo CE's assembly reads the palette (`halo1_level_assembly`).
             Part::DetailObjects(references) => match game {
                 GameId::HaloCe => {
@@ -437,22 +436,18 @@ impl Digest {
     }
 
     /// An entry's name only labels it (the cluster cards read it from the
-    /// model). A camera effect's override is read only where its flag is set,
-    /// and the bloom ones only where the game reads them
+    /// model). A camera effect's override is read only where its flag is set
     /// (`camera_fx_settings::choose_values`, `PaletteOverride::from`).
-    fn palettes(&mut self, game: GameId, palettes: &ScenarioPalettes) {
+    fn palettes(&mut self, palettes: &ScenarioPalettes) {
         self.count(palettes.atmosphere.len());
         for entry in &palettes.atmosphere {
             entry.setting.hash(&mut self.0);
             self.reference(entry.tag.as_ref());
         }
-        let bloom = GameRules::of(Some(game)).exposure.camera_fx.bloom_override;
         self.count(palettes.camera_fx.len());
         for row in &palettes.camera_fx {
             self.reference(row.tag.as_ref());
-            let inherent = bloom && row.override_inherent_bloom;
-            let intensity = bloom && (row.override_inherent_bloom || row.override_bloom_intensity);
-            for flag in [row.force_exposure, row.force_auto_exposure, row.override_exposure_bounds, inherent, intensity] {
+            for flag in [row.force_exposure, row.force_auto_exposure, row.override_exposure_bounds, row.override_inherent_bloom] {
                 self.0.write_u8(u8::from(flag));
             }
             if row.force_exposure || row.force_auto_exposure {
@@ -461,11 +456,8 @@ impl Digest {
             if row.override_exposure_bounds {
                 self.reals(&[row.exposure_bounds.0, row.exposure_bounds.1]);
             }
-            if inherent {
-                self.reals(&[row.inherent_bloom]);
-            }
-            if intensity {
-                self.reals(&[row.bloom_intensity]);
+            if row.override_inherent_bloom {
+                self.reals(&[row.inherent_bloom, row.bloom_intensity]);
             }
         }
         self.count(palettes.weather.len());
@@ -543,7 +535,6 @@ mod tests {
             force_auto_exposure: false,
             override_exposure_bounds: false,
             override_inherent_bloom: false,
-            override_bloom_intensity: false,
             forced_exposure: 0.0,
             exposure_bounds: (0.0, 0.0),
             inherent_bloom: 0.0,
@@ -555,16 +546,16 @@ mod tests {
         Part::Palettes(&ScenarioPalettes { camera_fx: rows, ..ScenarioPalettes::default() }).hash(game)
     }
 
-    /// The bloom of a camera effect counts where its flag is set, and ODST
-    /// reads neither bloom override (`ExposureRules::ODST`).
+    /// The bloom of a camera effect counts where its flag is set.
     #[test]
-    fn a_camera_effect_counts_what_its_flags_and_game_read() {
-        let base = hash(GameId::Halo3, vec![row()]);
-        assert_eq!(hash(GameId::Halo3, vec![CameraFxRow { bloom_intensity: 2.0, name: Some("a".into()), ..row() }]), base);
-        assert_ne!(hash(GameId::Halo3, vec![CameraFxRow { bloom_intensity: 2.0, override_bloom_intensity: true, ..row() }]), base);
-        assert_ne!(hash(GameId::Halo3, vec![CameraFxRow { override_inherent_bloom: true, ..row() }]), base);
-        let odst = hash(GameId::Halo3Odst, vec![row()]);
-        assert_eq!(hash(GameId::Halo3Odst, vec![CameraFxRow { override_inherent_bloom: true, inherent_bloom: 3.0, ..row() }]), odst);
+    fn a_camera_effect_counts_what_its_flags_read() {
+        for game in [GameId::Halo3, GameId::Halo3Odst] {
+            let base = hash(game, vec![row()]);
+            assert_eq!(hash(game, vec![CameraFxRow { bloom_intensity: 2.0, name: Some("a".into()), ..row() }]), base);
+            let on = hash(game, vec![CameraFxRow { override_inherent_bloom: true, ..row() }]);
+            assert_ne!(on, base);
+            assert_ne!(hash(game, vec![CameraFxRow { override_inherent_bloom: true, bloom_intensity: 2.0, ..row() }]), on);
+        }
     }
 
     /// A reference in another letter case, or an empty one, reads the same.

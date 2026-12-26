@@ -1623,7 +1623,7 @@ impl BlobFunction {
     ///
     /// Whether it is constant is the game's own test,
     /// `c_function_definition::is_constant` (Halo 3 Sapien `0x140474A90`):
-    /// each type's curve is flat by its own rule ([`FunctionCurve::flat`]),
+    /// each type's curve is flat by its own rule (`FunctionCurve::flat`),
     /// a RANGE-flagged function only when both graphs are flat at the same
     /// level, a constant only when it is not ranged, an identity or a
     /// `multi_linear_key` never. The colour outputs' own short cuts (one

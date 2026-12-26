@@ -318,6 +318,14 @@ pub fn ce_detail_stage(view: View, instances: Vec<(u32, f32)>) -> StageDesc {
     }
 }
 
+/// What a type's alpha is at the eye and what it gains with each unit. A type
+/// that ends where it starts to fade is not seen (Sapien 0x627660).
+fn fade_row(near: f32, far: f32) -> [f32; 2] {
+    let span = far - near;
+    let slope = if span > 0.0 { span.recip() } else { span };
+    [far * slope, -slope]
+}
+
 fn detail_material(build: &MaterialBuild<'_>, collection: &Halo1DetailCollection, plate: &SpritePlate, page: usize) -> Result<CeDetailMaterial, String> {
     let file = if collection.screen_facing { "detail_object_type0.vsh" } else { "detail_object_type1.vsh" };
     let linked = build.shaders.pass(&PassRequest::Halo1 {
@@ -338,8 +346,7 @@ fn detail_material(build: &MaterialBuild<'_>, collection: &Halo1DetailCollection
         writer.write_register(VERTEX_BANK, CORNER_DATA + k as u32, corner);
     }
     for (t, kind) in collection.types.iter().enumerate().take(MAXIMUM_TYPES) {
-        let span = kind.far_fade_distance - kind.near_fade_distance;
-        let (a, b) = if span != 0.0 { (kind.far_fade_distance / span, -1.0 / span) } else { (1.0, 0.0) };
+        let [a, b] = fade_row(kind.near_fade_distance, kind.far_fade_distance);
         let sequence_page = usize::try_from(kind.sequence_index).ok().and_then(|s| plate.sequence_pages.get(s)).copied().unwrap_or(0);
         let [w, h] = plate.page_sizes.get(sequence_page).copied().unwrap_or([0.0; 2]);
         writer.write_register(VERTEX_BANK, TYPE_DATA + t as u32, [a, b, w * kind.size, h * kind.size]);
@@ -466,6 +473,13 @@ pub(super) fn build_instances<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_type_fades_from_near_to_far_and_is_gone_without_a_span() {
+        let alpha = |[a, b]: [f32; 2], distance: f32| a + b * distance;
+        assert_eq!([4.0, 8.0].map(|distance| alpha(fade_row(4.0, 8.0), distance)), [1.0, 0.0]);
+        assert_eq!([0.0, 9.0].map(|distance| alpha(fade_row(8.0, 8.0), distance)), [0.0; 2]);
+    }
 
     #[test]
     fn a_blade_writes_one_twenty_byte_instance_record() {

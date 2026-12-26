@@ -419,8 +419,28 @@ impl RenderMethod {
 
 /// `0x140B337F0`: the specular power a roughness stands for, the inverse of
 /// [`RenderMethod::version_update`]'s step from version 1.
-fn specular_power(roughness: f32) -> f32 {
+pub fn specular_power(roughness: f32) -> f32 {
     0.272_91 * roughness.max(0.01).powf(-1.3973)
+}
+
+/// The two colors a `specular_color_by_angle` holds, along the normal and at a
+/// glance, and its exponent. Colors are read through the color graph's slots
+/// (`c_function_definition::get_color`, `byte_141926F60`); the exponent is the
+/// exponent graph's (`0x140512600`), 1 for a function of another type.
+pub fn color_by_angle(function: &TagFunction) -> ([Option<u32>; 2], f32) {
+    // `byte_141926F60`: each color graph type's color index → stored slot.
+    const SLOTS: [[usize; 4]; 5] = [[0, 0, 0, 0], [0, 0, 0, 0], [0, 3, 0, 0], [0, 1, 3, 0], [0, 1, 2, 3]];
+    let color = |index: usize| -> Option<u32> {
+        let header = function.as_blob()?.header();
+        let slot = SLOTS.get(header.color_graph_type as usize)?.get(index).copied()?;
+        header.colors().get(slot).copied()
+    };
+    let exponent = if function.function_type() == FunctionType::Exponent {
+        TagFunctionEditor::from_function(function.clone()).exponent_params(0).map_or(1.0, |p| p.exponent)
+    } else {
+        1.0
+    };
+    ([color(0), color(1)], exponent)
 }
 
 /// `0x140B335B0`: the factor between the two bases of the water fog formula.
@@ -571,11 +591,9 @@ impl RenderMethod {
     ///
     /// Each part is (re)written as a constant (created when missing); a
     /// method without `specular_color_by_angle`, or of another material
-    /// model, is left as it is. Colors are read through the color graph's
-    /// slots (`c_function_definition::get_color`, `byte_141926F60`); the
-    /// exponent is the exponent graph's (`sub_140512600`), 1 for an
-    /// identity function, and a function of another type is first made an
-    /// exponent, as the game does.
+    /// model, is left as it is. They are read by [`color_by_angle`]; a function
+    /// that is neither an identity nor an exponent is first made an exponent,
+    /// as the game does.
     pub fn specular_color_by_angle_to_components(&mut self, definition: &RenderMethodDefinition) {
         use RenderMethodParameterType::Color;
         let names = if self.has_option(definition, "material_model", "two_lobe_phong") {
@@ -597,19 +615,7 @@ impl RenderMethod {
         if kind != FunctionType::Exponent && kind != FunctionType::Identity {
             function = as_exponent(&function).unwrap_or(function);
         }
-        // `byte_141926F60`: each color graph type's color index → stored slot.
-        const SLOTS: [[usize; 4]; 5] = [[0, 0, 0, 0], [0, 0, 0, 0], [0, 3, 0, 0], [0, 1, 3, 0], [0, 1, 2, 3]];
-        let color = |index: usize| -> Option<u32> {
-            let header = function.as_blob()?.header();
-            let slot = SLOTS.get(header.color_graph_type as usize)?.get(index).copied()?;
-            header.colors().get(slot).copied()
-        };
-        let exponent = if function.function_type() == FunctionType::Exponent {
-            TagFunctionEditor::from_function(function.clone()).exponent_params(0).map_or(1.0, |p| p.exponent)
-        } else {
-            1.0
-        };
-        let colors = [color(0), color(1)];
+        let (colors, exponent) = color_by_angle(&function);
         for (name, argb) in names.iter().zip(colors) {
             let Some(argb) = argb else { continue };
             let at = self.find_or_add(name, Color);

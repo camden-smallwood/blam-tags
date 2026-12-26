@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use blam_tags::math::real_math::{length, minus};
+use blam_tags::math::real_math::{BoundingSphere, length, minus};
 
 use crate::effects::effect_lightprobe::effect_light;
 use crate::effects::effect_world::{PartKey, RunningPart, WorldStep, started_by};
@@ -66,6 +66,26 @@ impl TracerRun {
 pub struct TracerWorld {
     attached: Vec<Carried<TracerDefinition>>,
     runs: BTreeMap<PartKey, TracerRun>,
+    /// Of the last step: every view draws with the lod of them all.
+    eyes: Vec<View>,
+    /// Of the last step: where every run stands, in the order of the runs.
+    places: Vec<(PartKey, [f32; 3])>,
+}
+
+/// The tracer system a run is a location of: one part of an effect has one for
+/// all its markers, which [`PartKey`]'s lowest four bits number; what an object
+/// carries has one each.
+fn system_of(key: PartKey) -> PartKey {
+    if key.run & 0x8000_0000 != 0 { key } else { PartKey { slot: key.slot & !0xF, ..key } }
+}
+
+/// The `system lod` of the run `key`, which stands at `at`: the greatest over
+/// all locations of its system (the loops of Halo 4 Sapien 0x1409BD4D0 and Halo
+/// 2 Anniversary 0x1409BBA70).
+fn system_lod(element: &TracerElement, eyes: &[View], places: &[(PartKey, [f32; 3])], key: PartKey, at: [f32; 3]) -> f32 {
+    let system = system_of(key);
+    let others = places.iter().filter(|(other, _)| system_of(*other) == system);
+    others.map(|(_, place)| element.lod_from(eyes, *place)).fold(element.lod_from(eyes, at), f32::max)
 }
 
 impl TracerWorld {
@@ -113,7 +133,11 @@ impl TracerWorld {
             Self::refresh(&mut self.runs, part.key, definition, location, end, progress, (cx.moment.time - part.run.began) as f32);
         }
         let mut spawned = 0;
-        let eye = cx.moment.eyes.first().map(|view| view.position);
+        self.eyes.clear();
+        self.eyes.extend_from_slice(cx.moment.eyes);
+        self.places.clear();
+        self.places.extend(self.runs.iter().map(|(&key, run)| (key, origin(&run.location.now().frame))));
+        let (eyes, places) = (&self.eyes, &self.places);
         self.runs.retain(|key, run| {
             if run.definition.point_to_point {
                 return run.live;
@@ -121,7 +145,6 @@ impl TracerWorld {
             run.location.set_time(cx.moment.time);
             let now = run.location.now();
             let at = origin(&now.frame);
-            let distance = eye.map_or(0.0, |eye| length(minus(eye, at)));
             // The rgbe tint of the effect's lightprobe now, for the elements
             // tinted from the lightmap (Halo 4 Sapien 0x1409BCAA9); a part no
             // effect started reads the default sample.
@@ -139,7 +162,7 @@ impl TracerWorld {
                     if last.is_none() { trail.last_placed = at; }
                     trail.speed = last.filter(|_| dt > 0.0).map_or(0.0, |last| length(minus(last, at)) / dt);
                 }
-                let state = element.state(&now, running.seeds, run.progress, distance, trail.speed, trail.length);
+                let state = element.state(&now, running.seeds, run.progress, system_lod(element, eyes, places, *key, at), trail.speed, trail.length);
                 if run.live {
                     trail.tint = tint.filter(|_| element.appearance & TINT_FROM_LIGHTMAP != 0);
                     trail.place_to(element, &state, at, &mut spawned);
@@ -174,11 +197,12 @@ impl TracerWorld {
         let run = self.runs.get(&key)?;
         let now = run.location.now();
         let start = origin(&now.frame);
-        let distance = length(minus(start, view.position));
+        // A world stepped without a view goes by the one that draws it.
+        let eyes = if self.eyes.is_empty() { std::slice::from_ref(view) } else { &self.eyes[..] };
         let elements: Vec<_> = run.definition.tracers.iter().zip(&run.elements).enumerate().filter_map(|(index, (element, running))| {
             if element.most_profiles <= 0 { return None; }
             let trail = &running.trail;
-            let mut state = element.state(&now, running.seeds, run.progress, distance, trail.speed, trail.length);
+            let mut state = element.state(&now, running.seeds, run.progress, system_lod(element, eyes, &self.places, key, start), trail.speed, trail.length);
             let rows = if let Some(end) = run.end {
                 vec![element.stateless(&mut state, start, end)]
             } else if trail.count() > 1 {
@@ -186,7 +210,10 @@ impl TracerWorld {
             } else {
                 return None;
             };
-            Some(TracerElementFrame { element: index as u16, state, since: run.since, live: run.live, rows })
+            // A stateless tracer has nothing still to lay down.
+            let remaining = if run.end.is_some() { 0.0 } else { trail.remaining };
+            let bounds = BoundingSphere { center: start, radius: state.length + remaining };
+            Some(TracerElementFrame { element: index as u16, state, since: run.since, live: run.live, bounds, rows })
         }).collect();
         (!elements.is_empty()).then_some(TracerFrame { elements })
     }

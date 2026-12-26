@@ -12,15 +12,29 @@
 //! 4. **Glow.** Sixteen squares over the picture, each larger and fainter than
 //!    the one before.
 //!
+//! Every program is the kit's. Halo CE's are `sun_glow_draw.psh` (mask and glow)
+//! behind `lens_flare.vsh`, and `sun_glow_convolve.psh` (copy and blur) behind
+//! `convolution.vsh`. Halo 2's are the built-in `lens_flare.sun_texture`,
+//! `screen.copy`, `lens_flare.sunshine` and `lens_flare.tinted` behind the
+//! vertex shaders `lens_flare`, `screen_1_stage`, `convolution` and
+//! `lens_flare`.
+//!
+//! What stands before the sun hides the glow by the mask's depth test. Halo CE
+//! asks nothing else of the flare: it draws the glow of each whose test square
+//! has a size (`entry+44`, written by MCC Sapien `0x62C810`, read at `0x62CB00`),
+//! however many of its samples pass. Halo 2 draws none for a flare that is
+//! hidden wholly (`first_seen`).
+//!
 //! The numbers that differ are [`SunGlowRules`]. The games' ways to find the
 //! square and its strength are [`sun_glow_square`] and `halo2_sun`. Halo 2
-//! takes the first sun of its sky.
+//! takes the first sun of its sky that is seen.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
+use blam_shade::dxbc::{Library, Role};
 use blam_shade::interface::TextureKind;
-use blam_shade::stage::ShaderStage;
-use blam_shade::uniform_writer::UniformValue;
+use blam_shade::shader_library::ShaderSources;
+use blam_shade::translate::blob_vertex_halo2::BlobFeed;
 use blam_sim::camera::camera_rules::CameraRules;
 use blam_sim::effects::effect_world::PartKey;
 use blam_sim::effects::lens_flares::{FlareInput, LensFlareDefinition};
@@ -30,35 +44,35 @@ use blam_sim::render::render_lens_flares::LevelFlare;
 use blam_sim::render::render_lens_flares_halo2::{seen_from, sky_flares};
 use blam_sim::render::render_view::View;
 use blam_sim::render_methods::render_method_forms::DefaultImage;
-use blam_sim::visibility::visibility_collection::FadeRange;
+use blam_sim::render_methods::shader_files::TagShaderFiles;
 use blam_tags::game::GameId;
-use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
-use blam_tags::math::real_math::{Aabb, dot, minus, unit_unless_tiny};
+use blam_tags::math::real_math::{dot, minus, unit_unless_tiny};
 
 use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
+use crate::rasterizer::rasterizer_occlusion_queries::{FlareAnswer, FlareWatch};
 use crate::rasterizer::rasterizer_sampler_state_cache::{Filter, SamplerState};
-use crate::rasterizer::rasterizer_states::{BlendKey, CompareKey, CullKey, PassState};
-use crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout;
-use crate::rasterizer::rasterizer_wgsl::{SCREEN_TRIANGLE_WGSL, TO_CLIP_WGSL};
+use crate::rasterizer::rasterizer_states::{BlendKey, CompareKey, PassState};
+use crate::rasterizer::rasterizer_vertex_definitions::screen_quad_layout;
+use crate::render::render_flares::ListedFlare;
 use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_frame_slots::{Halo1Slot, Halo2Slot};
-use crate::render::render_flares::ListedFlare;
 use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList, ViewContext};
-use crate::render::render_instance::{DrawableTags, Instance, InstanceLighting, PartChoice, PickId};
 use crate::render::render_layer_filter::Layer;
 use crate::render::render_lens_flares_halo1::CeLevelFlares;
-use crate::render::render_mesh::{MeshDesc, MeshPart, PartKind};
-use crate::render::render_quad_batches::quad_indices;
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_stages::{
-    ClearValues, Content, DrawOrder, DrawOverrides, DrawStage, OverrideValue, PassFilter, Read, Select, StageDesc, StageView, TargetDesc, TargetRef, TargetSet,
+    ClearValues, Content, DrawOverrides, OverrideValue, StageDesc, StageKind, TargetDesc, TargetRef, TargetSet,
 };
 use crate::render::render_view_features::FlaresView;
-use crate::render::render_visibility::VisibleSet;
+use crate::render::screen_postprocess::ScreenQuad;
+use crate::render::screen_postprocess_halo1::{Tap, blur_taps, built, convolution_rows, kit_pass, over_state, placed, registers, screen_rows};
+use crate::render::screen_postprocess_halo2::{
+    BlobQuad, BlobRecipe, BlobRows, BlobValues, BlobVertex, H2BlobMaterial, ScreenCoord, ScreenVertex, kit_vertex, screen_vertex,
+};
 use crate::render::views::game_views::{Halo1Game, Halo1View, Halo1ViewState, Halo2Game, Halo2View, Halo2ViewState};
 use crate::render::views::render_view_frame::GameView;
-use crate::render_methods::render_method_submit::{DrawContext, EntryName, MaterialEntry, MaterialId, MaterialPasses, MaterialTexture};
-use crate::render_methods::shader_pass::{DrawSlots, ShaderPass};
+use crate::render_methods::render_method_submit::{DrawContext, EntryName, MaterialPasses, MaterialTexture};
+use crate::render_methods::shader_pass::ShaderPass;
 
 // ---------------------------------------------------------------------------
 // The games' numbers
@@ -77,8 +91,6 @@ pub struct SunGlowRules {
     pub fade_degrees: [f32; 2],
     /// The more fog lies over the sky, the weaker the glow.
     pub sky_fog: bool,
-    /// The part of the bitmap's alpha that weights each blur.
-    pub weight: f32,
     /// Drawn before the bloom takes the picture. Neither game does.
     pub before_bloom: bool,
 }
@@ -107,7 +119,6 @@ impl SunGlowRules {
         blur_weight: 0.5,
         fade_degrees: [0.0; 2],
         sky_fog: false,
-        weight: 192.0 / 255.0 * 2.0,
         before_bloom: false,
     };
 
@@ -119,7 +130,6 @@ impl SunGlowRules {
         // MCC Sapien `0xAB12D0`; the cosine of the second at `0xAB1814`.
         fade_degrees: [35.0, 45.0],
         sky_fog: true,
-        weight: 1.505_882_5,
         before_bloom: false,
     };
 
@@ -150,8 +160,6 @@ pub struct SunGlowView {
     /// The square's sides on screen, 1 at the picture's edges and y up: left,
     /// bottom, right, top.
     sides: [f32; 4],
-    /// The flare it belongs to: hidden wholly, it has no glow.
-    flare: PartKey,
     /// Halo CE can draw more than one sun in the same view.
     others: Vec<SunGlowView>,
 }
@@ -177,7 +185,7 @@ fn on_screen([left, bottom, right, top]: [f32; 4]) -> bool {
 /// Halo CE's square and strength for the flare `definition` at `input`
 /// (`sun_glow_square`), its square turned from the game's pixels, whose centers
 /// are whole numbers under Direct3D 9's rule.
-fn halo1_sun(definition: &LensFlareDefinition, input: &FlareInput, view: &View, flare: PartKey) -> Option<SunGlowView> {
+fn halo1_sun(definition: &LensFlareDefinition, input: &FlareInput, view: &View) -> Option<SunGlowView> {
     let square = sun_glow_square(definition, input, view)?;
     let [left, top, right, bottom] = square.rect;
     let size = picture_size(view);
@@ -191,7 +199,6 @@ fn halo1_sun(definition: &LensFlareDefinition, input: &FlareInput, view: &View, 
         depth: square.depth.max(0.0),
         strength: square.fade,
         sides,
-        flare,
         others: Vec::new(),
     })
 }
@@ -202,7 +209,7 @@ const HALO2_HALF_SIZE: f32 = 64.0;
 /// Halo 2's square and strength for a sun `to_sun` from the eye, `clear` the
 /// share of the sky that no fog covers (`0x952F70`, `0x937170`). The sun is put
 /// on the far plane, so everything that was drawn hides it.
-fn halo2_sun(to_sun: [f32; 3], clear: f32, view: &View, flare: PartKey) -> Option<SunGlowView> {
+fn halo2_sun(to_sun: [f32; 3], clear: f32, view: &View) -> Option<SunGlowView> {
     let direction = unit_unless_tiny(to_sun);
     let ahead = dot(direction, unit_unless_tiny(view.forward));
     let far = CameraRules::HALO2.far?;
@@ -247,7 +254,6 @@ fn halo2_sun(to_sun: [f32; 3], clear: f32, view: &View, flare: PartKey) -> Optio
         depth: (z / w).clamp(0.0, 1.0),
         strength,
         sides,
-        flare,
         others: Vec::new(),
     })
 }
@@ -276,34 +282,39 @@ enum Suns {
     Halo2(Vec<LevelFlare>),
 }
 
-/// Instance slots, one for each material.
-struct Slots {
-    /// The uncounted mask tests only the depth of each pixel. CE also has a
-    /// mask that reads the flare's occlusion result.
-    mask: u32,
-    counted_mask: u32,
-    copy: u32,
-    /// The first blur, then the ones from the second target and from the first.
-    blurs: [u32; 3],
-    glow: u32,
+/// What draws the steps, by game.
+enum Programs {
+    Halo1(Halo1Programs),
+    /// One quad for the five passes: [`MASK_PASS`], [`COPY_PASS`],
+    /// [`BLUR_PASSES`] and [`GLOW_PASS`].
+    Halo2(BlobQuad),
+}
+
+struct Halo1Programs {
+    mask: ScreenQuad,
+    copy: ScreenQuad,
+    /// From the first small target and from the second.
+    blurs: [ScreenQuad; 2],
+    glow: ScreenQuad,
 }
 
 /// The sun glow of a level. It gives no stage while no sun is in view.
 pub struct SunGlow {
     rules: &'static SunGlowRules,
     suns: Suns,
-    slots: Slots,
+    programs: Programs,
 }
 
-/// The entry of all its materials.
-const SUN_GLOW: EntryName = EntryName("sun glow");
-const SUN_ROWS: &str = "sun";
+const MASK_PASS: EntryName = EntryName("sun glow mask");
+const COPY_PASS: EntryName = EntryName("sun glow copy");
+/// From the first small target and from the second.
+const BLUR_PASSES: [EntryName; 2] = [EntryName("sun glow blur, from the first"), EntryName("sun glow blur, from the second")];
+const GLOW_PASS: EntryName = EntryName("sun glow");
 
 const MASK: TargetRef = TargetRef::Frame(TargetId::SunGlowMask);
 /// The small target that holds the finished glow.
 const FIRST: TargetRef = TargetRef::Frame(TargetId::SunGlowBlur);
 const SECOND: TargetRef = TargetRef::Frame(TargetId::SunGlowScratch);
-const COUNTS: TargetRef = TargetRef::Frame(TargetId::FlareCounts);
 
 impl SunGlow {
     /// `None`: the game has no sun glow, or no sky and no structure of the
@@ -337,13 +348,8 @@ impl SunGlow {
             SamplerState::LINEAR_CLAMP
         };
         let glow = cx.materials()?.textures.bitmap(cx.tags, Some(&glow.bitmap), DefaultImage::Black, TextureKind::D2, sampler);
-        match place(sink, rules, game, &glow) {
-            Ok(slots) => Ok(Some(Self { rules, suns, slots })),
-            Err(why) => {
-                cx.note(format!("the sun has no glow: {why}"));
-                Ok(None)
-            }
-        }
+        let programs = if game == GameId::HaloCe { halo1_programs(cx, sink, &glow)? } else { halo2_programs(cx, sink, &glow) };
+        Ok(programs.map(|programs| Self { rules, suns, programs }))
     }
 
     /// Halo CE: the flares that are suns, of those the view lists.
@@ -354,12 +360,12 @@ impl SunGlow {
         let placed = suns.iter().filter_map(|&at| {
             let flare = &flares.flares.get(at)?.flare;
             let input = flares.input(at, view.position, cx.time).filter(|_| admitted(flare.key))?;
-            halo1_sun(&flare.definition, &input, view, flare.key)
+            halo1_sun(&flare.definition, &input, view)
         });
         let carried = cx.sim.effects.flares.iter().filter_map(|flare| {
             let definition = &flare.definition;
             let input = &flare.input;
-            (definition.flags.sun && admitted(flare.key)).then(|| halo1_sun(definition, input, view, flare.key))?
+            (definition.flags.sun && admitted(flare.key)).then(|| halo1_sun(definition, input, view))?
         });
         let mut suns = placed.chain(carried);
         let mut first = suns.next()?;
@@ -367,100 +373,121 @@ impl SunGlow {
         Some(first)
     }
 
-    /// Halo 2: the first light of the view's sky whose flare is a sun
-    /// (`0x92C920`).
-    fn halo2(&self, cx: &ViewContext<'_>, sky: Option<u16>, clear: f32) -> Option<SunGlowView> {
-        let Suns::Halo2(suns) = &self.suns else { return None };
-        let (view, visible) = (&cx.input.view, cx.visible?);
-        let sun = suns.iter().find(|sun| sun.listing.listed(view, visible, sky))?;
+    /// Halo 2: the first light of the view's sky whose flare is a sun that is
+    /// seen (`0x92C920`), and the patches of `drawn` to ask back about.
+    fn halo2(&self, cx: &ViewContext<'_>, sky: Option<u16>, clear: f32, drawn: &FlaresView, answers: &mut SunAnswers) -> (Option<SunGlowView>, Vec<FlareWatch>) {
+        let (Suns::Halo2(suns), Some(visible)) = (&self.suns, cx.visible) else { return (None, Vec::new()) };
+        let view = &cx.input.view;
+        let listed = suns.iter().filter(|sun| sun.listing.listed(view, visible, sky)).map(|sun| sun.flare.key);
+        let (seen, watches) = first_seen(listed, |flare| patch_of(flare, drawn), answers);
+        let sun = seen.and_then(|seen| suns.iter().find(|sun| sun.flare.key == seen));
+        (sun.and_then(|sun| Self::halo2_view(sun, clear, view)), watches)
+    }
+
+    fn halo2_view(sun: &LevelFlare, clear: f32, view: &View) -> Option<SunGlowView> {
         let input = seen_from(sun, view.position);
         let to_sun = minus(input.position, view.position);
-        halo2_sun(to_sun, clear, view, sun.flare.key)
+        halo2_sun(to_sun, clear, view)
     }
 
     /// Only requested in a frame that has a sun in view.
     fn frame_targets(&self, cx: &FrameContext<'_>) -> [TargetDesc; 3] {
         let side = self.rules.side.pixels(cx.input.view.size[1]);
         let small = |id| TargetDesc::sized(id, wgpu::TextureFormat::Rgba8Unorm, [side; 2]);
-        [TargetDesc::full(TargetId::SunGlowMask, wgpu::TextureFormat::R8Unorm), small(TargetId::SunGlowBlur), small(TargetId::SunGlowScratch)]
+        [TargetDesc::full(TargetId::SunGlowMask, wgpu::TextureFormat::Rgba8Unorm), small(TargetId::SunGlowBlur), small(TargetId::SunGlowScratch)]
     }
 
-    /// One draw of the instance `slot` over `color`, with what it reads.
-    fn stage(view: &View, id: StageId, slot: u32, color: &[TargetRef], reads: &[TargetRef], overrides: Option<&Arc<DrawOverrides>>) -> StageDesc {
-        let visible = VisibleSet::new(vec![(slot, 1.0)], Vec::new());
-        let draw = DrawStage {
-            select: Select { tags: DrawableTags::SCREEN, pass: PassFilter::All },
-            entry: SUN_GLOW,
-            order: DrawOrder::StateSorted,
-            overrides: overrides.cloned(),
-            ..DrawStage::default()
+    /// One step into `to`.
+    fn stage(&self, view: &View, step: Step, square: &Square, to: TargetRef) -> StageDesc {
+        let (id, reads) = match step {
+            Step::Mask => (StageId::SunGlowMask, None),
+            Step::Copy => (StageId::SunGlowCopy, Some(MASK)),
+            Step::Blur { from, .. } => (StageId::SunGlowBlur, Some([FIRST, SECOND][from])),
+            Step::Glow(_) => (StageId::SunGlow, Some(FIRST)),
         };
-        StageDesc {
-            targets: TargetSet { color: color.to_vec(), ..TargetSet::default() },
-            reads: reads.iter().map(|&target| (target, Read::Material)).collect(),
-            view: Some(Arc::new(StageView { view: *view, visible: Some(visible), viewport: None })),
-            ..StageDesc::draw(id, draw)
+        let targets = TargetSet { color: vec![to], depth: matches!(step, Step::Mask).then_some(TargetRef::Depth), ..TargetSet::default() };
+        let side = self.rules.side.pixels(view.size[1]);
+        let mut stage = match &self.programs {
+            Programs::Halo1(programs) => {
+                let quad = match step {
+                    Step::Mask => &programs.mask,
+                    Step::Copy => &programs.copy,
+                    Step::Blur { from, .. } => &programs.blurs[from],
+                    Step::Glow(_) => &programs.glow,
+                };
+                let mut stage = quad.draw(id, view, targets, reads.as_slice(), halo1_registers(step, square, side));
+                if let Step::Glow(glow) = step {
+                    // The game has it in the vertices' alpha, which
+                    // `sun_glow_draw.psh` hands on and the blend multiplies by.
+                    stage.blend_constant = Some([f64::from(glow_alpha(square.strength, glow)); 4]);
+                }
+                stage
+            }
+            Programs::Halo2(quad) => {
+                let entry = match step {
+                    Step::Mask => MASK_PASS,
+                    Step::Copy => COPY_PASS,
+                    Step::Blur { from, .. } => BLUR_PASSES[from],
+                    Step::Glow(_) => GLOW_PASS,
+                };
+                let mut stage = quad.stage(id, entry, view, targets, reads.as_slice());
+                if let StageKind::Draw(draw) = &mut stage.kind {
+                    let rows = OverrideValue::Rows(halo2_rows(step, square, side).into());
+                    draw.overrides = Some(Arc::new(DrawOverrides { values: vec![(None, SUN_ROWS, rows)], ..DrawOverrides::default() }));
+                }
+                stage
+            }
+        };
+        match step {
+            Step::Mask => {
+                stage.depth_read_only = true;
+                // The game clears the square's alpha alone, its picture being
+                // the target (`sun_glow_draw.psh`'s `clear_alpha`).
+                stage.clear = Some(ClearValues { color: Some([0.0; 4]), depth: None, stencil: None });
+            }
+            Step::Copy => stage.content = Content::Overwrite,
+            // Each is weighted by the alpha that its target holds since the
+            // copy, so it does not overwrite.
+            Step::Blur { .. } | Step::Glow(_) => {}
         }
+        stage
     }
 
-    /// `counted`: the count of the sun's flare is there to be read.
-    fn frame_stages(&self, view: &View, counted: bool, rows: [[f32; 4]; 8]) -> Vec<StageDesc> {
-        let slots = &self.slots;
-        let values = Arc::new(DrawOverrides {
-            values: vec![(None, SUN_ROWS, OverrideValue::Rows(Arc::from(rows)))],
-            ..DrawOverrides::default()
-        });
-        let (mask, reads) = if counted { (slots.counted_mask, &[COUNTS][..]) } else { (slots.mask, &[][..]) };
-        let mut mask = Self::stage(view, StageId::SunGlowMask, mask, &[MASK], reads, Some(&values));
-        mask.targets.depth = Some(TargetRef::Depth);
-        mask.depth_read_only = true;
-        mask.clear = Some(ClearValues { color: Some([0.0; 4]), depth: None, stencil: None });
-        let mut copy = Self::stage(view, StageId::SunGlowCopy, slots.copy, &[FIRST, SECOND], &[MASK], Some(&values));
-        copy.content = Content::Overwrite;
-        // Each blur is weighted by the alpha that its target holds since the
-        // copy, so it does not overwrite.
-        let [first, back, forth] = slots.blurs;
-        let blur = |slot, from, to| Self::stage(view, StageId::SunGlowBlur, slot, &[to], &[from], None);
-        let mut stages = vec![mask, copy, blur(first, FIRST, SECOND), blur(back, SECOND, FIRST), blur(forth, FIRST, SECOND), blur(back, SECOND, FIRST)];
-        stages.push(Self::stage(view, StageId::SunGlow, slots.glow, &[TargetRef::Ldr], &[FIRST], Some(&values)));
+    fn frame_stages(&self, view: &View, square: &Square) -> Vec<StageDesc> {
+        let mut stages = vec![self.stage(view, Step::Mask, square, MASK)];
+        stages.extend([FIRST, SECOND].map(|to| self.stage(view, Step::Copy, square, to)));
+        let after = self.rules.blur_weight;
+        for (from, weight) in [(0, 1.0), (1, after), (0, after), (1, after)] {
+            stages.push(self.stage(view, Step::Blur { from, weight }, square, [SECOND, FIRST][from]));
+        }
+        stages.extend((0..GLOWS).map(|glow| self.stage(view, Step::Glow(glow), square, TargetRef::Ldr)));
         stages
     }
 
     fn stages_of(&self, cx: &FrameContext<'_>) -> Vec<StageDesc> {
-        let Some((sun, flares)) = sun_of(cx.game) else {
+        let Some(sun) = sun_of(cx.game) else {
             return Vec::new();
         };
-        let halo2 = matches!(cx.game, GameView::Halo2(_));
         let view = &cx.input.view;
-        std::iter::once(sun)
-            .chain(&sun.others)
-            .flat_map(|sun| {
-                let count = if halo2 { None } else { count_of(sun, flares) };
-                self.frame_stages(view, count.is_some(), sun_rows(sun, view, halo2, count))
-            })
-            .collect()
+        std::iter::once(sun).chain(&sun.others).flat_map(|sun| self.frame_stages(view, &Square::of(sun, view))).collect()
     }
-}
 
-impl SunGlow {
     /// Every pass of the glow, whether or not the opening camera sees a sun:
-    /// turning toward it would otherwise wait for its pipelines. `counted`:
-    /// Halo CE's mask that reads the flare's count as well.
-    fn warm_stages_of(&self, cx: &FrameContext<'_>, counted: bool) -> Vec<StageDesc> {
-        let view = &cx.input.view;
-        let mut stages = self.frame_stages(view, false, [[0.0; 4]; 8]);
-        if counted {
-            stages.extend(self.frame_stages(view, true, [[0.0; 4]; 8]).into_iter().filter(|stage| stage.id == StageId::SunGlowMask));
-        }
-        stages
+    /// turning toward it would otherwise wait for its pipelines.
+    fn warm_stages_of(&self, cx: &FrameContext<'_>) -> Vec<StageDesc> {
+        self.frame_stages(&cx.input.view, &Square::default())
     }
 }
 
 impl LayerOutput for SunGlow {
     fn rebase(&mut self, at: SceneBase) {
-        let Slots { mask, counted_mask, copy, blurs, glow } = &mut self.slots;
-        for slot in [mask, counted_mask, copy, glow].into_iter().chain(blurs) {
-            *slot += at.instance;
+        match &mut self.programs {
+            Programs::Halo1(Halo1Programs { mask, copy, blurs, glow }) => {
+                for quad in [mask, copy, glow].into_iter().chain(blurs) {
+                    quad.rebase(at);
+                }
+            }
+            Programs::Halo2(quad) => quad.rebase(at),
         }
     }
 }
@@ -482,14 +509,14 @@ impl FrameFeature<Halo1Game> for SunGlow {
     }
 
     fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo1Game>) {
-        self.warm_stages_of(cx, true).into_iter().for_each(|stage| out.push(Halo1Slot::SunGlow, stage));
+        self.warm_stages_of(cx).into_iter().for_each(|stage| out.push(Halo1Slot::SunGlow, stage));
     }
 }
 
 impl FrameFeature<Halo2Game> for SunGlow {
-    fn view(&self, cx: &ViewContext<'_>, _state: &mut Halo2ViewState, out: &mut Halo2View) {
+    fn view(&self, cx: &ViewContext<'_>, state: &mut Halo2ViewState, out: &mut Halo2View) {
         let clear = if self.rules.sky_fog { 1.0 - out.fog.sky_alpha } else { 1.0 };
-        out.flares.sun = self.halo2(cx, out.sky, clear);
+        (out.flares.sun, out.flares.flares.watches) = self.halo2(cx, out.sky, clear, &out.flares.flares, &mut state.suns);
     }
 
     fn targets(&self, cx: &FrameContext<'_>, out: &mut Vec<TargetDesc>) {
@@ -504,144 +531,138 @@ impl FrameFeature<Halo2Game> for SunGlow {
     }
 
     fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo2Game>) {
-        self.warm_stages_of(cx, false).into_iter().for_each(|stage| out.push(Halo2Slot::SunGlow, stage));
+        self.warm_stages_of(cx).into_iter().for_each(|stage| out.push(Halo2Slot::SunGlow, stage));
     }
 }
 
-/// The sun of a view, and the flares it is one of.
-fn sun_of(game: &GameView) -> Option<(&SunGlowView, &FlaresView)> {
+fn sun_of(game: &GameView) -> Option<&SunGlowView> {
     match game {
-        GameView::Halo1(view) => Some((view.flares.sun.as_ref()?, &view.flares.flares)),
-        GameView::Halo2(view) => Some((view.flares.sun.as_ref()?, &view.flares.flares)),
+        GameView::Halo1(view) => view.flares.sun.as_ref(),
+        GameView::Halo2(view) => view.flares.sun.as_ref(),
         GameView::Halo3(_) | GameView::Reach(_) | GameView::Halo4(_) => None,
     }
 }
 
-/// The outer share's texel. The counter numbers patches in draw order even
-/// when a flare has no drawable reflections.
-fn count_of(sun: &SunGlowView, flares: &FlaresView) -> Option<[f32; 2]> {
-    let mut texel = 0;
-    for draw in &flares.draws {
-        if draw.key == sun.flare {
-            return draw.patches[0].is_some().then_some([texel as f32, 1.0]);
+// ---------------------------------------------------------------------------
+// Whether Halo 2's sun is seen
+
+/// What a view knows of the flares of Halo 2's suns: the answers of the frames
+/// before, and those still on their way.
+#[derive(Debug, Default)]
+pub(crate) struct SunAnswers(Vec<(PartKey, Arc<FlareAnswer>)>);
+
+impl SunAnswers {
+    fn of(&mut self, flare: PartKey) -> Arc<FlareAnswer> {
+        if let Some((_, answer)) = self.0.iter().find(|(key, _)| *key == flare) {
+            return Arc::clone(answer);
         }
-        texel += draw.patches.iter().flatten().count();
+        let answer = Arc::default();
+        self.0.push((flare, Arc::clone(&answer)));
+        answer
+    }
+
+    /// The answers as they are, for a picture of one frame. What its own
+    /// frames count does not come back to this view.
+    pub(crate) fn held(&self) -> Self {
+        Self(self.0.iter().map(|(key, answer)| (*key, Arc::new(answer.held()))).collect())
+    }
+}
+
+/// The first of `suns` that is seen, and what the frame asks about all of them.
+/// Halo 2 lists a sun where it draws its flare, past the test that leaves out a
+/// flare whose shown share is 0 (MCC Sapien `0xA98030`), so a hidden one has no
+/// glow. The share is the one that earlier frames counted (`0xAA2760`). A flare
+/// without a `patch` is not tested; one that was never counted passes as seen.
+fn first_seen(suns: impl IntoIterator<Item = PartKey>, patch: impl Fn(PartKey) -> Option<u32>, answers: &mut SunAnswers) -> (Option<PartKey>, Vec<FlareWatch>) {
+    let mut watches = Vec::new();
+    let mut first = None;
+    for sun in suns {
+        let seen = patch(sun).is_none_or(|patch| {
+            let answer = answers.of(sun);
+            let known = answer.seen();
+            watches.push(FlareWatch { patch, answer, known: known.is_some() });
+            known.unwrap_or(true)
+        });
+        if seen {
+            first = first.or(Some(sun));
+        }
+    }
+    // One that is asked about again starts anew, as the game's does.
+    answers.0.retain(|(_, answer)| watches.iter().any(|watch| Arc::ptr_eq(&watch.answer, answer)));
+    (first, watches)
+}
+
+/// The outer patch of `flare`. The counter numbers patches in draw order even
+/// when a flare has no drawable reflections.
+fn patch_of(flare: PartKey, flares: &FlaresView) -> Option<u32> {
+    let mut patch = 0;
+    for draw in &flares.draws {
+        if draw.key == flare {
+            return draw.patches[0].is_some().then_some(patch);
+        }
+        patch += draw.patches.iter().flatten().count() as u32;
     }
     None
 }
 
 // ---------------------------------------------------------------------------
-// Materials
+// One sun's numbers
 
 /// How many squares the glow is made of.
 const GLOWS: u32 = 16;
 
-/// `count` quads that the vertex stage lays out by the vertex's number.
-/// A zero count draws the full-screen triangle.
-fn quads_mesh(count: u32, material: MaterialId) -> MeshDesc {
-    let layout = placeholder_layout();
-    let (vertices, indices) = if count == 0 { (3, vec![0, 1, 2]) } else { (count * 4, quad_indices(0..count).collect()) };
-    let vertices = vec![0u8; vertices as usize * layout.stride as usize];
-    let part = MeshPart { kind: PartKind::Transparent, ..MeshPart::new(0, indices.len() as u32, material) };
-    MeshDesc::new(layout, vertices, indices, vec![part], Aabb::default())
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Step {
+    Mask,
+    /// The square's part of the mask into a small target.
+    Copy,
+    /// Out of the first (0) or the second (1) small target into the other.
+    Blur { from: usize, weight: f32 },
+    /// One of the sixteen squares.
+    Glow(u32),
 }
 
-/// The materials and their instances.
-fn place(sink: &mut SceneSink, rules: &SunGlowRules, game: GameId, glow: &MaterialTexture) -> Result<Slots, String> {
-    let shaders = &*SHADERS;
-    let target = |target| MaterialTexture::frame(target, SamplerState::LINEAR_CLAMP);
-    let sun = Arc::new(|draw: &DrawContext<'_>, slots: &mut DrawSlots<'_>| {
-        if let Some((_, _, OverrideValue::Rows(rows))) = draw.overrides.and_then(|overrides| overrides.values.first()) {
-            slots.set(0, UniformValue::Rows(rows));
+/// A sun's square as the shaders have it.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Square {
+    /// On the screen, 1 at the picture's edges and y up: left, bottom, right,
+    /// top.
+    sides: [f32; 4],
+    /// Half its width and height in the same measure.
+    half: [f32; 2],
+    /// Its part of the picture, 0 to 1 and down from the top: left, top, width,
+    /// height.
+    share: [f32; 4],
+    depth: f32,
+    strength: f32,
+}
+
+impl Square {
+    fn of(sun: &SunGlowView, view: &View) -> Self {
+        let [width, height] = picture_size(view);
+        let [left, top, across, down] = sun.rect;
+        Self {
+            sides: sun.sides,
+            half: [2.0 * sun.half[0] / width, 2.0 * sun.half[1] / height],
+            share: [left / width, top / height, across / width, down / height],
+            depth: sun.depth,
+            strength: sun.strength,
         }
-    });
-    let pass = |vertex: &Arc<ShaderStage>, fragment: &Arc<ShaderStage>, textures: &'static [TextureKind], state: PassState| {
-        ShaderPass::wgsl(Arc::clone(vertex), Some(Arc::clone(fragment)), textures).entry(SUN_GLOW).layout(placeholder_layout().id()).state(state)
-    };
-    let of_sun = |pass: ShaderPass| pass.draw_values(&[SUN_ROWS], sun.clone());
-
-    let mask = of_sun(pass(&shaders.mask_corners, &shaders.mask, &[TextureKind::D2], mask_state())).texture("glow", glow.clone()).build()?;
-    let counts = MaterialTexture::frame(COUNTS, SamplerState::point_clamp());
-    let counted_mask = of_sun(pass(&shaders.counted_corners, &shaders.mask, &[TextureKind::D2, TextureKind::D2], mask_state()))
-        .texture("glow", glow.clone())
-        .texture("counts", counts)
-        .build()?;
-    // Halo 2's mask holds the weight too, hidden where the sun is; Halo CE
-    // reads the bitmap a second time.
-    let from_mask = f32::from(u8::from(game == GameId::Halo2));
-    let copy = of_sun(pass(&shaders.copy_corners, &shaders.copy, &[TextureKind::D2, TextureKind::D2], over_state()))
-        .texture("glow", glow.clone())
-        .texture("mask", target(MASK))
-        .value("weight", UniformValue::Vec4([rules.weight, from_mask, 0.0, 0.0]))
-        .build()?;
-    let blur = |source, weight: f32| {
-        pass(&shaders.blur_corners, &shaders.blur, &[TextureKind::D2], blur_state())
-            .texture("source", target(source))
-            .value("weight", UniformValue::Vec4([weight, 0.0, 0.0, 0.0]))
-            .build()
-    };
-    let blurs = [blur(FIRST, 1.0)?, blur(SECOND, rules.blur_weight)?, blur(FIRST, rules.blur_weight)?];
-    let glows = of_sun(pass(&shaders.glow_corners, &shaders.glow, &[TextureKind::D2], glow_state())).texture("source", target(FIRST)).build()?;
-
-    let mut slot = |passes: Arc<ShaderPass>, quads: u32| {
-        let passes: Arc<dyn MaterialPasses> = passes;
-        let material = sink.material(MaterialEntry { passes, origin: None, wants_scope_camera: false });
-        let mesh = sink.mesh(quads_mesh(quads, material));
-        sink.instance(Instance {
-            mesh,
-            transform: IDENTITY_TRANSFORM,
-            lighting: InstanceLighting::None,
-            cubemap: None,
-            fade: FadeRange::default(),
-            cluster: None,
-            // A rig bit too: only the stages that name it draw it.
-            tags: DrawableTags::SCREEN.union(DrawableTags::FLARE),
-            pick: PickId::NONE,
-            object: None,
-            parts: PartChoice::All,
-            layer: Layer::Flares,
-        })
-    };
-    Ok(Slots {
-        mask: slot(mask, 1),
-        counted_mask: slot(counted_mask, 1),
-        copy: slot(copy, 0),
-        blurs: blurs.map(|blur| slot(blur, 0)),
-        glow: slot(glows, GLOWS),
-    })
-}
-
-/// The rows of the shaders' `Sun`: 128 bytes, made once per sun.
-fn sun_rows(sun: &SunGlowView, view: &View, halo2: bool, count: Option<[f32; 2]>) -> [[f32; 4]; 8] {
-    let mut rows = [[0.0; 4]; 8];
-    let [width, height] = picture_size(view);
-    let [left, top, across, down] = sun.rect;
-    let count = count.unwrap_or([-1.0, 1.0]);
-    // Halo 2 lays the bitmap on the mask with its top edge below.
-    let head_down = f32::from(u8::from(halo2));
-    rows[0] = sun.sides;
-    rows[1] = [left / width, top / height, across / width, down / height];
-    rows[2] = [2.0 * sun.half[0] / width, 2.0 * sun.half[1] / height, sun.depth, 0.0];
-    rows[3] = [count[0], count[1], head_down, 0.0];
-    for (at, value) in rows[4..].iter_mut().flatten().enumerate() {
-        *value = glow_alpha(sun.strength, at as u32);
     }
-    rows
+
+    /// The sides of square `glow` of the sixteen: `(80 glow / 16 - 4) / 32` of
+    /// its half size farther out on each side.
+    fn grown(&self, glow: u32) -> [f32; 4] {
+        let grow = (glow as f32 * 5.0 - 4.0) * 0.03125;
+        let [left, bottom, right, top] = self.sides;
+        let [across, up] = self.half.map(|half| half * grow);
+        [left - across, bottom - up, right + across, top + up]
+    }
 }
 
 /// The alpha of square `glow` of the sixteen, a byte with the fraction dropped.
 fn glow_alpha(strength: f32, glow: u32) -> f32 {
     ((strength / (glow as f32 + 1.0)).clamp(0.0, 1.0) * 255.0).trunc() / 255.0
-}
-
-/// Written over what is there, whatever its depth.
-fn over_state() -> PassState {
-    PassState { depth_write: false, depth_compare: CompareKey::new(wgpu::CompareFunction::Always), cull: CullKey::NONE, ..PassState::opaque() }
-}
-
-/// Where nothing nearer than the sun was drawn.
-fn mask_state() -> PassState {
-    PassState { depth_compare: CompareKey::new(wgpu::CompareFunction::GreaterEqual), ..over_state() }
 }
 
 /// Into color alone; alpha keeps what the target has.
@@ -655,206 +676,167 @@ fn blur_state() -> PassState {
     blended(wgpu::BlendFactor::DstAlpha, wgpu::BlendFactor::Zero)
 }
 
-fn glow_state() -> PassState {
-    blended(wgpu::BlendFactor::SrcAlpha, wgpu::BlendFactor::One)
+/// `channels` where nothing nearer than the sun was drawn.
+fn mask_state(channels: wgpu::ColorWrites) -> PassState {
+    PassState { depth_compare: CompareKey::new(wgpu::CompareFunction::GreaterEqual), write_mask: [channels.bits() as u8; 4], ..over_state() }
+}
+
+/// What the blurs read: the four diagonal half texels, black outside.
+fn blurred(source: usize) -> MaterialTexture {
+    let border = SamplerState { address: [wgpu::AddressMode::ClampToBorder; 3], border: Some([0.0; 4]), ..SamplerState::LINEAR_CLAMP };
+    MaterialTexture::frame([FIRST, SECOND][source], border)
 }
 
 // ---------------------------------------------------------------------------
-// Shaders
+// Halo CE's programs
 
-struct Shaders {
-    mask_corners: Arc<ShaderStage>,
-    counted_corners: Arc<ShaderStage>,
-    mask: Arc<ShaderStage>,
-    copy_corners: Arc<ShaderStage>,
-    copy: Arc<ShaderStage>,
-    blur_corners: Arc<ShaderStage>,
-    blur: Arc<ShaderStage>,
-    glow_corners: Arc<ShaderStage>,
-    glow: Arc<ShaderStage>,
+const DRAW_FILE: &str = "shaders\\fx\\sun_glow_draw.psh";
+const CONVOLVE_FILE: &str = "shaders\\fx\\sun_glow_convolve.psh";
+const BLUR_TAPS: [&str; 4] = ["s0", "s1", "s2", "s3"];
+
+/// `None`: the kit lacks a shader, and the user was told.
+fn halo1_programs(cx: &LoadCx<'_>, sink: &mut SceneSink, glow: &MaterialTexture) -> Result<Option<Programs>, LoadError> {
+    let Some(mask) = kit_pass(cx, "lens_flare.vsh", DRAW_FILE, "main_T0_P2")? else { return Ok(None) };
+    let Some(copy) = kit_pass(cx, "convolution.vsh", CONVOLVE_FILE, "main_T0_P0")? else { return Ok(None) };
+    let Some(first) = kit_pass(cx, "convolution.vsh", CONVOLVE_FILE, "main_T0_P1")? else { return Ok(None) };
+    let Some(second) = kit_pass(cx, "convolution.vsh", CONVOLVE_FILE, "main_T0_P1")? else { return Ok(None) };
+    let Some(squares) = kit_pass(cx, "lens_flare.vsh", DRAW_FILE, "main_T0_P0")? else { return Ok(None) };
+
+    let mask = mask.entry(MASK_PASS).state(mask_state(wgpu::ColorWrites::ALPHA)).texture("s0", glow.clone());
+    let copy = copy.entry(COPY_PASS).texture("s0", MaterialTexture::frame(MASK, SamplerState::LINEAR_CLAMP)).texture("s1", glow.clone());
+    let blur = |pass: ShaderPass, source: usize| {
+        let pass = pass.entry(BLUR_PASSES[source]).state(blur_state());
+        BLUR_TAPS.into_iter().fold(pass, |pass, name| pass.texture(name, blurred(source)))
+    };
+    let squares = squares
+        .entry(GLOW_PASS)
+        .state(blended(wgpu::BlendFactor::Constant, wgpu::BlendFactor::One))
+        .texture("s0", MaterialTexture::frame(FIRST, SamplerState::LINEAR_CLAMP));
+    let made = [mask, copy, blur(first, 0), blur(second, 1), squares].map(|pass| built(cx, pass));
+    let [Some(mask), Some(copy), Some(first), Some(second), Some(squares)] = made else { return Ok(None) };
+
+    Ok(Some(Programs::Halo1(Halo1Programs {
+        mask: placed(sink, MASK_PASS, Layer::Flares, mask, false),
+        copy: placed(sink, COPY_PASS, Layer::Flares, copy, false),
+        blurs: [placed(sink, BLUR_PASSES[0], Layer::Flares, first, false), placed(sink, BLUR_PASSES[1], Layer::Flares, second, false)],
+        glow: placed(sink, GLOW_PASS, Layer::Flares, squares, true),
+    })))
 }
 
-static SHADERS: LazyLock<Shaders> = LazyLock::new(|| {
-    let [mask, copy, blur, glow] = texts().map(Arc::<str>::from);
-    let stage = |label, text: &Arc<str>, entry| ShaderStage::wgsl(label, Arc::clone(text), entry);
-    Shaders {
-        mask_corners: stage("sun glow mask", &mask, "vs_mask"),
-        counted_corners: stage("sun glow mask, counted", &mask, "vs_counted_mask"),
-        mask: stage("sun glow mask", &mask, "fs_mask"),
-        copy_corners: stage("sun glow copy", &copy, "vs_screen"),
-        copy: stage("sun glow copy", &copy, "fs_copy"),
-        blur_corners: stage("sun glow blur", &blur, "vs_screen"),
-        blur: stage("sun glow blur", &blur, "fs_blur"),
-        glow_corners: stage("sun glow", &glow, "vs_glow"),
-        glow: stage("sun glow", &glow, "fs_glow"),
+fn halo1_registers(step: Step, square: &Square, side: u32) -> DrawOverrides {
+    match step {
+        Step::Mask => registers(&screen_rows(square.sides, square.depth), &[]),
+        Step::Copy => {
+            let [left, top, across, down] = square.share;
+            let mask = Tap { scale: [across, down], offset: [left, top] }.rows_up();
+            registers(&convolution_rows([mask, Tap::WHOLE, Tap::WHOLE, Tap::WHOLE].map(Tap::rows)), &[])
+        }
+        Step::Blur { weight, .. } => registers(&convolution_rows(blur_taps(side)), &[[0.0, 0.0, 0.0, weight]]),
+        Step::Glow(glow) => registers(&screen_rows(square.grown(glow), square.depth), &[]),
     }
-});
-
-/// The four modules: mask, copy, blur, glow.
-fn texts() -> [String; 4] {
-    [
-        format!("{TO_CLIP_WGSL}{SUN_WGSL}{MASK_WGSL}"),
-        format!("{TO_CLIP_WGSL}{SCREEN_TRIANGLE_WGSL}{SUN_WGSL}{COPY_WGSL}"),
-        format!("{SCREEN_TRIANGLE_WGSL}{BLUR_WGSL}"),
-        format!("{TO_CLIP_WGSL}{SUN_WGSL}{GLOW_WGSL}"),
-    ]
 }
 
-/// `Sun` is [`sun_rows`]: offsets 0, 16, 32, 48 and 64, 128 bytes.
-const SUN_WGSL: &str = r"
-struct Sun {
-    // The square on the screen, y up: left, bottom, right, top.
-    square: vec4<f32>,
-    // The same as a share of the picture: left, top, width, height.
-    share: vec4<f32>,
-    // Half its size on the screen, and its depth.
-    reach: vec4<f32>,
-    // Where the count of its flare stands, what it is when nothing hides the
-    // flare, and 1 where the bitmap lies head down.
-    count: vec4<f32>,
-    // Of the sixteen squares.
-    alphas: array<vec4<f32>, 4>,
-};
-@group(3) @binding(3) var<uniform> sun: Sun;
+// ---------------------------------------------------------------------------
+// Halo 2's programs
 
-struct SquareOut {
-    @builtin(position) position: vec4<f32>,
-    // Down from the square's top.
-    @location(0) uv: vec2<f32>,
-    @location(1) alpha: f32,
+/// The name of a stage's [`halo2_rows`].
+const SUN_ROWS: &str = "sun";
+
+/// The square's corners as the game writes them, rows 0 and 1 of
+/// [`halo2_rows`]. The mask has the bitmap head down (`0x952F70`) and all else
+/// is read from targets of ours, whose rows run from the bottom of the picture
+/// up, so every coordinate is the corner's own.
+const SQUARE_FEED: BlobFeed<'static> = BlobFeed {
+    attributes: &[("POSITION0", 0)],
+    rows: 2,
+    buffer: false,
+    functions: "",
+    code: "",
+    inputs: &[
+        ("POSITION0", "vec4(mix(feed_rows[0].xy, feed_rows[0].zw, mesh_POSITION0.xy), feed_rows[1].x, 1.0)"),
+        ("TEXCOORD0", "vec4(mesh_POSITION0.xy, 0.0, 1.0)"),
+        ("COLOR0", "vec4(1.0, 1.0, 1.0, feed_rows[1].y)"),
+    ],
+    registers: &[],
 };
 
-// Corner 0 left bottom, 1 right bottom, 2 left top, 3 right top, `grow` halves
-// farther out on each side.
-fn square_corner(index: u32, grow: f32) -> SquareOut {
-    let at = vec2<f32>(f32(index & 1u), f32((index >> 1u) & 1u));
-    let low = sun.square.xy - sun.reach.xy * grow;
-    let high = sun.square.zw + sun.reach.xy * grow;
-    var out: SquareOut;
-    out.position = to_clip(vec4<f32>(mix(low, high, at), sun.reach.z, 1.0));
-    out.uv = vec2<f32>(at.x, 1.0 - at.y);
-    out.alpha = 1.0;
-    return out;
-}
-
-fn bitmap_uv(uv: vec2<f32>) -> vec2<f32> {
-    return vec2<f32>(uv.x, mix(uv.y, 1.0 - uv.y, sun.count.z));
-}
-";
-
-const MASK_WGSL: &str = r"
-@group(1) @binding(0) var glow: texture_2d<f32>;
-@group(1) @binding(1) var glow_sampler: sampler;
-@group(1) @binding(2) var counts: texture_2d<f32>;
-
-@vertex
-fn vs_mask(@builtin(vertex_index) index: u32) -> SquareOut {
-    return square_corner(index, 0.0);
-}
-
-// No glow for a flare that is hidden wholly.
-@vertex
-fn vs_counted_mask(@builtin(vertex_index) index: u32) -> SquareOut {
-    var out = square_corner(index, 0.0);
-    let size = textureDimensions(counts);
-    let at = u32(max(sun.count.x, 0.0));
-    if (textureLoad(counts, vec2<u32>(at % size.x, at / size.x), 0).x <= 0.0) {
-        out.position = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+/// Row 0 the square's sides or, for the copy, its part of the mask (left, `v` of
+/// its bottom, width, height), row 1 depth and vertex alpha, then the eight rows
+/// from c18 on that `convolution` reads.
+fn halo2_rows(step: Step, square: &Square, side: u32) -> [[f32; 4]; 10] {
+    const WHOLE: [f32; 4] = [-1.0, -1.0, 1.0, 1.0];
+    let [left, top, across, down] = square.share;
+    let (place, depth, alpha) = match step {
+        Step::Mask => (square.sides, square.depth, 1.0),
+        Step::Copy => ([left, 1.0 - top - down, across, down], 0.0, 1.0),
+        Step::Blur { weight, .. } => (WHOLE, 0.0, weight),
+        Step::Glow(glow) => (square.grown(glow), square.depth, glow_alpha(square.strength, glow)),
+    };
+    let mut rows = [[0.0; 4]; 10];
+    rows[0] = place;
+    rows[1] = [depth, alpha, 0.0, 0.0];
+    let half = 0.5 / side.max(1) as f32;
+    for (rows, [across, up]) in rows[2..].as_chunks_mut::<2>().0.iter_mut().zip([[-half, -half], [half, half], [-half, half], [half, -half]]) {
+        *rows = [[1.0, 0.0, 0.0, across], [0.0, 1.0, 0.0, up]];
     }
-    return out;
+    rows
 }
 
-@fragment
-fn fs_mask(i: SquareOut) -> @location(0) vec4<f32> {
-    let seen = textureSample(glow, glow_sampler, bitmap_uv(i.uv)).a;
-    return vec4<f32>(min(seen * 4.0, 1.0));
+fn rows_of<'a>(draw: &DrawContext<'a>) -> &'a [[f32; 4]] {
+    match draw.overrides.and_then(|overrides| overrides.values.first()) {
+        Some((_, _, OverrideValue::Rows(rows))) => rows,
+        _ => &[],
+    }
 }
-";
 
-const COPY_WGSL: &str = r"
-@group(1) @binding(0) var glow: texture_2d<f32>;
-@group(1) @binding(1) var glow_sampler: sampler;
-@group(1) @binding(2) var mask: texture_2d<f32>;
-@group(1) @binding(3) var mask_sampler: sampler;
-
-struct Copied {
-    // The weight's factor, and 1 where the mask hides it too.
-    weight: vec4<f32>,
-};
-@group(3) @binding(1) var<uniform> copied: Copied;
-
-struct Targets {
-    @location(0) first: vec4<f32>,
-    @location(1) second: vec4<f32>,
-};
-
-// The small targets hold the square's top row first; the mask, like all
-// targets of the picture, its bottom row.
-@fragment
-fn fs_copy(i: ScreenOut) -> Targets {
-    let at = sun.share.xy + i.uv * sun.share.zw;
-    let seen = textureSample(mask, mask_sampler, vec2<f32>(at.x, 1.0 - at.y)).r;
-    let whole = textureSample(glow, glow_sampler, bitmap_uv(i.uv)).a;
-    // The mask is full from a quarter of the bitmap's alpha on; below that it
-    // is four times the alpha itself.
-    let hidden = seen * max(whole, 0.25);
-    let weight = copied.weight.x * mix(whole, hidden, copied.weight.y);
-    let both = vec4<f32>(vec3<f32>(seen), clamp(weight, 0.0, 1.0));
-    return Targets(both, both);
-}
-";
-
-/// The games sample at the four diagonal half texels, each the mean of the four
-/// texels around it, and add up halves of the four. Texel by texel that is 1, 2,
-/// 1 across and down, over 8.
-const BLUR_WGSL: &str = r"
-@group(1) @binding(0) var source: texture_2d<f32>;
-
-struct Blurred {
-    weight: vec4<f32>,
-};
-@group(3) @binding(1) var<uniform> blurred: Blurred;
-
-@fragment
-fn fs_blur(i: ScreenOut) -> @location(0) vec4<f32> {
-    let size = vec2<i32>(textureDimensions(source));
-    let middle = vec2<i32>(floor(i.position.xy));
-    var sum = vec3<f32>(0.0);
-    for (var y = -1; y <= 1; y++) {
-        for (var x = -1; x <= 1; x++) {
-            let at = middle + vec2<i32>(x, y);
-            // Black outside.
-            if (at.x < 0 || at.y < 0 || at.x >= size.x || at.y >= size.y) {
-                continue;
-            }
-            sum += textureLoad(source, at, 0).rgb * f32((2 - abs(x)) * (2 - abs(y)));
+/// `None`: the kit lacks a shader, and the user was told.
+fn halo2_programs(cx: &LoadCx<'_>, sink: &mut SceneSink, glow: &MaterialTexture) -> Option<Programs> {
+    let library = H2BlobMaterial::library(cx)?;
+    match halo2_passes(&library, &*TagShaderFiles::new(cx.tags), glow) {
+        Ok(passes) => Some(Programs::Halo2(BlobQuad::new(sink, Layer::Flares, passes))),
+        Err(why) => {
+            cx.note(format!("the sun has no glow: {why}"));
+            None
         }
     }
-    return vec4<f32>(clamp(sum * 0.125 * blurred.weight.x, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
-}
-";
-
-const GLOW_WGSL: &str = r"
-@group(1) @binding(0) var source: texture_2d<f32>;
-@group(1) @binding(1) var source_sampler: sampler;
-
-// Square n is larger by (80 n / 16 - 4) / 32 of its half size on each side.
-@vertex
-fn vs_glow(@builtin(vertex_index) index: u32) -> SquareOut {
-    let n = index / 4u;
-    var out = square_corner(index, (f32(n) * 5.0 - 4.0) * 0.03125);
-    out.alpha = sun.alphas[n / 4u][n % 4u];
-    return out;
 }
 
-// The bright middle is white, the rest yellow.
-@fragment
-fn fs_glow(i: SquareOut) -> @location(0) vec4<f32> {
-    let t = textureSample(source, source_sampler, i.uv).rgb;
-    let white = clamp(2.0 * t.b - 1.0, 0.0, 1.0);
-    return vec4<f32>(t * mix(vec3<f32>(0.6901961, 0.6901961, 0.5019608), vec3<f32>(1.0), white), i.alpha);
+fn halo2_passes(library: &Library, sources: &dyn ShaderSources, glow: &MaterialTexture) -> Result<Vec<Arc<dyn MaterialPasses>>, String> {
+    let square = kit_vertex(sources, "lens_flare", &SQUARE_FEED)?;
+    let convolution = kit_vertex(sources, "convolution", &SQUARE_FEED)?;
+    let screen = screen_vertex(sources, 1)?;
+    let placed: BlobValues = Arc::new(|draw: &DrawContext<'_>, out: &mut BlobRows<'_>| {
+        if let Some((feed, taps)) = rows_of(draw).split_at_checked(2) {
+            out.vertex(0, feed);
+            out.register(18, taps);
+        }
+    });
+    let copied: BlobValues = Arc::new(|draw: &DrawContext<'_>, out: &mut BlobRows<'_>| {
+        let Some(&[left, bottom, across, up]) = rows_of(draw).first() else { return };
+        let mut vertex = ScreenVertex::default();
+        vertex.coords[0] = ScreenCoord { a: [across, 0.0, 0.0], b: [0.0, up, 0.0], k: [left, bottom, 0.0] };
+        out.screen(&vertex);
+    });
+    let layout = screen_quad_layout().id();
+    let pass = |entry, role, vertex: BlobVertex<'_>, state, texture: MaterialTexture, values: &BlobValues| -> Result<Arc<dyn MaterialPasses>, String> {
+        let recipe = BlobRecipe { entry, vertex, state, blend_constant: None, texture: &|_| texture.clone(), constants: &[], values: Arc::clone(values) };
+        let made: Arc<dyn MaterialPasses> = H2BlobMaterial::new(library, role, recipe)?;
+        Ok(made)
+    };
+    let target = |target| MaterialTexture::frame(target, SamplerState::LINEAR_CLAMP);
+    let on_square = || BlobVertex::Kit { shader: &square, layout };
+    let mut passes = vec![
+        pass(MASK_PASS, Role::LensFlareSunTexture, on_square(), mask_state(wgpu::ColorWrites::ALL), glow.clone(), &placed)?,
+        pass(COPY_PASS, Role::ScreenCopy, BlobVertex::Screen(&screen), over_state(), target(MASK), &copied)?,
+    ];
+    for (source, entry) in BLUR_PASSES.into_iter().enumerate() {
+        let vertex = BlobVertex::Kit { shader: &convolution, layout };
+        passes.push(pass(entry, Role::LensFlareSunshine, vertex, blur_state(), blurred(source), &placed)?);
+    }
+    let added = blended(wgpu::BlendFactor::SrcAlpha, wgpu::BlendFactor::One);
+    passes.push(pass(GLOW_PASS, Role::LensFlareTinted, on_square(), added, target(FIRST), &placed)?);
+    Ok(passes)
 }
-";
 
 #[cfg(test)]
 mod tests {
@@ -862,7 +844,7 @@ mod tests {
     use blam_sim::effects::lens_flares::{FlareRules, OcclusionSize};
     use blam_sim::render::render_view::{look_along, reversed_projection};
 
-    const KEY: PartKey = PartKey { run: u32::MAX, slot: 0 };
+    use crate::render::screen_postprocess_halo1::assert_kit_pass;
 
     fn view(rules: &CameraRules) -> View {
         let forward = [1.0, 0.0, 0.0];
@@ -903,8 +885,8 @@ mod tests {
     #[test]
     fn a_sun_ahead_is_in_the_middle_at_full_strength() {
         let ahead = [1.0, 0.0, 0.0];
-        let halo1 = halo1_sun(&sun(), &sky_flare(ahead), &view(&CameraRules::HALO1), KEY).expect("in view");
-        let halo2 = halo2_sun(ahead, 1.0, &view(&CameraRules::HALO2), KEY).expect("in view");
+        let halo1 = halo1_sun(&sun(), &sky_flare(ahead), &view(&CameraRules::HALO1)).expect("in view");
+        let halo2 = halo2_sun(ahead, 1.0, &view(&CameraRules::HALO2)).expect("in view");
         for sun in [&halo1, &halo2] {
             let [left, top, width, height] = sun.rect;
             assert!((left + width * 0.5 - 320.0).abs() <= 1.0 && (top + height * 0.5 - 240.0).abs() <= 1.0, "{sun:?}");
@@ -913,9 +895,9 @@ mod tests {
         }
         // The far plane; Halo CE's sun stands before it.
         assert!(halo2.depth < 1e-6 && halo1.depth > 0.0);
-        assert_eq!(halo1_sun(&sun(), &sky_flare([-1.0, 0.0, 0.0]), &view(&CameraRules::HALO1), KEY), None);
-        assert_eq!(halo2_sun([-1.0, 0.0, 0.0], 1.0, &view(&CameraRules::HALO2), KEY), None);
-        assert_eq!(halo2_sun(ahead, 0.0, &view(&CameraRules::HALO2), KEY), None);
+        assert_eq!(halo1_sun(&sun(), &sky_flare([-1.0, 0.0, 0.0]), &view(&CameraRules::HALO1)), None);
+        assert_eq!(halo2_sun([-1.0, 0.0, 0.0], 1.0, &view(&CameraRules::HALO2)), None);
+        assert_eq!(halo2_sun(ahead, 0.0, &view(&CameraRules::HALO2)), None);
     }
 
     /// The fade goes by the angle; fog takes its share in Halo 2.
@@ -923,10 +905,10 @@ mod tests {
     fn the_glow_fades_off_the_middle_and_in_fog() {
         let strengths = |of: &dyn Fn([f32; 3]) -> Option<SunGlowView>| [0.0, 10.0, 20.0].map(|angle| of(toward(angle)).map_or(0.0, |sun| sun.strength));
         let (first, second) = (view(&CameraRules::HALO1), view(&CameraRules::HALO2));
-        for [ahead, near, far] in [strengths(&|to| halo1_sun(&sun(), &sky_flare(to), &first, KEY)), strengths(&|to| halo2_sun(to, 1.0, &second, KEY))] {
+        for [ahead, near, far] in [strengths(&|to| halo1_sun(&sun(), &sky_flare(to), &first)), strengths(&|to| halo2_sun(to, 1.0, &second))] {
             assert!(ahead > near && near > far && far > 0.0, "{ahead} {near} {far}");
         }
-        let foggy = halo2_sun(toward(0.0), 0.25, &second, KEY).expect("in view");
+        let foggy = halo2_sun(toward(0.0), 0.25, &second).expect("in view");
         assert!((foggy.strength - 0.25).abs() < 1e-5);
     }
 
@@ -947,7 +929,7 @@ mod tests {
             forward,
             ..View::default()
         };
-        let strength = |degrees: f32| halo2_sun(toward(degrees), 1.0, &reference, KEY).map_or(0.0, |sun| sun.strength);
+        let strength = |degrees: f32| halo2_sun(toward(degrees), 1.0, &reference).map_or(0.0, |sun| sun.strength);
         let gone = 45.0_f32.to_radians().cos();
         let expected = (20.0_f32.to_radians().cos() - gone) / (1.0 - gone);
         assert!((strength(20.0) - expected).abs() < 1e-4, "{} {expected}", strength(20.0));
@@ -967,31 +949,46 @@ mod tests {
         assert_eq!([480, 1080].map(|height| SunGlowRules::HALO2.side.pixels(height)), [64, 144]);
     }
 
-    /// The texts only meet a compiler when a stage is made; the block has the
-    /// size of its rows.
+    /// The names that the passes set, in the kit's own files.
     #[test]
-    fn the_shaders_are_valid() {
-        for text in texts() {
-            let module = naga::front::wgsl::parse_str(&text).unwrap_or_else(|error| panic!("{}", error.emit_to_string(&text)));
-            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
-                .validate(&module)
-                .unwrap_or_else(|error| panic!("{error:?}"));
-            for (_, ty) in module.types.iter().filter(|(_, ty)| ty.name.as_deref() == Some("Sun")) {
-                assert!(matches!(&ty.inner, naga::TypeInner::Struct { span: 128, .. }));
-            }
-        }
+    fn halo_ces_shaders_have_what_the_passes_set() {
+        assert_kit_pass("lens_flare.vsh", DRAW_FILE, "main_T0_P2", 0, &["s0"]);
+        assert_kit_pass("lens_flare.vsh", DRAW_FILE, "main_T0_P0", 0, &["s0"]);
+        assert_kit_pass("convolution.vsh", CONVOLVE_FILE, "main_T0_P0", 0, &["s0", "s1"]);
+        assert_kit_pass("convolution.vsh", CONVOLVE_FILE, "main_T0_P1", 1, &BLUR_TAPS);
     }
 
-    fn feature() -> SunGlow {
-        SunGlow {
-            rules: &SunGlowRules::HALO2,
-            suns: Suns::Halo2(Vec::new()),
-            slots: Slots { mask: 0, counted_mask: 1, copy: 2, blurs: [3, 4, 5], glow: 6 },
-        }
+    /// The five passes of Halo 2 are made from the kit's tags and executable.
+    #[test]
+    fn halo_2s_shaders_make_the_passes() {
+        let Some(kit) = blam_sim::tag_files::test_kits::kit(GameId::Halo2) else { return };
+        let tags = kit.tags();
+        let Some(folder) = tags.kit().kit_folder().filter(|folder| folder.join("halo2_tag_test.exe").is_file()) else { return };
+        let library = blam_shade::dxbc::scan::cached(folder);
+        let made = halo2_passes(&library, &*TagShaderFiles::new(&tags), &blurred(0)).unwrap_or_else(|why| panic!("{why}"));
+        assert_eq!(made.len(), 5);
     }
 
-    fn slot_of(stage: &StageDesc) -> u32 {
-        stage.view.as_ref().and_then(|own| own.visible.as_ref()).expect("a stage of its own instance").instances[0].0
+    fn feature(game: GameId) -> SunGlow {
+        let quad = |slot, entry| ScreenQuad::placed(slot, entry);
+        if game == GameId::Halo2 {
+            let quad = BlobQuad::new(&mut SceneSink::default(), Layer::Flares, Vec::new());
+            return SunGlow { rules: &SunGlowRules::HALO2, suns: Suns::Halo2(Vec::new()), programs: Programs::Halo2(quad) };
+        }
+        let programs = Programs::Halo1(Halo1Programs {
+            mask: quad(0, MASK_PASS),
+            copy: quad(1, COPY_PASS),
+            blurs: [quad(2, BLUR_PASSES[0]), quad(3, BLUR_PASSES[1])],
+            glow: quad(4, GLOW_PASS),
+        });
+        SunGlow { rules: &SunGlowRules::HALO1, suns: Suns::Halo2(Vec::new()), programs }
+    }
+
+    fn entry_of(stage: &StageDesc) -> EntryName {
+        match &stage.kind {
+            StageKind::Draw(draw) => draw.entry,
+            _ => panic!("{:?} draws no quad", stage.id),
+        }
     }
 
     fn reads_of(stage: &StageDesc) -> Vec<TargetRef> {
@@ -1001,30 +998,81 @@ mod tests {
     /// Both games (Halo CE `0x850360`, Halo 2 `0x92E7C0`): the mask starts
     /// cleared and tests the picture's depth; the copy fills both small
     /// targets; the blur goes from the first to the second and back twice,
-    /// so the glow reads the first.
+    /// so the glow reads the first. Nothing else touches the mask.
     #[test]
     fn the_mask_starts_cleared_and_the_blur_ping_pongs() {
         let view = view(&CameraRules::HALO2);
-        for counted in [false, true] {
-            let stages = feature().frame_stages(&view, counted, [[0.0; 4]; 8]);
-            let ids: Vec<StageId> = stages.iter().map(|stage| stage.id).collect();
-            assert_eq!(
-                ids,
-                [StageId::SunGlowMask, StageId::SunGlowCopy, StageId::SunGlowBlur, StageId::SunGlowBlur, StageId::SunGlowBlur, StageId::SunGlowBlur, StageId::SunGlow]
-            );
-            let mask = &stages[0];
+        for game in [GameId::HaloCe, GameId::Halo2] {
+            let mut stages = feature(game).frame_stages(&view, &Square::default());
+            let mask = stages.remove(0);
+            assert_eq!((mask.id, entry_of(&mask)), (StageId::SunGlowMask, MASK_PASS));
             assert_eq!(mask.clear.and_then(|clear| clear.color), Some([0.0; 4]), "the mask starts cleared");
             assert_eq!((mask.targets.color.as_slice(), mask.targets.depth, mask.depth_read_only), (&[MASK][..], Some(TargetRef::Depth), true));
-            assert_eq!(slot_of(mask), if counted { 1 } else { 0 });
-            assert_eq!(reads_of(mask), if counted { vec![COUNTS] } else { Vec::new() }, "only a counted mask reads the flare's count");
-            assert_eq!((stages[1].targets.color.as_slice(), reads_of(&stages[1])), (&[FIRST, SECOND][..], vec![MASK]));
+            let ids: Vec<StageId> = stages.iter().map(|stage| stage.id).collect();
+            assert_eq!(ids[..6], [[StageId::SunGlowCopy; 2].as_slice(), &[StageId::SunGlowBlur; 4]].concat());
+            assert_eq!(ids[6..], [StageId::SunGlow; 16]);
+            assert_eq!(stages[..2].iter().map(|stage| (stage.targets.color[0], reads_of(stage))).collect::<Vec<_>>(), [(FIRST, vec![MASK]), (SECOND, vec![MASK])]);
             let blurs = &stages[2..6];
             assert_eq!(blurs.iter().map(|stage| stage.targets.color[0]).collect::<Vec<_>>(), [SECOND, FIRST, SECOND, FIRST]);
             assert_eq!(blurs.iter().map(reads_of).collect::<Vec<_>>(), [vec![FIRST], vec![SECOND], vec![FIRST], vec![SECOND]]);
-            assert_eq!(blurs.iter().map(slot_of).collect::<Vec<_>>(), [3, 4, 5, 4]);
-            let glow = &stages[6];
-            assert_eq!((glow.targets.color.as_slice(), reads_of(glow), slot_of(glow)), (&[TargetRef::Ldr][..], vec![FIRST], 6));
+            assert_eq!(blurs.iter().map(entry_of).collect::<Vec<_>>(), [BLUR_PASSES[0], BLUR_PASSES[1], BLUR_PASSES[0], BLUR_PASSES[1]]);
+            assert!(stages[6..].iter().all(|stage| stage.targets.color == [TargetRef::Ldr] && reads_of(stage) == [FIRST] && entry_of(stage) == GLOW_PASS));
         }
+    }
+
+    /// Halo 2 lists no sun whose flare shows a share of 0 (MCC Sapien
+    /// `0xA98030`): the next one that is seen has the glow. One that no frame
+    /// has counted yet, or that has no patch to count, passes as seen.
+    #[test]
+    fn a_hidden_flare_of_halo_2_is_no_sun() {
+        let key = |slot| PartKey { run: u32::MAX, slot };
+        let suns = [key(0), key(1)];
+        let patch = |flare: PartKey| Some(flare.slot + 4);
+        let mut answers = SunAnswers::default();
+
+        let (first, watches) = first_seen(suns, patch, &mut answers);
+        assert_eq!(first, Some(key(0)), "not counted yet");
+        assert_eq!(watches.iter().map(|watch| (watch.patch, watch.known)).collect::<Vec<_>>(), [(4, false), (5, false)]);
+
+        watches[0].answer.give(0.0);
+        watches[1].answer.give(1.0 / 255.0);
+        let (first, watches) = first_seen(suns, patch, &mut answers);
+        assert_eq!(first, Some(key(1)), "the least share is seen, none is not");
+        assert!(watches.iter().all(|watch| watch.known), "a hidden sun is still asked about");
+
+        // A picture of one frame starts with the answers and keeps its own.
+        let mut still = answers.held();
+        let (first, of_still) = first_seen(suns, patch, &mut still);
+        assert_eq!(first, Some(key(1)));
+        of_still[0].answer.give(1.0);
+        watches[1].answer.give(0.0);
+        assert_eq!(first_seen(suns, patch, &mut answers).0, None, "both are hidden");
+        assert_eq!(first_seen(suns, |_| None, &mut answers).0, Some(key(0)), "a flare without a test is never hidden");
+        assert_eq!(first_seen(suns, patch, &mut answers).0, Some(key(0)), "one that was away is counted anew");
+    }
+
+    /// Halo CE `0x850360`, Halo 2 `0x952F70`: the first square is an eighth of
+    /// the half size smaller, the last `71 / 32` of it larger, on each side.
+    #[test]
+    fn the_sixteen_squares_grow_by_the_half_size() {
+        let square = Square { sides: [-0.5, -0.25, 0.5, 0.25], half: [0.5, 0.25], ..Square::default() };
+        assert_eq!(square.grown(0), [-0.4375, -0.21875, 0.4375, 0.21875]);
+        assert_eq!(square.grown(15), [-1.609_375, -0.804_687_5, 1.609_375, 0.804_687_5]);
+    }
+
+    /// The square's part of the mask, whose first row is the picture's bottom:
+    /// both games' copies read the same place for the same row of the target.
+    #[test]
+    fn both_copies_read_the_square_from_the_bottom_up() {
+        let square = Square { share: [0.25, 0.125, 0.5, 0.25], ..Square::default() };
+        let [left, bottom, across, up] = halo2_rows(Step::Copy, &square, 64)[0];
+        assert_eq!([left, bottom, across, up], [0.25, 0.625, 0.5, 0.25]);
+        let halo1 = halo1_registers(Step::Copy, &square, 64);
+        let Some((_, _, OverrideValue::Rows(rows))) = halo1.values.first() else { panic!("the vertex registers") };
+        // The bottom corner of Halo CE's quad has v 1.
+        let at = |[x, y, _, w]: [f32; 4], [u, v]: [f32; 2]| x * u + y * v + w;
+        assert_eq!([at(rows[0], [0.0, 1.0]), at(rows[1], [0.0, 1.0])], [left, bottom]);
+        assert_eq!([at(rows[0], [1.0, 0.0]), at(rows[1], [1.0, 0.0])], [left + across, bottom + up]);
     }
 
     /// On kit levels: a camera that looks at a sun gets the glow's chain

@@ -1,6 +1,6 @@
 //! Shared graph metadata and game-specific inheritance and lookup.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::mem::{size_of, size_of_val};
 use std::sync::Arc;
 
@@ -10,7 +10,7 @@ use blam_tags::game::GameId;
 use blam_tags::{JmaKind, TagKey, TagLoadError};
 
 use super::animation_data_halo1;
-use super::facial_animation::{FacialClip, FacialModel};
+use super::facial_animation::{FacialClip, FacialMeshes, FacialModel};
 pub use super::animation_playback::PreviewAnimationEntry;
 use super::animation_pose::NodeMap;
 use crate::math::random_math::Random;
@@ -370,6 +370,15 @@ impl AnimationGraphChain {
             return None;
         }
         model.clip(&self.get(clip)?.name)
+    }
+
+    /// The meshes of the bound render model whose face some clip of the chain
+    /// can move. `None`: there is none.
+    pub fn facial_meshes(&self) -> Option<FacialMeshes> {
+        let render = self.bound_render.as_ref()?;
+        let models = self.facial.iter().flatten().filter(|model| &model.render == render);
+        let meshes: BTreeSet<usize> = models.flat_map(|model| model.mesh_indices()).collect();
+        (!meshes.is_empty()).then(|| FacialMeshes { render: render.clone(), meshes: meshes.into_iter().collect() })
     }
 
     pub(super) fn same_binding(&self, old: &Self) -> bool {

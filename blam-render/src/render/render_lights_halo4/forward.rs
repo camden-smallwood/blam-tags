@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use blam_shade::interface::TextureKind;
 use blam_sim::effects::effect_world::EffectWorld;
+use blam_sim::render::render_view::View;
 use blam_sim::structures::structure_lighting_info_halo4::{H4ForwardSpot, draws_forward};
 
 use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
@@ -22,7 +23,7 @@ use crate::render::views::game_views::{Halo4Game, Halo4View, Halo4ViewState};
 use crate::render_methods::gen3_entries::SPOTLIGHT;
 use crate::render_methods::render_method_submit::MaterialTexture;
 
-use super::{LightList, LightNow, adds, has_runnable_lights, lights_are_off};
+use super::{LightLimit, LightList, LightNow, adds, has_runnable_lights, lights_are_off};
 
 const SURFACE_REFERENCE: u32 = 0x0f;
 const GOBO: &str = "ps_dynamic_light_texture";
@@ -113,7 +114,7 @@ impl ForwardSpot {
 /// screen/forward feature so both kinds can draw in the same listed order.
 pub struct H4ForwardLights {
     spots: Vec<ForwardSpot>,
-    pub(super) limit: usize,
+    pub(super) limit: LightLimit,
     list: LightList,
 }
 
@@ -122,15 +123,15 @@ impl H4ForwardLights {
         if lights_are_off(cx) || cx.level.is_none() && !has_runnable_lights(cx) {
             return Ok(None);
         }
-        let mut feature = Self { spots: Vec::new(), limit: cx.level.map_or(20, |level| level.throttles.forward_lights), list: LightList::load(cx)? };
-        feature.update(0.0, None, cx.effects);
+        let mut feature = Self { spots: Vec::new(), limit: LightLimit::forward(cx.level.map(|level| &*level.throttles)), list: LightList::load(cx)? };
+        feature.update(0.0, &[], cx.effects);
         Ok(Some(feature))
     }
 
-    fn update(&mut self, seconds: f64, eye: Option<[f32; 3]>, effects: &EffectWorld) {
+    fn update(&mut self, seconds: f64, views: &[View], effects: &EffectWorld) {
         self.spots.clear();
         let spots = &mut self.spots;
-        self.list.step(seconds, eye, effects, &mut |now| {
+        self.list.step(seconds, views, effects, &mut |now| {
             let (spot, volume) = ForwardSpot::of(&now)?;
             spots.push(spot);
             Some(volume)
@@ -144,7 +145,7 @@ impl LayerOutput for H4ForwardLights {
 
 impl FrameFeature<Halo4Game> for H4ForwardLights {
     fn step(&mut self, cx: &StepContext<'_>, sim: &mut SimWorld) {
-        self.update(cx.moment.time, cx.views.first().map(|view| view.position), &sim.effects);
+        self.update(cx.moment.time, cx.views, &sim.effects);
     }
 
     fn view(&self, cx: &ViewContext<'_>, state: &mut Halo4ViewState, out: &mut Halo4View) {

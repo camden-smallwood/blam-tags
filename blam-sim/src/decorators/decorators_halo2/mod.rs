@@ -24,12 +24,14 @@
 
 pub mod geometry;
 pub mod placement;
+pub mod projected_decals;
 
 use std::collections::HashMap;
 
 use blam_tags::{TagFieldData, TagStruct};
 use blam_tags_definitions::runtime::TagReference;
 
+use self::projected_decals::ProjectedDecal;
 use crate::render::render_view::View;
 
 /// One cell (`decorator_cell_collection_block`).
@@ -47,10 +49,11 @@ pub struct DecoratorCell {
 pub struct DecoratorGroup {
     /// An index into [`Halo2Decorators::palette`].
     pub set: Option<u8>,
-    /// `decorator_type` (model, floating decal, projected decal, screen
-    /// facing quad, axis rotating quad, cross quad), as stored.
+    /// The set's class, which the definition names `decorator_type`: the draw
+    /// and the cache build index `classes` with it (Sapien `0x820280`,
+    /// `0x8067C0`).
     pub decorator_type: u8,
-    /// The set's class, as stored (named `shader index` in the definition).
+    /// The class's permutation, which the definition names `shader index`.
     pub class: u8,
     pub cluster: i16,
     pub cache_block: Option<u16>,
@@ -92,6 +95,8 @@ pub struct Halo2Decorators {
     pub cache_blocks: Vec<DecoratorCacheBlock>,
     /// The `decorator palette`'s `decorator_set` tags.
     pub palette: Vec<Option<TagReference>>,
+    /// `decals`: the boxes that cut their sprites out of the level.
+    pub projected_decals: Vec<ProjectedDecal>,
     /// Where it was read from (the scenario or its resource).
     pub source: String,
 }
@@ -195,6 +200,7 @@ impl Halo2Decorators {
             groups: decorators.elements("groups").iter().map(read_group).collect(),
             cache_blocks: decorators.elements("cache blocks").iter().map(read_cache_block).collect(),
             palette: root.elements(palette).iter().map(set).collect(),
+            projected_decals: decorators.elements("decals").iter().map(ProjectedDecal::read).collect(),
             source: source.to_owned(),
         })
     }
@@ -334,7 +340,7 @@ pub fn decode_placement(group: u32, g: &DecoratorGroup, p: &RawPlacement, corner
     }
 }
 
-/// `decorator_visibility_gather` for `view`: the instances of every leaf
+/// `decorator_visibility_gather` for `view`: what `cells` holds of every leaf
 /// the octree's gather keeps (camera ± 40 wu, the frustum's planes turned
 /// inward as `visible_cells` takes them, at most 256 leaves).
 pub fn gather_decorators(octree: &Halo2Decorators, cells: &HashMap<u16, Vec<u32>>, view: &View) -> Vec<u32> {
@@ -359,7 +365,7 @@ pub enum DecoratorSlot {
 }
 
 impl DecoratorSlot {
-    /// Its element of the vertex shader's `geometry classifications dx9`.
+    /// Its element of the vertex shader's `geometry classifications dx11`.
     pub fn classification(self) -> usize {
         match self {
             Self::World | Self::Decal => 0,

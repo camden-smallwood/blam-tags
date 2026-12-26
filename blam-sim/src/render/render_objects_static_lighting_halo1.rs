@@ -307,12 +307,38 @@ pub struct Halo1ObjectLight {
     /// frame draws it also needs its size on screen and the shadow's darkness
     /// ([`crate::render::render_lightmap_shadows`]).
     pub casts_shadow: bool,
-    /// The definition's
-    /// [`lighting_bounds`](crate::objects::object_definitions::ObjectDefinition::lighting_bounds)
-    /// where the object stands: the center and radius every per-object rule
-    /// reads (the lighting samples, the shadow matrix, the dynamic lights'
-    /// reach).
-    pub sphere: ([f32; 3], f32),
+}
+
+impl Halo1ObjectLight {
+    /// One step toward `sampled` of an object that moves (Sapien `0x5E7960`):
+    /// every component at most 0.03, a direction then made unit length
+    /// (`0x5E7F50`). `None`: there.
+    pub(crate) fn toward(&self, sampled: &Self) -> Option<Self> {
+        const STEP: f32 = 0.03;
+        const NEAR: f32 = 0.0001;
+        fn step<const N: usize>(shown: &mut [f32; N], to: &[f32; N], away: &mut f32) {
+            for (shown, to) in shown.iter_mut().zip(to) {
+                *away = away.max((to - *shown).abs());
+                *shown += (to - *shown).clamp(-STEP, STEP);
+            }
+        }
+        let (mut light, to, mut away) = (self.lighting, &sampled.lighting, 0.0f32);
+        step(&mut light.ambient, &to.ambient, &mut away);
+        for (shown, to) in light.distant.iter_mut().zip(&to.distant) {
+            step(&mut shown.color, &to.color, &mut away);
+            step(&mut shown.direction, &to.direction, &mut away);
+            shown.direction = normalize3d(shown.direction).0;
+        }
+        step(&mut light.reflection_tint, &to.reflection_tint, &mut away);
+        step(&mut light.shadow_vector, &to.shadow_vector, &mut away);
+        light.shadow_vector = normalize3d(light.shadow_vector).0;
+        step(&mut light.shadow_color, &to.shadow_color, &mut away);
+        if away <= NEAR && self.lighting.distant_light_count == to.distant_light_count {
+            return None;
+        }
+        light.distant_light_count = to.distant_light_count;
+        Some(Self { lighting: light, source: sampled.source, casts_shadow: self.casts_shadow })
+    }
 }
 
 /// What lights the objects of a Halo CE level: the light data of its BSPs and
@@ -334,7 +360,7 @@ impl Halo1ObjectLighter {
     pub(crate) fn light(&self, objects: &LevelObjects, object: ObjectIndex, transform: &[f32; 12]) -> Halo1ObjectLight {
         let (Some(row), Some(definition)) = (objects.get(object), objects.definition_of(object)) else {
             // Without a definition it draws nothing.
-            return Halo1ObjectLight { lighting: DEFAULT_OBJECT_LIGHTING, source: Halo1LightingSource::NoBsp, casts_shadow: false, sphere: ([0.0; 3], 0.0) };
+            return Halo1ObjectLight { lighting: DEFAULT_OBJECT_LIGHTING, source: Halo1LightingSource::NoBsp, casts_shadow: false };
         };
         let sphere = definition.lighting_bounds.world(transform);
         let found = self.sampling.bsps.iter().filter(|bsp| row.bsps.contains(bsp.bsp)).find_map(|bsp| Some((bsp, self.collision.bsp(bsp.bsp)?)));
@@ -354,7 +380,7 @@ impl Halo1ObjectLighter {
             }
             None => (DEFAULT_OBJECT_LIGHTING, Halo1LightingSource::NoBsp),
         };
-        Halo1ObjectLight { lighting, source, casts_shadow: !definition.shadow.does_not_cast, sphere: (sphere.center, sphere.radius) }
+        Halo1ObjectLight { lighting, source, casts_shadow: !definition.shadow.does_not_cast }
     }
 
     /// The light a particle made at `point` takes ([`light_particle`]): the

@@ -5,25 +5,27 @@
 
 use blam_tags::TagLoadError;
 use blam_tags::math::real_math::{checked_unit, cross, unit_or_up};
+use blam_tags_definitions::runtime::TagReference;
 
+use crate::bitmaps::bitmap_group_halo1::read_secondary_map;
+use crate::effects::classic_effects::CeSpriteLook;
 use crate::effects::contrails_common::{
     ClassicTrailDefinition, ContrailBlend, ContrailRules, scaled_by, scaled_range,
 };
-use crate::effects::sort_bias::SortBias;
 use crate::math::random_math_halo1::CeRandom;
-use crate::render::render_blend_halo1::FramebufferBlend;
 use crate::tag_files::runtime_tag::BuildContext;
+use crate::tag_files::tag_fields::nth_field;
 
 /// A `contrail` tag of Halo CE.
 pub(super) fn read_contrail_halo1(cx: &BuildContext<'_>) -> Result<ClassicTrailDefinition, TagLoadError> {
     let tag = cx.own()?;
     let root = tag.root();
-    let blend = ContrailBlend::Halo1 {
-        blend: FramebufferBlend::read(root),
-        nonlinear_tint: root.has_flag("shader flags", "nonlinear tint"),
-    };
-    let sort = if root.has_flag("shader flags", "sort bias") { SortBias::CE_NEARER } else { SortBias::default() };
-    let contrail = ClassicTrailDefinition::read(cx, root, &ContrailRules::HALO1, blend, sort);
+    let bitmap = root.reference("bitmap").map(|bitmap| TagReference { group: Some(bitmap.group), path: bitmap.name.to_owned() });
+    // The shader's own map is the second field of that name.
+    let secondary = nth_field(root, "bitmap", 1).and_then(|field| read_secondary_map(cx, root, field));
+    let look = CeSpriteLook::read(root, bitmap.unwrap_or_default(), secondary);
+    let sort = look.sort;
+    let contrail = ClassicTrailDefinition::read(cx, root, &ContrailRules::HALO1, ContrailBlend::Halo1(look), sort);
     if contrail.states.is_empty() {
         return Err(TagLoadError::NotUsable {
             file: format!("{}.contrail", cx.key().name),

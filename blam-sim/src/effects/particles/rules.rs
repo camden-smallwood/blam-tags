@@ -43,11 +43,8 @@ pub struct ParticleRules {
     /// ODST on: `uses cheap shader` draws `particle_render_fast.hlsl` (ODST
     /// 0x1408BE9E2, where Halo 3's twin always passes 0).
     pub cheap_shader: bool,
-    /// Reach on: the sprite adds its constant at illumination.
-    pub adds_at_illum: bool,
-    /// Reach on: the look's own game time, lighting, exposure and shapes
-    /// (stored as `ParticleLook::later_look`), and a near fade over at least a
-    /// hair.
+    /// Reach on: the look's own game time and lighting (stored as
+    /// `ParticleLook::later_look`), and a near fade over at least a hair.
     pub later_look: bool,
     /// Reach on: a particle's acceleration goes straight from one end to the
     /// other, on the card (Reach's `map_to_vector3d_range` has its turn
@@ -58,6 +55,9 @@ pub struct ParticleRules {
     pub random_volume_velocities: bool,
     /// Reach on: the emitter's `axis scale`.
     pub scales_axes: bool,
+    /// Reach on: the `jetwash` emission shape
+    /// ([`jetwash`](crate::effects::particles::jetwash)).
+    pub jetwash: bool,
     /// ODST and Reach (the 360's 0x82EE3C98): `initialize_particle` nudges a
     /// still particle to a speed only where it faces its velocity; Halo 3
     /// nudges every one.
@@ -75,6 +75,10 @@ pub struct ParticleRules {
     /// `EffectsSubmitCheapAttachment` `cpem` case (MCC 0x14036B960) asks nothing
     /// of the event's duration, unlike its `gldf` and `ligh` cases.
     pub cheap_needs_event_duration: bool,
+    /// Reach: a spawn that runs past the end of the ring of cheap particles
+    /// leaves out the first slots, as many as it had taken before the end (its
+    /// rows go on counting, Sapien 0x1405BBAD0). Halo 4 (0x1406A7AF0) does not.
+    pub cheap_ring_skips: bool,
     /// Halo 3: parameter 5 casts against structure and instances directly
     /// from the particle's stored coordinates (Sapien 0x1405C3B50).
     pub swarm_avoidance_structure: bool,
@@ -130,15 +134,16 @@ impl ParticleRules {
         later_render_method: false,
         postprocess_seeds: false,
         cheap_shader: false,
-        adds_at_illum: false,
         later_look: false,
         card_lerps: false,
         random_volume_velocities: false,
         scales_axes: false,
+        jetwash: false,
         only_facing_still_particles_move: false,
         cheap_turbulence_types: false,
         cheap_type_offset: 0,
         cheap_needs_event_duration: true,
+        cheap_ring_skips: true,
         swarm_avoidance_structure: false,
         swarm_avoidance_layer: None,
         system_streams: false,
@@ -163,8 +168,8 @@ impl ParticleRules {
         orphan_flags: true,
         swarm_avoidance_structure: true,
         // `effect_postprocess` (0x1405BFAF0) works every emitter's radius out
-        // again (`calc_bounding_radius`, 0x1406CC880), over the estimate,
-        // whatever the `bounding radius override` says.
+        // again (`calc_bounding_radius`, 0x1406CC880), over the estimate; an
+        // override that is not 0 then replaces it (0x1405C04B7).
         emitter_radius: EmitterRadius::Worked { friction: FrictionParameter::Second },
         // `calc_lod_amount` keeps `LOD in` and divides only the band above it by
         // `x_distance_lod_scale` (halo3.dll 0x180225298, Sapien 0x1406CC9F0).
@@ -189,11 +194,11 @@ impl ParticleRules {
     const LATER: Self = Self {
         postprocess_seeds: true,
         cheap_shader: true,
-        adds_at_illum: true,
         later_look: true,
         card_lerps: true,
         random_volume_velocities: true,
         scales_axes: true,
+        jetwash: true,
         system_streams: true,
         orphan_flags: true,
         draws_newest_first: true,
@@ -208,8 +213,8 @@ impl ParticleRules {
     pub const REACH: Self = Self {
         later_render_method: true,
         only_facing_still_particles_move: true,
-        // 0x14063EBF0 through 0x14093CE20; `bounding radius override` is never
-        // read.
+        // 0x14063EBF0 through 0x14093CE20; an override that is not 0 then
+        // replaces it (0x14063F5AF).
         emitter_radius: EmitterRadius::Worked { friction: FrictionParameter::ById },
         direction: DirectionBlend::Straight,
         pool: ParticlePool::REACH,
@@ -222,6 +227,7 @@ impl ParticleRules {
         cheap_turbulence_types: true,
         cheap_type_offset: 128,
         cheap_needs_event_duration: false,
+        cheap_ring_skips: false,
         swarm_avoidance_layer: Some(27),
         emitter_radius: EmitterRadius::Scaled,
         direction: DirectionBlend::Turns,
@@ -253,11 +259,11 @@ pub enum FrictionParameter {
 pub enum EmitterRadius {
     /// The tag's `bounding radius estimate`.
     Stored,
-    /// Worked out again; the `bounding radius override` is never read (Halo 3
-    /// Sapien 0x1406CC880, Reach 0x14093CE20).
+    /// The `bounding radius override`, or where that is 0 worked out again
+    /// (Halo 3 Sapien 0x1406CC880, Reach 0x14093CE20).
     Worked { friction: FrictionParameter },
-    /// Halo 4: worked out with the effect's size scale and the emitter's scale x
-    /// and y; the override is never read (Sapien 0x140A536A0, 0x140A5F88F).
+    /// Halo 4: the same, worked out with the effect's size scale and the
+    /// emitter's scale x and y (Sapien 0x140A536A0).
     Scaled,
 }
 

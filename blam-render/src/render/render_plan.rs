@@ -447,15 +447,15 @@ impl Answers {
     }
 
     /// The first pass of `kinds` that reads the mesh's vertices.
-    fn find(&self, question: u32, kinds: &[VertexKind], layout: VertexLayoutId) -> Option<&Answer> {
-        kinds.iter().find_map(|&kind| self.answer(question, kind)?.as_ref().filter(|answer| answer.pass.pass.layout == layout))
+    fn find(&self, question: u32, kinds: &[VertexKind], layouts: MeshLayouts) -> Option<&Answer> {
+        kinds.iter().find_map(|&kind| self.answer(question, kind)?.as_ref().filter(|answer| layouts.fit(kind, answer)))
     }
 
     /// Adds to `requests` what [`Self::find`] still lacks for these arguments.
-    fn unanswered(&self, material: MaterialId, question: u32, kinds: &[VertexKind], layout: VertexLayoutId, requests: &mut Vec<Request>) {
+    fn unanswered(&self, material: MaterialId, question: u32, kinds: &[VertexKind], layouts: MeshLayouts, requests: &mut Vec<Request>) {
         for &kind in kinds {
             match self.answer(question, kind) {
-                Some(Some(answer)) if answer.pass.pass.layout == layout => return,
+                Some(Some(answer)) if layouts.fit(kind, answer) => return,
                 Some(Some(_) | None) => {}
                 None => {
                     let request = Request { material, question, kind };
@@ -465,6 +465,29 @@ impl Answers {
                 }
             }
         }
+    }
+}
+
+/// The vertex layouts a mesh is drawn in.
+#[derive(Clone, Copy)]
+struct MeshLayouts {
+    own: VertexLayoutId,
+    /// While its face moves ([`MeshDesc::blendshaped_layout_id`]).
+    blendshaped: Option<VertexLayoutId>,
+}
+
+impl MeshLayouts {
+    fn of(mesh: &MeshDesc) -> Self {
+        Self { own: mesh.layout_id(), blendshaped: mesh.blendshaped_layout_id() }
+    }
+
+    /// Whether a pass that a material gave for `kind` reads the mesh.
+    fn fit(self, kind: VertexKind, answer: &Answer) -> bool {
+        let wanted = match kind {
+            VertexKind::World | VertexKind::Rigid | VertexKind::Skinned => Some(self.own),
+            VertexKind::SkinnedBlendshaped => self.blendshaped,
+        };
+        wanted == Some(answer.pass.pass.layout)
     }
 }
 
@@ -478,11 +501,12 @@ struct Request {
 
 /// A question and a vertex kind as one number.
 fn ask(question: u32, kind: VertexKind) -> u32 {
-    question * 3
+    question * 4
         + match kind {
             VertexKind::World => 0,
             VertexKind::Rigid => 1,
             VertexKind::Skinned => 2,
+            VertexKind::SkinnedBlendshaped => 3,
         }
 }
 
@@ -495,7 +519,7 @@ pub(crate) struct ResolvedPasses {
     /// The mesh list that `layouts` was made from. Weak: a list that is gone
     /// must go, and while this is held its address is not given to another.
     meshes: Weak<Vec<MeshEntry>>,
-    layouts: Vec<VertexLayoutId>,
+    layouts: Vec<MeshLayouts>,
     questions: HashMap<Question, u32>,
     asked: Vec<Question>,
     pipelines: HashMap<PipelineKey, u32>,
@@ -513,7 +537,7 @@ impl ResolvedPasses {
             *self = Self { world: Some(world), ..Self::default() };
         }
         if !std::ptr::eq(self.meshes.as_ptr(), Arc::as_ptr(&assets.meshes)) {
-            self.layouts = assets.meshes.iter().map(|mesh| mesh.desc.layout_id()).collect();
+            self.layouts = assets.meshes.iter().map(|mesh| MeshLayouts::of(&mesh.desc)).collect();
             self.meshes = Arc::downgrade(&assets.meshes);
         }
         self.materials.truncate(assets.materials.len());
@@ -758,6 +782,18 @@ fn pattern_bits(mode: StippleMode, stage: u32, tags: DrawableTags) -> u32 {
     }
 }
 
+/// The stencil bit of an object's pixels in Halo 3, ODST and Reach.
+pub(crate) const OBJECT_BIT: u32 = 0x20;
+/// The one beside it on a [`DrawableTags::SCOPE_TARGET`]: every part of such an
+/// object has flag bit 4 (Halo 3 Sapien `0x1408608F0`, ODST `0x1408D5760`),
+/// which the draw puts here (`0x14085DD90`, `0x1408D2880`; Reach `0x140BD2BD0`).
+const SCOPE_TARGET_BIT: u32 = 0x40;
+
+/// The reference of a stage for an instance of `tags`.
+fn object_bits(stage: u32, tags: DrawableTags) -> u32 {
+    if stage & OBJECT_BIT != 0 && tags.intersects(DrawableTags::SCOPE_TARGET) { stage | SCOPE_TARGET_BIT } else { stage }
+}
+
 /// `alpha` as the games store it: cut, not rounded (Reach 0x140A54EA0).
 fn fade_byte(alpha: f32) -> u8 {
     (alpha.clamp(0.0, 1.0) * 255.0) as u8
@@ -833,8 +869,15 @@ fn stage_view<'a>(desc: &'a StageDesc, frame: &'a ViewFrame) -> (&'a View, &'a V
 /// The vertex kinds an instance's material is asked for, in turn. An object's
 /// mesh with several nodes is posed; what else hangs on an object (its
 /// particles) can have its vertices in the world.
-fn vertex_kinds(instance: &Instance, mesh: &MeshDesc) -> &'static [VertexKind] {
-    if instance.tags.intersects(DrawableTags::OBJECT) || instance.object.is_some() {
+///
+/// `moves`: the mesh is a face that an animation moves in this frame. The game
+/// then draws it with other vertices in every pass (Halo 4 Sapien
+/// 0x140C7CF10). A shader of our own has no such pass, and gets the face
+/// already moved (`render_facial::vertices`).
+fn vertex_kinds(instance: &Instance, mesh: &MeshDesc, moves: bool) -> &'static [VertexKind] {
+    if moves {
+        &[VertexKind::SkinnedBlendshaped, VertexKind::Skinned, VertexKind::Rigid, VertexKind::World]
+    } else if instance.tags.intersects(DrawableTags::OBJECT) || instance.object.is_some() {
         if mesh.nodes.len() > 1 {
             &[VertexKind::Skinned, VertexKind::Rigid, VertexKind::World]
         } else {
@@ -868,6 +911,8 @@ struct Found {
     run: Option<u32>,
     /// The stage's stipple fades it by this byte.
     byte: Option<u8>,
+    /// Its face moves in this frame.
+    moves: bool,
     effect: Option<EffectAt>,
 }
 
@@ -1258,7 +1303,7 @@ impl<'a> Planner<'a> {
                         let Some(part) = mesh.desc.parts.first() else { continue };
                         self.add(passes, stage, instance, &mesh.desc, Found {
                             slot, fade: 1.0, mesh: instance.mesh, part: 0, material: part.material,
-                            run: None, byte: None, effect: Some(EffectAt { batch, draw }),
+                            run: None, byte: None, moves: false, effect: Some(EffectAt { batch, draw }),
                         }, out);
                     }
                 }
@@ -1342,12 +1387,18 @@ impl<'a> Planner<'a> {
                 return;
             }
         }
-        let found = Found { slot, fade, mesh: instance.mesh, part, material: desc.material, run: run.map(|run| run as u32), byte: None, effect: None };
+        let found = Found {
+            slot, fade, mesh: instance.mesh, part, material: desc.material, run: run.map(|run| run as u32), byte: None,
+            moves: !self.warm && super::render_facial::sample(self.world, mesh, slot).is_some(), effect: None,
+        };
         let mut add = |found| self.add(passes, stage, instance, mesh, found, out);
         if self.warm {
-            add(found);
-            if stage.asks.faded.is_some() && desc.kind == PartKind::Opaque {
-                add(Found { byte: Some(HALF_FADED), ..found });
+            // A face at rest can move in any later frame.
+            for moves in [false, true].into_iter().take(if mesh.facial.is_some() { 2 } else { 1 }) {
+                add(Found { moves, ..found });
+                if stage.asks.faded.is_some() && desc.kind == PartKind::Opaque {
+                    add(Found { byte: Some(HALF_FADED), moves, ..found });
+                }
             }
             return;
         }
@@ -1360,9 +1411,9 @@ impl<'a> Planner<'a> {
 
     fn add(&self, passes: &ResolvedPasses, stage: &Stage<'_>, instance: &Instance, mesh: &MeshDesc, found: Found, out: &mut Gathered) {
         if let Some(row) = passes.materials.get(found.material.0 as usize) {
-            let kinds = vertex_kinds(instance, mesh);
-            let layout = passes.layouts[found.mesh.0 as usize];
-            let mut ask = |question| row.unanswered(found.material, question, kinds, layout, &mut out.requests);
+            let kinds = vertex_kinds(instance, mesh, found.moves);
+            let layouts = passes.layouts[found.mesh.0 as usize];
+            let mut ask = |question| row.unanswered(found.material, question, kinds, layouts, &mut out.requests);
             ask(stage.asks.whole);
             if found.effect.is_some() {
                 stage.effect_question.into_iter().for_each(&mut ask);
@@ -1463,9 +1514,9 @@ impl<'a> Planner<'a> {
             }
         }
         let row = passes.materials.get(found.material.0 as usize)?;
-        let kinds = vertex_kinds(instance, self.mesh(&found));
-        let layout = passes.layouts[found.mesh.0 as usize];
-        let find = |question| row.find(question, kinds, layout);
+        let kinds = vertex_kinds(instance, self.mesh(&found), found.moves);
+        let layouts = passes.layouts[found.mesh.0 as usize];
+        let find = |question| row.find(question, kinds, layouts);
         let whole = find(stage.asks.whole).or_else(|| found.effect.and(stage.effect_question).and_then(find))?;
         let answer = if found.byte.is_some() { find(stage.asks.faded?)? } else { whole };
         let pre_pass = match stage.asks.pre_pass {
@@ -1545,10 +1596,8 @@ impl<'a> Planner<'a> {
                 // Within a group the list's order, not the pipelines': Reach
                 // (reach_tag_test 0x140809250, Sapien 0x140B64AE0) walks each
                 // cluster's instances as they were collected, then each one's
-                // parts. A clipped card's lit draw covers what is behind it, and
-                // what draws after it there lights the pixel again: sorted by
-                // pipeline, a near card could come after the far ones it covers
-                // and darken them.
+                // parts. Of two at one depth the last one's light stays, and
+                // sorted by pipeline that could be the wrong one.
                 let keys = self.cluster_keys(items);
                 let mut order: Vec<_> = (0..items.len()).collect();
                 order.sort_by_key(|&at| (keys[at], at));
@@ -2090,10 +2139,10 @@ impl Emitter<'_> {
 
     fn reference(&self, item: &Item<'_>) -> Reference {
         let found = &item.found;
-        let stage_reference = self.stage.desc.stencil_reference;
+        let tags = self.planner.world.instance(found.slot).tags;
+        let stage_reference = object_bits(self.stage.desc.stencil_reference, tags);
         let of = |reference: Option<u32>| reference.map_or(Reference::Nothing, |reference| Reference::Of(Some(reference)));
         if let (Some(byte), Some(stipple)) = (found.byte, &self.stage.draw.stipple) {
-            let tags = self.planner.world.instance(found.slot).tags;
             return of(fade_reference(stipple.mode, byte, pattern_bits(stipple.mode, stage_reference, tags)));
         }
         match item.answer.fades {
@@ -2105,12 +2154,14 @@ impl Emitter<'_> {
             // alike (Halo 4 0x140C7E960, H2AMP 0x140C7CFD0); at 0 it draws
             // nothing (0x140C7C6A0, 0x140C7AD10). What else draws in the mode is
             // whole unless the stage lists its byte.
-            FadeTest::Halo4 if self.planner.world.instance(found.slot).tags.intersects(DrawableTags::OBJECT) => match fade_byte(found.fade) {
+            FadeTest::Halo4 if tags.intersects(DrawableTags::OBJECT) => match fade_byte(found.fade) {
                 0 => Reference::Nothing,
                 u8::MAX if stage_reference & 0x0F == 0x0F => Reference::Of(None),
                 byte => of(fade_reference(StippleMode::Halo4 { inverted: false }, byte, stage_reference)),
             },
-            FadeTest::Halo4 | FadeTest::None => Reference::Of(None),
+            FadeTest::Halo4 | FadeTest::None => {
+                Reference::Of((stage_reference != self.stage.desc.stencil_reference).then_some(stage_reference))
+            }
         }
     }
 
@@ -2209,8 +2260,7 @@ impl Emitter<'_> {
         let world = self.planner.world;
         let last_slot = instances[last.instances.start as usize].slot;
         if (last.mesh, last_slot) != (found.mesh, found.slot)
-            && (super::render_facial::sample(world, &world.mesh(last.mesh).desc, last_slot).is_some()
-                || super::render_facial::sample(world, &world.mesh(found.mesh).desc, found.slot).is_some())
+            && (found.moves || super::render_facial::sample(world, &world.mesh(last.mesh).desc, last_slot).is_some())
         {
             // An instance's facial pose changes which vertex bytes it binds.
             return false;
@@ -2285,6 +2335,11 @@ mod tests {
     use super::*;
     use blam_shade::engine_constants::ConstantFamily;
     use blam_shade::stage::ShaderStage;
+    use blam_sim::visibility::visibility_collection::FadeRange;
+    use blam_tags::math::real_math::Aabb;
+    use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
+    use crate::render::render_instance::{InstanceLighting, PickId};
+    use crate::render::render_layer_filter::Layer;
     use crate::render_methods::render_method_submit::{ObjectRows, PassRows, ViewVariant};
 
     fn test_pass(entry: EntryName, layout: VertexLayoutId) -> Arc<ResolvedPass> {
@@ -2322,12 +2377,52 @@ mod tests {
         };
         let kinds = [VertexKind::Skinned, VertexKind::Rigid, VertexKind::World];
         let mut requests = Vec::new();
-        row.unanswered(MaterialId(3), 0, &kinds, layout, &mut requests);
-        row.unanswered(MaterialId(3), 0, &kinds, layout, &mut requests);
+        let layouts = MeshLayouts { own: layout, blendshaped: None };
+        row.unanswered(MaterialId(3), 0, &kinds, layouts, &mut requests);
+        row.unanswered(MaterialId(3), 0, &kinds, layouts, &mut requests);
         assert!(matches!(requests.as_slice(), [Request { material: MaterialId(3), question: 0, kind: VertexKind::Skinned }]));
-        assert_eq!(row.find(0, &kinds, layout).unwrap().pipeline, 7);
+        assert_eq!(row.find(0, &kinds, layouts).unwrap().pipeline, 7);
         row.known.push((ask(0, VertexKind::Skinned), answer(layout, 9)));
-        assert_eq!(row.find(0, &kinds, layout).unwrap().pipeline, 9);
+        assert_eq!(row.find(0, &kinds, layouts).unwrap().pipeline, 9);
+    }
+
+    /// A material with a pass for moving faces draws one with it, and only a
+    /// mesh that has the stream. A shader of ours answers every kind with its
+    /// one pass, which reads the mesh alone.
+    #[test]
+    fn a_moving_face_takes_the_pass_that_reads_its_stream() {
+        let (own, face) = (VertexLayoutId(1), VertexLayoutId(2));
+        let entry = EntryName("plan face test");
+        let answer = |layout, pipeline| Some(Answer { pass: test_pass(entry, layout), pipeline, fades: FadeTest::None });
+        let row = |of_a_face| Answers {
+            revision: 0,
+            sort: MaterialSort::default(),
+            about: None,
+            known: vec![(ask(0, VertexKind::Skinned), answer(own, 5)), (ask(0, VertexKind::SkinnedBlendshaped), answer(of_a_face, 6))],
+        };
+        let instance = Instance {
+            mesh: MeshId(0),
+            transform: [0.0; 12],
+            lighting: InstanceLighting::None,
+            cubemap: None,
+            fade: FadeRange::default(),
+            cluster: None,
+            tags: DrawableTags::OBJECT,
+            pick: PickId::default(),
+            object: None,
+            parts: PartChoice::All,
+            layer: Layer::Objects,
+        };
+        let mesh = MeshDesc::new(VertexLayout::plain(), Vec::<u8>::new(), Vec::<u32>::new(), Vec::new(), Aabb::default()).with_nodes([0, 1].into());
+        let moving = vertex_kinds(&instance, &mesh, true);
+        let still = vertex_kinds(&instance, &mesh, false);
+        assert!(!still.contains(&VertexKind::SkinnedBlendshaped));
+        let layouts = MeshLayouts { own, blendshaped: Some(face) };
+        let drawn = |row: &Answers, kinds, layouts| row.find(0, kinds, layouts).map(|answer| answer.pipeline);
+        assert_eq!(drawn(&row(face), moving, layouts), Some(6));
+        assert_eq!(drawn(&row(face), still, layouts), Some(5));
+        assert_eq!(drawn(&row(own), moving, layouts), Some(5), "a shader without the pass");
+        assert_eq!(drawn(&row(face), moving, MeshLayouts { own, blendshaped: None }), Some(5));
     }
 
     #[test]
@@ -2337,7 +2432,7 @@ mod tests {
             at,
             found: Found {
                 slot: at as u32, fade: 1.0, mesh: MeshId(2), part: 4, material: MaterialId(5),
-                run: None, byte: Some(HALF_FADED), effect: None,
+                run: None, byte: Some(HALF_FADED), moves: false, effect: None,
             },
             answer: &answer, pre_pass: None, pipeline, sort: MaterialSort::default(),
         }).collect();

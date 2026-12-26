@@ -12,7 +12,7 @@ use blam_tags::tag_function::FunctionType;
 use blam_tags::tag_function::editor::TagFunctionEditor;
 use blam_tags::{TagFunction, TagStruct};
 
-use crate::devices::devices::DeviceRest;
+use crate::devices::devices::{DeviceChange, DeviceRest};
 use crate::game::game_rules::GameRules;
 use crate::math::function_definitions::tag_function_at;
 use crate::math::random_math::{high16_over_65535, lcg_step};
@@ -226,13 +226,13 @@ fn read_function_switches(holder: &TagStruct<'_>) -> Vec<FunctionSwitch> {
     holder.elements("function switches").iter().map(read).collect()
 }
 
-/// `((1664525 * object + 1013904223) >> 16) / 65535`: an object's
+/// `((1664525 * handle + 1013904223) >> 16) / 65535`: an object's
 /// `random_constant`, and the seconds a function with `random time offset`
-/// runs ahead (Halo 2 exporter `0x9C7E20` and evaluator `0x9CC790`, the later
-/// games alike). The games hash the object's whole handle; its index stands
-/// in, so the values are spread as theirs but not the same.
+/// runs ahead (Halo 2 exporter `0x9C7E20` and evaluator `0x9CC790`, ODST
+/// `0x1409E27E0`, the later games alike). It takes the whole handle: the
+/// counter in it sets two neighbors 0.4 apart, the index alone 0.0004.
 pub(super) fn object_share(object: ObjectIndex) -> f32 {
-    high16_over_65535(lcg_step(object.0))
+    high16_over_65535(lcg_step(object.handle()))
 }
 
 /// Numbers an object's type exports and the panel overrides, by name.
@@ -253,11 +253,10 @@ pub struct FunctionInputs {
 impl FunctionInputs {
     /// What one object gives its functions as it is made, in every game:
     ///
-    /// - `random_constant`: `((1664525 * index + 1013904223) >> 16) / 65535`;
+    /// - `random_constant`: `((1664525 * handle + 1013904223) >> 16) / 65535`;
     /// - `variant`: `(index + 1) / count` of its model `variant`;
     /// - of a device its `position` and `power` and, past Halo CE, `locked`
-    ///   (`power` is 0; a machine's own locks are not read) and `loop`
-    ///   (`position` up to 0.9);
+    ///   ([`DeviceRest::locked`]) and `loop` (`position` up to 0.9);
     /// - of one placed dead `alive`, `body_vitality`, `shield_vitality` and
     ///   `can_blink`, all 0 (Halo CE `0x549BB0`, `0x4A7726`, `0x5477C0`; Halo 3
     ///   `units/units.cpp:1020` for the blink);
@@ -281,6 +280,9 @@ impl FunctionInputs {
         }
         if let Some(device) = device {
             inputs.set_device(&device, game);
+            if game != GameId::HaloCe {
+                inputs.set_device_change(&device, DeviceChange::default(), game);
+            }
         }
         if placed.life == Life::PlacedDead {
             for name in [FunctionName::ALIVE, FunctionName::BODY_VITALITY, FunctionName::SHIELD_VITALITY, FunctionName::CAN_BLINK] {
@@ -304,9 +306,30 @@ impl FunctionInputs {
         self.set(FunctionName::POSITION, Some(device.position.clamp(0.0, 1.0)));
         self.set(FunctionName::POWER, Some(device.power.clamp(0.0, 1.0)));
         if game != GameId::HaloCe {
-            self.set(FunctionName::LOCKED, Some(f32::from(u8::from(device.power == 0.0))));
+            self.set(FunctionName::LOCKED, Some(f32::from(u8::from(device.locked()))));
             self.set(FunctionName::LOOP, Some(loop_at(device.position)));
         }
+    }
+
+    /// What a device on its way exports beside [`Self::set_device`], from
+    /// Halo 2 on. `position_with_direction` is Halo 2 Anniversary's alone
+    /// (Sapien `0x1412BA6D0`, string id 584): half the position, counted from
+    /// 1 down while the device closes.
+    pub(crate) fn set_device_change(&mut self, device: &DeviceRest, change: DeviceChange, game: GameId) {
+        self.set(FunctionName::CHANGE_IN_POSITION, Some(change.position));
+        self.set(FunctionName::CHANGE_IN_POWER, Some(change.power));
+        self.set(FunctionName::DELAY, Some(change.delay));
+        if game == GameId::Halo2Amp {
+            let half = device.position.clamp(0.0, 1.0) * 0.5;
+            self.set(FunctionName::POSITION_WITH_DIRECTION, Some(if change.closes { 1.0 - half } else { half }));
+        }
+    }
+
+    /// A dispenser's `cooldown`, and its `ready` once that is over (Halo 4
+    /// Sapien `0x141344250`, H2A `0x1413260B0`).
+    pub(crate) fn set_cooldown(&mut self, cooldown: f32) {
+        self.set(FunctionName::COOLDOWN, Some(cooldown));
+        self.set(FunctionName::READY, Some(f32::from(u8::from(cooldown >= 1.0))));
     }
 
     /// What a jeep's engine exports for `sample`, or with none what it left
@@ -427,6 +450,7 @@ impl WallClock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::devices::devices::MachineLock;
 
     const LATER: [GameId; 6] =
         [GameId::Halo2, GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach, GameId::Halo4, GameId::Halo2Amp];
@@ -469,8 +493,15 @@ mod tests {
         let alive = PlacedState::default();
         let at = |object| FunctionInputs::at_rest(ObjectIndex(object), ObjectType::Scenery, alive, Some((1, 4)), None, GameId::Halo2);
         assert_eq!(at(3).get(FunctionName::VARIANT), Some(0.5));
-        assert_eq!(at(0).get(FunctionName::RANDOM_CONSTANT), Some((1_013_904_223u32 >> 16) as f32 / 65_535.0));
-        assert_ne!(at(3).get(FunctionName::RANDOM_CONSTANT), at(4).get(FunctionName::RANDOM_CONSTANT));
+        let random = |object| at(object).get(FunctionName::RANDOM_CONSTANT).expect("its random constant");
+        assert_eq!(ObjectIndex(0).handle(), 0xE26F_0000);
+        assert_eq!(ObjectIndex(3).handle(), 0xE272_0003);
+        assert_eq!(ObjectIndex(0x1D91).handle(), 0x8000_1D91, "the counter goes round");
+        assert_eq!(random(3), (0xE272_0003u32.wrapping_mul(1_664_525).wrapping_add(1_013_904_223) >> 16) as f32 / 65_535.0);
+        for index in 0..100 {
+            let apart = (random(index + 1) - random(index)).abs();
+            assert!((0.39..0.61).contains(&apart), "neighbors {index} are {apart} apart");
+        }
     }
 
     #[test]
@@ -500,11 +531,30 @@ mod tests {
 
     #[test]
     fn a_device_is_locked_without_power() {
-        let device = DeviceRest { position: 0.95, power: 0.0, reversed: false };
+        let device = DeviceRest { position: 0.95, power: 0.0, reversed: false, machine: Some(MachineLock::ByPower) };
         let inputs =
             FunctionInputs::at_rest(ObjectIndex(0), ObjectType::Machine, PlacedState::default(), None, Some(device), GameId::Halo3);
         let read = ["position", "power", "locked", "loop"].map(|name| inputs.get(FunctionName::of(name)));
         assert_eq!(read, [Some(0.95), Some(0.0), Some(1.0), Some(0.0)]);
+        let lit = DeviceRest { position: 0.0, power: 1.0, machine: Some(MachineLock::Always), ..device };
+        let mut inputs = FunctionInputs::default();
+        inputs.set_device(&lit, GameId::Halo4);
+        assert_eq!(inputs.get(FunctionName::LOCKED), Some(1.0), "a door that does not operate by itself");
+    }
+
+    /// Halo 2 Anniversary's `position_with_direction` goes 0 to 0.5 as a
+    /// device opens and 0.5 to 1 as it closes.
+    #[test]
+    fn a_devices_position_tells_its_direction() {
+        let at = |position: f32, closes: bool, game: GameId| {
+            let mut inputs = FunctionInputs::default();
+            let device = DeviceRest { position, power: 1.0, reversed: false, machine: None };
+            inputs.set_device_change(&device, DeviceChange { closes, ..DeviceChange::default() }, game);
+            inputs.get(FunctionName::POSITION_WITH_DIRECTION)
+        };
+        let ends = |game| [at(0.0, false, game), at(1.0, false, game), at(1.0, true, game), at(0.0, true, game)];
+        assert_eq!(ends(GameId::Halo2Amp), [0.0, 0.5, 0.5, 1.0].map(Some));
+        assert_eq!(ends(GameId::Halo4), [None; 4]);
     }
 
     #[test]

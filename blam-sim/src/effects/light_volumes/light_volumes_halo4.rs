@@ -40,6 +40,7 @@ pub struct H4ProfileState {
 #[derive(Debug, Clone)]
 pub struct VolumeFrame {
     pub appearance: f32,
+    /// The tag's, in every game (Reach Sapien 0x140BC0A70).
     pub brightness_ratio: f32,
     pub offset: f32,
     /// `numProfiles`: `length × density`, whole or not.
@@ -109,7 +110,7 @@ impl Gen3VolumeDefinition {
             .collect();
         Some(VolumeFrame {
             appearance: self.appearance as f32,
-            brightness_ratio: if self.game == blam_tags::game::GameId::HaloReach { 1.0 } else { self.brightness_ratio },
+            brightness_ratio: self.brightness_ratio,
             offset,
             profiles,
             distance,

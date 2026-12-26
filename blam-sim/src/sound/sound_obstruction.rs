@@ -2910,7 +2910,9 @@ impl ObstructionWorld {
     }
 
     /// The structure's nearest front-face hit nearer than `limit`, with
-    /// its BSP.
+    /// its BSP. The open seams are passed: both of Reach's casts give the
+    /// structure kernels the table of materials (Sapien `0x140455163` →
+    /// `0x1404F4950`, `0x140453575` → `0x1404F4720`).
     fn structure_first_hit(&self, p: [f32; 3], v: [f32; 3], limit: f32) -> Option<ObstructionHit> {
         let point = RealPoint3d { x: p[0], y: p[1], z: p[2] };
         let vector = RealVector3d { i: v[0], j: v[1], k: v[2] };
@@ -2918,7 +2920,7 @@ impl ObstructionWorld {
         let mut best: Option<ObstructionHit> = None;
         for b in &self.bsps {
             let limit = best.map_or(limit, |h| h.t);
-            if let Some(hit) = b.collision.structure.test_vector(point, vector, limit, flags)
+            if let Some(hit) = b.collision.structure_test_vector(point, vector, limit, flags)
                 && best.is_none_or(|h| hit.t < h.t)
             {
                 best = Some(ObstructionHit { t: hit.t, kind: ObstructionHitKind::Structure { bsp: b.index } });
@@ -3409,7 +3411,7 @@ pub(crate) mod tests {
     }
 
     fn collision(structure: CollisionBspModel, leaf_clusters: Vec<u16>, instances: InstancedGeometry) -> Arc<BspCollision> {
-        Arc::new(BspCollision { structure: Arc::new(structure), leaf_clusters: leaf_clusters.into(), instances })
+        Arc::new(BspCollision { structure: Arc::new(structure), leaf_clusters: leaf_clusters.into(), instances, ..BspCollision::default() })
     }
 
     pub(crate) fn h2_door_test_world() -> ObstructionWorld {

@@ -296,11 +296,9 @@ fn read_volume_material(cx: &BuildContext<'_>, at: usize, element: TagStruct<'_>
 /// The earlier games' `actual shader`, and Reach's disc where its albedo is one.
 fn read_volume_method(cx: &BuildContext<'_>, at: usize, element: TagStruct<'_>) -> Option<(SpriteShader, Option<[f32; 2]>)> {
     let place = MethodPlace::Embedded(format!("light_volumes[{at}]/actual shader?").into());
-    let mut shader = SpriteShader::read(cx, element.descend("actual shader?")?, &place)?;
+    let shader = SpriteShader::read(cx, element.descend("actual shader?")?, &place)?;
     if !cx.rules().effects.light_volume_terms {
-        // `light_volume_fx.hlsl` has no such option.
-        shader.depth_fade = None;
-        shader.maps[0].as_ref()?;
+        shader.map.as_ref()?;
         return Some((shader, None));
     }
     // `lights__light_volume.hlsl` l.288-296; the defaults are
@@ -315,10 +313,9 @@ fn read_volume_method(cx: &BuildContext<'_>, at: usize, element: TagStruct<'_>) 
         | SurfaceShader::Halo2(_)
         | SurfaceShader::Failed { .. } => None,
     };
-    if circular.is_some() {
-        shader.maps = [const { None }; 4];
-    } else {
-        shader.maps[0].as_ref()?;
+    // A disc samples no map; any other needs one.
+    if circular.is_none() {
+        shader.map.as_ref()?;
     }
     Some((shader, circular))
 }
@@ -528,11 +525,10 @@ mod tests {
     }
 
     /// With `BLAM_TEST_HREK`: Reach's volumes draw the `circular` disc from its
-    /// option's defaults (`albedo_circular`'s 1.1 and 2.0) with no map, fade by
-    /// `depth_fade` `on` (its default range 0.1), and a `lod enabled` one
+    /// option's defaults (`albedo_circular`'s 1.1 and 2.0), and a `lod enabled` one
     /// (roof_glow: in 30 over 15, out 100 over 0) reads its distances.
     #[test]
-    fn kit_reach_volumes_read_circular_depth_fade_and_lod() {
+    fn kit_reach_volumes_read_circular_and_lod() {
         let Some(kit) = kit(GameId::HaloReach) else { return };
         let tags = kit.tags();
         let read = |path: &str| {
@@ -542,8 +538,6 @@ mod tests {
         let headlights = later(&headlights);
         assert!(headlights.own_terms);
         assert_eq!(headlights.circular, Some([1.1, 2.0]));
-        assert!(headlights.shader.maps.iter().all(Option::is_none), "a disc samples no map");
-        assert_eq!(headlights.shader.depth_fade, Some(0.1));
         assert!(headlights.lod.is_none());
         let roof = read(r"levels\solo\m52\fx\roof_glow\roof_glow");
         let lod = later(&roof).lod.expect("lod enabled");
@@ -553,15 +547,15 @@ mod tests {
     }
 
     /// With `BLAM_TEST_H3EK`: Halo 3's volumes keep their map and have none of
-    /// Reach's disc, depth fade, lod or baked rows.
+    /// Reach's disc, lod or baked rows.
     #[test]
     fn kit_halo_3_volumes_keep_their_map() {
         let Some(kit) = kit(GameId::Halo3) else { return };
         let path = r"objects\characters\masterchief\fx\flashlight";
         let flashlight = kit.tags().runtime::<LightVolumeDefinition>((b"ltvl", path), &()).unwrap_or_else(|error| panic!("{path}: {error}"));
         let volume = later(&flashlight);
-        assert!(!volume.own_terms && volume.shader.maps[0].is_some());
-        assert!(volume.circular.is_none() && volume.shader.depth_fade.is_none() && volume.lod.is_none());
+        assert!(!volume.own_terms && volume.shader.map.is_some());
+        assert!(volume.circular.is_none() && volume.lod.is_none());
         assert!(volume.precompiled.is_none());
     }
 

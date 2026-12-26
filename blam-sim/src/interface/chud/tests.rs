@@ -294,6 +294,77 @@ fn halo_ces_unit_and_weapon_huds_read_their_elements() {
     assert!(!offsets.is_empty() && offsets != [[34.0, 6.0]], "{offsets:?}");
 }
 
+/// Most of Halo CE's crosshair colors have no alpha, which its blend takes as
+/// a color to add: it is read as the tag has it.
+#[test]
+fn halo_ces_crosshairs_keep_the_alpha_of_their_colors() {
+    use blam_tags_definitions::classic::weapon_hud_interface::WeaponHudInterfaceBlockStruct;
+    use blam_tags_definitions::runtime::TagStructDecode as _;
+
+    let Some((kit, folder)) = kit(GameId::HaloCe).zip(kit_root(GameId::HaloCe)) else { return };
+    let tags = kit.tags();
+    let mut without_alpha = 0;
+    for path in tags_under(&folder, &folder, "weapon_hud_interface") {
+        let tag = tags.tag((b"wphi", path.as_str())).unwrap_or_else(|error| panic!("{path}: {error}"));
+        let (stored, _) = WeaponHudInterfaceBlockStruct::decode_root(tag.root(), GameId::HaloCe);
+        without_alpha += stored.crosshairs.iter().flat_map(|crosshair| &crosshair.crosshair_overlays)
+            .filter(|overlay| overlay.default_color.0 >> 24 == 0).count();
+        let read = hud(&tags, *b"wphi", &path, ScreenMode::FullscreenWide);
+        for widget in read.collections.iter().filter(|group| group.base.name == "crosshair").flat_map(|group| &group.widgets) {
+            let at = widget.base.fields_at.as_ref().expect("a crosshair's fields");
+            let [(_, crosshair), (_, part)] = at.steps[..] else { panic!("{path}: {:?}", at.steps) };
+            if at.hud.is_some() {
+                continue;
+            }
+            let color = stored.crosshairs[crosshair].crosshair_overlays[part].default_color;
+            assert_eq!(widget.base.ce, Some(CeLook::Tint(super::argb_parts(color))), "{path}: {}", widget.base.name);
+        }
+    }
+    assert!(without_alpha >= 163, "{without_alpha} crosshair overlays without alpha");
+}
+
+/// The sniper rifle's angle ticks: two bitmaps multiplied over two statics,
+/// the second moved by the player's pitch and shown only zoomed in.
+#[test]
+fn halo_ces_sniper_ticks_follow_the_pitch_and_the_zoom() {
+    use super::hud_interfaces_halo1::MapBlend;
+
+    let Some(kit) = kit(GameId::HaloCe) else { return };
+    let hud = hud(&kit.tags(), *b"wphi", r"weapons\sniper rifle\sniper rifle", ScreenMode::FullscreenWide);
+    let overlays: Vec<_> = hud.collections.iter().flat_map(|collection| &collection.widgets).filter_map(|widget| match &widget.base.ce {
+        Some(CeLook::Multitexture(maps)) => Some((widget, maps)),
+        _ => None,
+    }).collect();
+    assert_eq!(overlays.len(), 2);
+    for (widget, maps) in overlays {
+        assert_eq!(widget.base.external_inputs[0], "camera pitch");
+        assert_eq!((maps.blends[0], maps.primary.wraps, maps.secondary.wraps), (MapBlend::Multiply, true, false));
+        assert!(maps.tertiary.is_none());
+        let shown = |pitch: f32, zoom: Option<&str>| {
+            let mut values = Values::default();
+            values.0.insert("camera pitch".to_owned(), pitch);
+            maps.shown(&values, &zoom.into_iter().map(str::to_owned).collect())[1]
+        };
+        let (level, up, down) = (shown(0.0, None), shown(1.5, Some("zoom lvl 1")), shown(-1.5, Some("zoom lvl 2")));
+        assert_eq!((level.fade, up.fade, down.fade), (0.0, 1.0, 1.0));
+        assert!((down.offset.j - up.offset.j - 1.0).abs() < 1e-5 && (level.offset.j - up.offset.j - 0.5).abs() < 1e-4, "{level:?} {up:?} {down:?}");
+    }
+}
+
+/// A scope's mask is a unit of the 640 by 480 screen for each of its own, and
+/// keeps its shape on a wide one.
+#[test]
+fn a_scope_mask_keeps_its_shape_on_a_wide_screen() {
+    use super::hud_interfaces_halo1::scope_mask_place;
+
+    let curvature = ce_hud_globals().curvature(ScreenMode::FullscreenWide);
+    let size = RealVector2d { i: 512.0, j: 256.0 };
+    let known = scope_mask_place(r"weapons\sniper rifle\bitmaps\sniper_scope_mask2", size, &curvature);
+    assert_eq!((known.across.i, known.down.j), (1024.0, 512.0));
+    let other = scope_mask_place(r"ui\mask", size, &curvature);
+    assert!((other.across.i - curvature.virtual_size.i * 0.8).abs() < 0.01 && other.down.j == 512.0, "{other:?}");
+}
+
 #[test]
 fn ce_meter_fields_use_unsigned_bytes_and_its_placement_does_not_mirror() {
     use blam_tags::{TagFieldData, TagFile, TagReferenceData};
@@ -565,7 +636,8 @@ fn halo_2_and_ce_widgets_name_the_fields_a_move_writes() {
 }
 
 /// Every game value that rests at nothing is spelled as a game's input
-/// list spells it, but the few Halo 2's shaders name themselves.
+/// list spells it, but the few Halo 2's shaders name themselves and Halo
+/// CE's flashlight, which its scopes read from the unit by no name.
 #[test]
 fn rest_values_are_named_as_the_games_name_them() {
     use blam_tags_definitions::classic::new_hud_definition::HudWidgetInputsStruct2Input1;
@@ -574,7 +646,8 @@ fn rest_values_are_named_as_the_games_name_them() {
     let lists = [HudWidgetInputsStruct2Input1::NAMES, ChudWidgetBase3ExternalInputA::NAMES, ChudWidgetStateData3ExternalInputA::NAMES];
     let shaders = [super::chud_layout::ELITE, "emblem_toggle_foreground", "hud_wp_theta", "hud_wp_os_amt"];
     for rest in super::chud_layout::AT_REST {
-        assert!(lists.iter().any(|names| names.contains(rest)) || shaders.contains(rest), "no game has {rest:?}");
+        let named = lists.iter().any(|names| names.contains(rest)) || shaders.contains(rest);
+        assert!(named || *rest == super::hud_interfaces_halo1::FLASHLIGHT, "no game has {rest:?}");
     }
 }
 

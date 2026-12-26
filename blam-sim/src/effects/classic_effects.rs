@@ -14,7 +14,7 @@
 
 use crate::bitmaps::bitmap_group_halo1::CeSecondaryMap;
 use crate::effects::effect_rules::EffectRules;
-use crate::effects::effect_world::{DecalRequest, PartKey, WorldStep};
+use crate::effects::effect_world::{DecalRequest, PartKey, PartLocation, WorldStep};
 use crate::effects::effects::definition::EffectPartKind;
 use crate::effects::effects::started::{EffectHost, StartedEffects};
 use crate::effects::effects_halo1::read::CeParticleDefinition;
@@ -23,7 +23,6 @@ use crate::effects::particle_systems_halo1::CeParticleSystemDefinition;
 use crate::effects::particle_systems_halo1::read::CeParticleState;
 use crate::effects::particle_systems_halo1::sim::ParticleSystems;
 use crate::effects::sort_bias::SortBias;
-use crate::effects::surroundings::Surroundings;
 use crate::game::game_clock::{SimClock, StepPolicy};
 use crate::game::game_time_halo1::{PRE_ROLL, STEP};
 use crate::math::random_math_halo1::CeRandom;
@@ -103,6 +102,13 @@ pub struct SpriteShader {
 }
 
 impl SpriteShader {
+    /// Whether it is an effect particle's, which dies when no view has drawn
+    /// it for some frames. Particle systems' don't.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn dies_unseen(&self) -> bool {
+        self.by_tag
+    }
+
     /// Of an effect particle with `radius`.
     pub(crate) fn of_particle(definition: &CeParticleDefinition, radius: f32) -> Self {
         Self { address: std::ptr::from_ref(definition).addr(), radius, by_tag: true }
@@ -243,6 +249,16 @@ impl Screen {
         ((side[0] / side[3] - middle[0] / middle[3]).abs() * self.half_width * 2.0).max(0.0)
     }
 
+    /// The diameter by which `render_particles` (0x673AF0) and what follows it
+    /// leave a particle out: over the distance along the view whichever way it
+    /// lies, 0.1 at least. So one behind the eye is measured like one in front.
+    pub fn particle_diameter(&self, center: [f32; 3], radius: f32) -> f32 {
+        let clip = |[x, y, z]: [f32; 3]| mat_vec(&self.to_clip, [x, y, z, 1.0]);
+        let middle = clip(center);
+        let side = clip(std::array::from_fn(|axis| center[axis] + self.frame.right[axis] * radius));
+        (side[0] - middle[0]).abs() * self.half_width * 2.0 / middle[3].abs().max(0.1)
+    }
+
     /// World units a pixel covers at `center`.
     pub fn pixel(&self, center: [f32; 3]) -> f32 {
         2.0 / self.diameter(center, 1.0).max(1e-4)
@@ -294,23 +310,68 @@ pub struct ClassicEffectWorld {
     streams: Streams,
     decals: Vec<DecalRequest>,
     active_clusters: ActiveClusters,
+    /// What the views draw, by which a particle no eye saw is counted.
+    drawn_clusters: ActiveClusters,
     /// The ticks of the effects.
     ticks: SimClock,
     /// The rendered frames.
     frames: SimClock,
 }
 
-/// The level's activation mask, shared by all views. A preview has no mask.
-#[derive(Default)]
-pub(crate) struct ActiveClusters(Option<HashSet<ClusterReference>>);
+/// The level's activation mask, shared by all views.
+#[derive(Debug, Clone, Default)]
+pub(crate) enum ActiveClusters {
+    /// A preview has no mask, and nothing is outside its map.
+    #[default]
+    Unmasked,
+    /// Every cluster of a level, for a view that shows them all.
+    Every,
+    Listed(HashSet<ClusterReference>),
+}
 
 impl ActiveClusters {
-    pub(crate) fn admits(&self, cluster: Option<ClusterReference>) -> bool {
-        self.0.as_ref().is_none_or(|active| cluster.is_some_and(|cluster| active.contains(&cluster)))
+    pub(crate) fn set(&mut self, clusters: &[ClusterReference]) {
+        if let Self::Listed(held) = self {
+            held.clear();
+            held.extend(clusters.iter().copied());
+        } else {
+            *self = Self::Listed(clusters.iter().copied().collect());
+        }
     }
 
-    pub(crate) fn admits_point(&self, around: &dyn Surroundings, point: [f32; 3]) -> bool {
-        self.0.is_none() || self.admits(around.cluster(point))
+    /// `None`: every cluster of the level.
+    pub(crate) fn set_level(&mut self, clusters: Option<&[ClusterReference]>) {
+        match clusters {
+            Some(clusters) => self.set(clusters),
+            None => *self = Self::Every,
+        }
+    }
+
+    /// No mask: every cluster is active.
+    pub(crate) fn clear(&mut self) {
+        *self = Self::Unmasked;
+    }
+
+    pub(crate) fn admits_all(&self) -> bool {
+        matches!(self, Self::Unmasked)
+    }
+
+    pub(crate) fn admits(&self, cluster: Option<ClusterReference>) -> bool {
+        match self {
+            Self::Unmasked => true,
+            Self::Every => cluster.is_some(),
+            Self::Listed(active) => cluster.is_some_and(|cluster| active.contains(&cluster)),
+        }
+    }
+
+    /// Whether an effect that stands at `location` is awake; one whose place
+    /// nobody can look up is.
+    pub(crate) fn admits_location(&self, location: PartLocation) -> bool {
+        match location {
+            PartLocation::Unknown => true,
+            PartLocation::Outside => self.admits(None),
+            PartLocation::Cluster(cluster) => self.admits(Some(cluster)),
+        }
     }
 }
 
@@ -345,12 +406,23 @@ impl ClassicEffectWorld {
         self.widgets.replace(family, widgets);
     }
 
-    /// Set the union of the views' active clusters for this level. An empty
-    /// set means no cluster is active; an opened preview leaves the mask unset.
-    pub fn set_active_clusters(&mut self, clusters: &[ClusterReference]) {
-        let active = self.active_clusters.0.get_or_insert_with(HashSet::new);
-        active.clear();
-        active.extend(clusters.iter().copied());
+    /// Set the union of the views' active clusters for this level; `None`
+    /// where a view shows every cluster. An empty set means no cluster is
+    /// active; an opened preview leaves the mask unset.
+    pub fn set_active_clusters(&mut self, clusters: Option<&[ClusterReference]>) {
+        self.active_clusters.set_level(clusters);
+    }
+
+    /// Set the union of the clusters the views draw (0x673AF0); `None` where
+    /// one draws them all.
+    pub fn set_drawn_clusters(&mut self, clusters: Option<&[ClusterReference]>) {
+        self.drawn_clusters.set_level(clusters);
+    }
+
+    /// Whether `cluster` is active, and whether it is drawn.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn masks(&self, cluster: ClusterReference) -> [bool; 2] {
+        [&self.active_clusters, &self.drawn_clusters].map(|clusters| clusters.admits(Some(cluster)))
     }
 
     pub(crate) fn step(&mut self, cx: &WorldStep<'_>) {
@@ -358,7 +430,7 @@ impl ClassicEffectWorld {
         if cx.states.objects().game != GameId::HaloCe || !time.is_finite() {
             return;
         }
-        let Self { effects, systems, widgets, streams, decals, active_clusters, ticks, frames } = self;
+        let Self { effects, systems, widgets, streams, decals, active_clusters, drawn_clusters, ticks, frames } = self;
         let policy = &EffectRules::HALO1.step;
         let anew = frames.last().is_none_or(|last| time < last);
         if anew {
@@ -386,7 +458,7 @@ impl ClassicEffectWorld {
         frames.advance(time, 0, &StepPolicy::PerFrame, 0.0, &mut || {}, &mut |now, dt| systems.step(cx, now, dt, streams, active_clusters));
         // How far the frame is into the next tick.
         let share = ticks.last().map_or(1.0, |last| (time - last) / f64::from(STEP)).clamp(0.0, 1.0);
-        effects.show(cx, share as f32, active_clusters);
+        effects.show(cx, share as f32, drawn_clusters);
         widgets.step(cx);
     }
 
@@ -544,6 +616,13 @@ mod tests {
         let far = screen_diameter(&view, [4.0, 0.0, 0.0], right, 0.5);
         assert!((far - 25.0).abs() < 0.01, "{far}");
         assert_eq!(screen_diameter(&view, [-2.0, 0.0, 0.0], right, 0.5), f32::INFINITY);
+        // A particle behind the eye is as big as one in front.
+        let screen = Screen::of(&view);
+        for place in [2.0, -2.0] {
+            let size = screen.particle_diameter([place, 0.0, 0.0], 0.5);
+            assert!((size - 50.0).abs() < 0.01, "{size}");
+        }
+        assert!((screen.particle_diameter([0.0; 3], 0.5) - 1000.0).abs() < 0.1, "no nearer than 0.1");
     }
 
     /// Halo CE Sapien 0x672D1D to 0x672D55: a view draws eleven sprites that
@@ -611,12 +690,17 @@ mod tests {
         let active = ClusterReference { bsp: 0, cluster: 1 };
         let inactive = ClusterReference { bsp: 0, cluster: 2 };
         assert!(world.active_clusters.admits(None), "an opened effect has no cluster");
-        world.set_active_clusters(&[active]);
+        world.set_active_clusters(Some(&[active]));
         assert!(world.active_clusters.admits(Some(active)));
         assert!(!world.active_clusters.admits(Some(inactive)));
         assert!(!world.active_clusters.admits(None));
-        world.set_active_clusters(&[]);
+        world.set_active_clusters(Some(&[]));
         assert!(!world.active_clusters.admits(Some(active)), "the previous frame's activation does not persist");
+        // With all clusters shown nothing in the level is hidden, and outside
+        // the map is still outside.
+        world.set_active_clusters(None);
+        assert!(world.active_clusters.admits(Some(active)) && world.active_clusters.admits(Some(inactive)));
+        assert!(!world.active_clusters.admits(None));
     }
 
     /// A sprite two wide and two high, standing on z 0 at `x`.

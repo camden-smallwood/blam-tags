@@ -1,4 +1,4 @@
-//! Halo CE antenna link physics.
+//! Halo CE and Halo 2 antenna link physics.
 
 /// What `antenna_render_proper` measures an antenna's `falloff pixels` and
 /// `cutoff pixels` against: a constant (`flt_A2AFDC` in MCC tag_test), not
@@ -34,7 +34,7 @@ impl Chain {
         &self.places
     }
 
-    /// 0x734E30: pin the first point, then move, constrain and spring each
+    /// 0x734E30, Halo 2's 0xA66FA0 the same: pin the first point, then move, constrain and spring each
     /// endpoint in order. The spring coefficient uses the endpoint's row,
     /// with the final endpoint reusing the last row.
     pub(super) fn step(&mut self, def: &AntennaDefinition, marker: [f32; 3], mut forward: [f32; 3], around: &dyn Surroundings, time: f64, dt: f32) {

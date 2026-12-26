@@ -16,13 +16,17 @@
 //! | Reach | a 4×4 pattern laid over the screen ([`rasterizer_stipple_reach`](crate::rasterizer::rasterizer_stipple_reach)) | 0x07 | 0xF8 | 4 |
 //! | Halo 4, Halo 2 Anniversary | a 16 step pattern laid over the screen | 0x0F | 0xF0 | 15 |
 
+#[cfg(test)]
 use blam_shade::stage::ShaderId;
 use wgpu::{CompareFunction as C, StencilOperation as O};
 
 use crate::rasterizer::rasterizer_states::{CompareKey, CullKey, PassState, StencilKey};
 use crate::rasterizer::rasterizer_stipple_reach::set_fade_byte;
+#[cfg(test)]
 use crate::render::render_frame_ids::StageId;
-use crate::render::render_stages::{FullScreenShader, FullScreenStage, StageDesc, StippleMode, TargetRef, TargetSet};
+use crate::render::render_stages::StippleMode;
+#[cfg(test)]
+use crate::render::render_stages::{FullScreenShader, FullScreenStage, StageDesc, TargetRef, TargetSet};
 
 /// The bits Halo 3's mode 16 tests: the dither, against the fade.
 pub(crate) const HALO3_DITHER_BITS: u32 = 0x1F;
@@ -75,6 +79,35 @@ fn both_faces(compare: C, operations: [O; 3], read_mask: u32, write_mask: u32) -
     let [pass_op, fail_op, depth_fail_op] = operations;
     let face = wgpu::StencilFaceState { compare, fail_op, depth_fail_op, pass_op };
     StencilKey::new(&wgpu::StencilState { front: face, back: face, read_mask, write_mask })
+}
+
+/// Halo 3's modes round a shadow's box (Sapien `0x14080B2A0`; ODST's are the
+/// same, `0x1408B7067`), all with the reference [`SHADOW_VOLUME_MARK`]. Between
+/// them the mark stands where a surface is inside the box, and there alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ShadowVolumeMode {
+    /// 2, the box's far faces: marks the surfaces in front of them.
+    FarFaces,
+    /// 3, its near faces: takes the mark off the surfaces in front of them.
+    NearFaces,
+    /// 6 and 13: draws where the mark is and takes it off.
+    Marked,
+}
+
+/// The reference of every [`ShadowVolumeMode`].
+pub(crate) const SHADOW_VOLUME_MARK: u32 = 0x40;
+/// The bits they write: the mark, and the dither below it.
+const SHADOW_VOLUME_BITS: u32 = 0x7F;
+
+impl ShadowVolumeMode {
+    pub(crate) fn key(self) -> StencilKey {
+        let (compare, operations, read_mask) = match self {
+            Self::FarFaces => (C::Always, [O::Zero, O::Zero, O::Replace], 0x00),
+            Self::NearFaces => (C::Equal, [O::Keep, O::Keep, O::Zero], 0xFF),
+            Self::Marked => (C::Equal, [O::Zero, O::Keep, O::Keep], 0xFF),
+        };
+        both_faces(compare, operations, read_mask, SHADOW_VOLUME_BITS)
+    }
 }
 
 /// ODST's modes for the fade, the decals and the VISR (`set_stencil_mode`
@@ -263,7 +296,8 @@ pub(crate) fn pattern_state(write_mask: u32) -> PassState {
 }
 
 /// The stage that lays `reference` under `write_mask` where `shader` keeps the
-/// pixel ([`pattern_state`]).
+/// pixel ([`pattern_state`]), for the tests of the frame.
+#[cfg(test)]
 pub(crate) fn pattern_stage(shader: ShaderId, write_mask: u32, reference: u32) -> StageDesc {
     StageDesc {
         targets: TargetSet { depth: Some(TargetRef::Depth), ..TargetSet::default() },
@@ -308,6 +342,23 @@ mod tests {
             _ => stored,
         };
         passes.then_some((stored & !state.write_mask) | (written & state.write_mask))
+    }
+
+    #[test]
+    fn a_shadow_volume_marks_what_is_inside_and_takes_the_dither_off() {
+        let mode = |mode: ShadowVolumeMode| row(mode.key());
+        assert_eq!(mode(ShadowVolumeMode::FarFaces), (C::Always, O::Zero, O::Zero, O::Replace, 0x00, 0x7F));
+        assert_eq!(mode(ShadowVolumeMode::NearFaces), (C::Equal, O::Keep, O::Keep, O::Zero, 0xFF, 0x7F));
+        assert_eq!(mode(ShadowVolumeMode::Marked), (C::Equal, O::Zero, O::Keep, O::Keep, 0xFF, 0x7F));
+        // Behind the far faces they pass the depth test: no mark, no dither.
+        let behind = draw(ShadowVolumeMode::FarFaces.key(), SHADOW_VOLUME_MARK, 0x35).unwrap();
+        assert_eq!(behind, 0);
+        assert_eq!(draw(ShadowVolumeMode::Marked.key(), SHADOW_VOLUME_MARK, behind), None);
+        // Inside, the near faces pass it and keep the mark for one draw.
+        let inside = draw(ShadowVolumeMode::NearFaces.key(), SHADOW_VOLUME_MARK, SHADOW_VOLUME_MARK).unwrap();
+        assert_eq!(inside, SHADOW_VOLUME_MARK);
+        assert_eq!(draw(ShadowVolumeMode::Marked.key(), SHADOW_VOLUME_MARK, inside), Some(0));
+        assert_eq!(inside & HALO3_DITHER_BITS, 0);
     }
 
     #[test]

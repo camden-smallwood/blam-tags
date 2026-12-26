@@ -5,17 +5,18 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use blam_shade::interface::TextureKind;
-use blam_sim::effects::effect_world::PartKey;
+use blam_sim::effects::effect_world::{PartKey, PartLocation};
 use blam_sim::effects::effects::started::{EffectHost, RunId};
 use blam_sim::effects::flare_world::{FlareSourceKind, RunningFlare};
 use blam_sim::effects::lens_flares::{FlareInput, FlareMath, LensFlareDefinition};
 use blam_sim::objects::light_definitions::{LightDefinition, LitLight};
 use blam_sim::objects::light_locations::LightListing;
 use blam_sim::objects::light_priority::LightPriority;
+use blam_sim::objects::lights::LightSource;
 use blam_sim::objects::object_placement::ObjectOrigin;
-use blam_sim::render::camera_fx_settings::{ExposureStops, SelfIllum, WHITE_POINT_SCALE};
 use blam_sim::render::render_lens_flares::{FlareListing, LaterLevelFlares, LevelFlare};
 use blam_sim::render::render_lens_flares_halo2::Halo2LevelFlares;
+use blam_sim::render::render_lights::{halo3_gives_light, halo3_light_priority};
 use blam_sim::render::render_view::View;
 use blam_sim::render_methods::render_method_forms::BitmapUse;
 use blam_sim::structures::cluster_partitions::{MAXIMUM_CLUSTERS_PER_OBJECT, casts_lightmap_shadow, object_clusters_in_sphere};
@@ -38,15 +39,14 @@ use crate::render::render_layer_filter::Layer;
 use crate::render::render_lens_flares::patches;
 use crate::render::render_lens_flares_halo1::CeLevelFlares;
 use crate::render::render_lens_flares_halo4::transition_steps;
-use crate::render::render_quad_batches::{FlareTexels, QuadKey, QuadList, QuadLook, QuadProgram, QuadRecord, QuadSource, quad_indices, quad_mesh};
+use crate::render::render_quad_batches::{FlareTexels, QuadKey, QuadList, QuadLook, QuadProgram, QuadRecord, QuadShaders, quad_indices, quad_mesh};
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_sort::SortKey;
 use crate::render::render_stages::{
     Content, DrawOrder, DrawStage, PassFilter, Read, Select, StageDesc, StageView, TargetDesc, TargetRef, TargetSet, ViewIndices,
 };
-use crate::render::render_view_features::{FeatureGame, FlaresView};
+use crate::render::render_view_features::{CollectedLight, CollectedLights, FeatureGame, FlaresView};
 use crate::render::render_visibility::{VisibleLevel, VisibleSet};
-use crate::render::screen_picture_end::screen_sample;
 use crate::render::views::game_views::{
     Halo1Game, Halo1View, Halo1ViewState, Halo2Game, Halo2View, Halo2ViewState, Halo3Game, Halo3View, Halo3ViewState, Halo4Game, Halo4View, Halo4ViewState,
     ReachGame, ReachView, ReachViewState,
@@ -288,6 +288,12 @@ fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
     a.into_iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum::<f32>().sqrt()
 }
 
+/// Whether the view submits a flare that hangs from `light`; one that hangs from
+/// none needs no place.
+fn has_place(lights: Option<&CollectedLights>, light: Option<CollectedLight>) -> bool {
+    lights.zip(light).is_none_or(|(lights, light)| lights.has(light))
+}
+
 enum LevelFlares {
     Ce(CeLevelFlares),
     H2(Halo2LevelFlares),
@@ -308,6 +314,13 @@ impl LevelFlares {
             Self::Ce(level) => level.input(at, view.position, time),
             Self::H2(level) => level.input(at, view.position, time),
             Self::Later(level) => level.input(at, view, time),
+        }
+    }
+
+    fn light_of(&self, at: usize) -> Option<LightSource> {
+        match self {
+            Self::Ce(_) | Self::H2(_) => None,
+            Self::Later(level) => level.light_of(at),
         }
     }
 }
@@ -336,6 +349,13 @@ struct ReflectionMaterial {
     curve_steps: u32,
 }
 
+/// Whether Halo 2 leaves an effect on `host` awake whatever the PVS. `owned`: its
+/// cluster owns the sky the camera's cluster sees. The game asks whether the
+/// effect has an object as well (0x701536 to 0x70153C).
+fn kept_by_sky(host: Option<&EffectHost>, owned: bool) -> bool {
+    owned && matches!(host, Some(EffectHost::Object(_)))
+}
+
 impl FlareFeature {
     pub fn load(cx: &LoadCx<'_>, sink: &mut SceneSink) -> Result<Option<Self>, LoadError> {
         let game = cx.known_game()?;
@@ -351,7 +371,9 @@ impl FlareFeature {
         let mut program = QuadProgram::new();
         let mut definitions = HashMap::new();
         let mut slots = Vec::new();
-        let textures = &cx.materials()?.textures;
+        let build = cx.materials()?;
+        let textures = build.textures;
+        let mut shaders = QuadShaders::new(build);
         let level_definitions = level.iter().flat_map(|level| level.flares()).map(|flare| &flare.flare.definition);
         let runnable = cx.effects.runnable();
         for definition in level_definitions.chain(runnable.flares.iter()) {
@@ -362,7 +384,7 @@ impl FlareFeature {
                     let tag = cx.tags.noted(cx.tags.key(tag))?;
                     let image = textures.get(cx.tags, &BitmapUse::Tag(tag), u32::from(image), TextureKind::D2, SamplerState::LINEAR_CLAMP)?;
                     let depth_tested = definition.rules.math == FlareMath::Halo2 && reflection.flags.occluded_by_solid_objects;
-                    let source = QuadSource { look: QuadLook::Flare { depth_tested }, image, second: None };
+                    let source = shaders.source(QuadLook::Flare { depth_tested }, image, None)?;
                     let key = program.key(sink, &source);
                     if !slots.iter().any(|&(known, _)| known == key) {
                         let material = program.material(key)?;
@@ -391,9 +413,10 @@ impl FlareFeature {
         Ok((!definitions.is_empty()).then_some(Self { game, level, counter: FlareCounter::for_game(game), definitions, slots, portals }))
     }
 
-    fn view_of<G: FeatureGame>(&self, cx: &ViewContext<'_>, out: &G::View, sky: Option<u16>, sky_fade: f32) -> FlaresView {
+    /// `lights`: Halo 3 and ODST submit a light's flare from the lights the view
+    /// collected and from no other.
+    fn view_of(&self, cx: &ViewContext<'_>, sky: Option<u16>, sky_fade: f32, lights: Option<&CollectedLights>) -> FlaresView {
         let view = &cx.input.view;
-        let exposure = self.exposure::<G>(cx, out);
         let mut draws = Vec::new();
         let mut quads = QuadList::default();
         let mut sprites = Vec::new();
@@ -427,17 +450,12 @@ impl FlareFeature {
                             Some(_) | None => reflected.push((curve, at..at + 1)),
                         }
                     }
-                    let mut record = QuadRecord::flare(sprite, lens, FlareTexels { texels, expected: [1.0; 2] });
-                    // ILLUM_EXPOSURE multiplies the whole flare, including
-                    // the hot center, without saturating its alpha first.
-                    for channel in record.color[..3].iter_mut().chain(&mut record.tint[..3]) {
-                        *channel *= exposure;
-                    }
+                    let record = QuadRecord::flare(sprite, lens, FlareTexels { texels });
                     quads.push(material.key, sort, record);
                 }
             }
             // Keep queries for flares without a drawable reflection as well:
-            // their sun glow can still read the count.
+            // Halo 2's sun glow still asks for the count.
             let pace = lens.rules.easing.map(|easing| {
                 let rise = if lens.flags.quick_fade_in { easing.quick_rise } else { easing.rise };
                 let fall = if lens.flags.quick_fade_out { easing.quick_fall } else { easing.fall };
@@ -449,7 +467,8 @@ impl FlareFeature {
         };
         if let (Some(visible), Some(level)) = (cx.visible, &self.level) {
             for (index, placed) in level.flares().iter().enumerate() {
-                if placed.listing.listed(view, visible, sky)
+                if has_place(lights, level.light_of(index).map(CollectedLight::Level))
+                    && placed.listing.listed(view, visible, sky)
                     && let Some(mut input) = level.input(index, view, cx.time)
                 {
                     if self.game == GameId::Halo2 && matches!(placed.listing, FlareListing::Sky(_)) {
@@ -460,10 +479,16 @@ impl FlareFeature {
             }
         }
         let effect_pvs = self.effect_pvs(cx, cx.sim.effects.flares.iter().any(|flare| flare.source == FlareSourceKind::Effect));
-        for flare in cx.sim.effects.flares.iter().filter(|flare| self.live_listed(cx, flare, sky, effect_pvs.as_deref())) {
+        for flare in cx.sim.effects.flares.iter() {
+            let light = (flare.source == FlareSourceKind::Light).then_some(CollectedLight::Running(flare.key));
+            if !has_place(lights, light) || !self.live_listed(cx, flare, sky, effect_pvs.as_deref()) {
+                continue;
+            }
+            #[cfg(test)]
+            crate::harness::drawn_parts::note(crate::harness::drawn_parts::DrawnKind::Flare, flare.key);
             add(flare, flare.input);
         }
-        // Base shares are contiguous, including the ones the sun glow uses.
+        // Base shares are contiguous, including the ones Halo 2's sun glow asks for.
         // The subsequent texels are derived from those counts without drawing
         // another occlusion square for each reflection or its mirror.
         for (_, range) in draws.iter().flat_map(|draw| &draw.reflected) {
@@ -472,45 +497,43 @@ impl FlareFeature {
             }
             next_texel += 1;
         }
-        FlaresView { draws, quads: Arc::new(quads) }
-    }
-
-    fn exposure<G: FeatureGame>(&self, cx: &ViewContext<'_>, out: &G::View) -> f32 {
-        let Some(fx) = G::camera_effects(out) else { return 1.0 };
-        let illum = SelfIllum { preferred: fx.self_illum_preferred, scale: fx.self_illum_scale };
-        let stops = cx.exposure.stops;
-        let boosted = ExposureStops { stops: stops + screen_sample(cx).settings.stops(), illum };
-        match self.game {
-            GameId::Halo3 | GameId::Halo3Odst => ExposureStops { stops, illum }.alt_exposure()[0] * boosted.stops.exp2() * WHITE_POINT_SCALE,
-            GameId::HaloReach => boosted.alt_exposure()[1],
-            GameId::Halo4 | GameId::Halo2Amp => boosted.alt_exposure()[1] * WHITE_POINT_SCALE,
-            GameId::HaloCe | GameId::Halo2 | GameId::Halo5 | GameId::CampaignEvolved => 1.0,
-        }
+        FlaresView { draws, quads: Arc::new(quads), watches: Vec::new() }
     }
 
     /// The stored PVS row that chooses which effects submit their flares, in
     /// the games where that is how they are chosen ([`Self::effect_seen`]).
     /// `None`: the walk decides, or there is no effect's flare to choose.
     fn effect_pvs(&self, cx: &ViewContext<'_>, any_effect: bool) -> Option<Arc<[ClusterReference]>> {
-        if !any_effect || !matches!(self.game, GameId::Halo2 | GameId::Halo4 | GameId::Halo2Amp) {
+        if !any_effect || !matches!(
+            self.game,
+            GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp
+        ) {
             return None;
         }
-        effect_pvs_row(self.portals.as_deref()?, cx.visible?.start, cx.input.all_clusters)
+        let start = cx.visible?.start;
+        match cx.world.assets.visibility.as_deref() {
+            Some(level) => level.effect_pvs_row(start, cx.input.all_clusters),
+            None => effect_pvs_row(self.portals.as_deref()?, start, cx.input.all_clusters),
+        }
     }
 
-    /// Whether an effect's flare is submitted, in Halo 2, Halo 4 and Halo 2
-    /// Anniversary. An effect is in no view's collection: `effect_update`
+    /// Whether an effect's flare is submitted, from Halo 2 to Halo 4 and in
+    /// Halo 2 Anniversary. An effect is in no view's collection: `effect_update`
     /// marks it dormant when the cluster of its location is not in
     /// `game_globals->cluster_pvs`, the PVS row of the editor camera's
     /// cluster whichever way the camera looks ([`effect_pvs_row`]), and a
     /// dormant effect submits no flare (Halo 4 Sapien 0x140653A90 sets the
-    /// bit, 0x140651740 skips its parts' flares at 0x14065199B; Halo 2
+    /// bit, 0x140651740 skips its parts' flares at 0x14065199B; Reach Sapien
+    /// 0x1405C49D0 sets it, 0x1405C37B0 skips the flares; Halo 3 Sapien
+    /// 0x1404FB1C0 sets it, 0x1404FA290 skips them; ODST Sapien 0x140562DF0 and
+    /// 0x140561EA0; Halo 2
     /// Anniversary 0x140651970; Halo 2 Sapien 0x7014C0 sets it, 0x701F00
     /// skips it at 0x701F45, the row by `game_get_cluster_pvs` 0x5E76B0 from
     /// the camera's cluster at 0x5E6528).
     ///
-    /// Halo 4 and Halo 2 Anniversary: an effect on an object is located with
-    /// the object's ultimate parent (0x14064CEC0 through 0x141210A60); one
+    /// From Halo 3 on, an effect on an object is located with the object's
+    /// ultimate parent (Halo 3 0x1404F6DA0; Halo 4 0x14064CEC0 through
+    /// 0x141210A60); one
     /// `through walls` is never dormant, and one without a location always
     /// is (0x14064E1D0).
     ///
@@ -520,10 +543,11 @@ impl FlareFeature {
     /// parent is out of the map (0x700DB8); a world effect is located at its
     /// first location's point when it is made (0x6FC1C9). An effect without a
     /// location is dormant too (0x70151C jumps with the dormant answer set).
-    /// Halo 2 has no `through walls` test there, but an effect with no object
+    /// Halo 2 has no `through walls` test there, but an effect on an object
     /// located in the cluster that owns the sky the camera's cluster sees is
     /// never dormant ([`Halo2LevelFlares::owns_visible_sky`], 0x81D870 at
-    /// 0x70152C).
+    /// 0x70152C; the object at 0x701536 to 0x70153C). One on no object goes by
+    /// the PVS there as anywhere.
     ///
     /// Not modelled, because they never differ in an editor that plays no
     /// cinematic: the second cluster set (Halo 4 definition flag bit 20 picks
@@ -543,6 +567,10 @@ impl FlareFeature {
             return true;
         }
         let location = match run.map(|run| &run.host) {
+            Some(EffectHost::Object(host)) if !halo2 => match cx.sim.effects.started.location_on(host.object, state) {
+                PartLocation::Cluster(cluster) => Some(cluster),
+                PartLocation::Outside | PartLocation::Unknown => None,
+            },
             Some(EffectHost::Object(host)) => {
                 let root = state.objects().get(host.object).map_or(host.object, |row| row.root);
                 state.objects().get(root).and_then(|_| state.row(root).cluster)
@@ -550,10 +578,9 @@ impl FlareFeature {
             Some(EffectHost::World { cluster, .. }) if halo2 => (*cluster).or(flare.cluster),
             Some(EffectHost::World { .. } | EffectHost::Flight { .. }) | None => flare.cluster,
         };
-        let objectless = !matches!(run.map(|run| &run.host), Some(EffectHost::Object(_)));
-        if let (Some(LevelFlares::H2(level)), Some(cluster), true) = (&self.level, location, objectless)
-            && level.owns_visible_sky(cluster, cx.visible.and_then(|visible| visible.start))
-        {
+        let camera = cx.visible.and_then(VisibleLevel::camera_cluster);
+        let owned = matches!((&self.level, location), (Some(LevelFlares::H2(level)), Some(cluster)) if level.owns_visible_sky(cluster, camera));
+        if kept_by_sky(run.map(|run| &run.host), owned) {
             return true;
         }
         location.is_some_and(|cluster| pvs.contains(&cluster))
@@ -599,12 +626,18 @@ impl FlareFeature {
                 let uses_priority = matches!(self.game, GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp);
                 let priority_visible = !uses_priority || light.policy.never_priority_cull
                     || light.policy.priority.is_none_or(|priority| priority.weight(far, sphere.radius) > 0.0);
-                let in_fade = match (lights.definition(flare.key).map(Arc::as_ref), light.lit.as_ref()) {
-                    (Some(LightDefinition::Halo2(definition)), Some(LitLight::Halo2(lit))) => definition.fade(lit, view.position) > 1e-4,
-                    _ => lights.camera_fade(flare.key, distance(view.position, flare.input.position)) > 1e-4,
+                let shown = match (lights.definition(flare.key).map(Arc::as_ref), light.lit.as_ref()) {
+                    (Some(LightDefinition::Halo3(definition)), Some(LitLight::Halo3(lit))) => {
+                        let (_, distance_fade) = halo3_light_priority(definition.priority, &lit.size_sphere(), view);
+                        !definition.first_person_only && halo3_gives_light(lit.color, distance_fade)
+                    }
+                    _ => lights.flare_fade(flare.key, view.position) > 1e-4,
                 };
-                priority_visible && in_fade
+                priority_visible && shown
             }
+            // Halo 2 queues those of an object it collected and of its children
+            // (0x8210B0, 0x8208A0), wherever a child itself stands.
+            FlareSourceKind::Attachment if self.game == GameId::Halo2 && visible.walk.is_some() => visible.collected_carrier(state, flare.object),
             FlareSourceKind::Attachment => flare.object.is_some_and(|object| {
                 let root = state.objects().get(object).map_or(object, |row| row.root);
                 let row = state.row(root);
@@ -634,7 +667,7 @@ impl FlareFeature {
                         let casts = casts_lightmap_shadow(state.objects(), root);
                         object_clusters_in_sphere(portals, start, state.attached_sphere(root), casts, MAXIMUM_CLUSTERS_PER_OBJECT)
                             .into_iter()
-                            .any(|cluster| cluster_listed(cluster, &row.sphere, visible))
+                            .any(|cluster| cluster_listed(cluster, &state.attached_sphere(root), visible))
                     }
                     None => cluster_listed(start, &row.sphere, visible),
                 }
@@ -677,7 +710,7 @@ impl FlareFeature {
         }
         // An empty count also drops this view's history for absent flares.
         let reflected = flares.draws.iter().flat_map(|draw| draw.reflected.iter().map(|(curve, _)| *curve)).collect();
-        let mut count = StageDesc::hook(StageId::FlareCount, Arc::new(self.counter.of(queries).with_reflections(reflected)));
+        let mut count = StageDesc::hook(StageId::FlareCount, Arc::new(self.counter.of(queries).with_reflections(reflected).watching(flares.watches.clone())));
         count.targets.color.push(COUNTS);
         count.content = Content::Overwrite;
         count.reads.push((TargetRef::Depth, Read::Sample));
@@ -735,10 +768,10 @@ impl LayerOutput for FlareFeature {
 }
 
 macro_rules! feature {
-    ($game:ty, $view:ty, $state:ty, $slot:path, $sky_fade:expr) => {
+    ($game:ty, $view:ty, $state:ty, $slot:path, $sky_fade:expr, $lights:expr) => {
         impl FrameFeature<$game> for FlareFeature {
             fn view(&self, cx: &ViewContext<'_>, _state: &mut $state, out: &mut $view) {
-                let flares = self.view_of::<$game>(cx, out, out.sky, ($sky_fade)(&*out));
+                let flares = self.view_of(cx, out.sky, ($sky_fade)(&*out), ($lights)(&*out).as_ref());
                 *<$game as FeatureGame>::flares_mut(out) = flares;
             }
 
@@ -757,11 +790,11 @@ macro_rules! feature {
     };
 }
 
-feature!(Halo1Game, Halo1View, Halo1ViewState, Halo1Slot::LensFlares, |_| 0.0);
-feature!(Halo2Game, Halo2View, Halo2ViewState, Halo2Slot::LensFlares, |view: &Halo2View| view.fog.sky_alpha);
-feature!(Halo3Game, Halo3View, Halo3ViewState, Halo3Slot::LensFlares, |_| 0.0);
-feature!(ReachGame, ReachView, ReachViewState, ReachSlot::LensFlares, |_| 0.0);
-feature!(Halo4Game, Halo4View, Halo4ViewState, Halo4Slot::LensFlares, |_| 0.0);
+feature!(Halo1Game, Halo1View, Halo1ViewState, Halo1Slot::LensFlares, |_| 0.0, |_| None);
+feature!(Halo2Game, Halo2View, Halo2ViewState, Halo2Slot::LensFlares, |view: &Halo2View| view.fog.sky_alpha, |_| None);
+feature!(Halo3Game, Halo3View, Halo3ViewState, Halo3Slot::LensFlares, |_| 0.0, |view: &Halo3View| view.lights.collected.clone());
+feature!(ReachGame, ReachView, ReachViewState, ReachSlot::LensFlares, |_| 0.0, |_| None);
+feature!(Halo4Game, Halo4View, Halo4ViewState, Halo4Slot::LensFlares, |_| 0.0, |_| None);
 
 #[cfg(test)]
 mod tests {
@@ -999,6 +1032,18 @@ mod tests {
         flares.iter().map(|flare| feature.live_listed(&cx, flare, None, effect_pvs.as_deref())).collect()
     }
 
+    /// Halo 3 Sapien `0x140840B70` submits the flares of the collected lights.
+    #[test]
+    fn a_light_without_a_place_in_the_view_has_no_flare() {
+        let placed = |index| CollectedLight::Level(LightSource::Scenario(index));
+        let running = |slot| CollectedLight::Running(PartKey { run: 0, slot });
+        let lights = CollectedLights::new((0..60).map(placed).chain([running(0)]));
+        assert!(has_place(Some(&lights), Some(placed(59))) && has_place(Some(&lights), Some(running(0))), "however many there are");
+        assert!(!has_place(Some(&lights), Some(running(1))), "one never collected");
+        assert!(has_place(Some(&lights), None), "a flare of no light");
+        assert!(has_place(None, Some(running(1))), "a view that collects no lights leaves none out");
+    }
+
     /// Halo 2: a scenario light's flare follows the clusters its light is
     /// listed in, an object's attachment the cluster of that object itself
     /// (`light_submit_lens_flares` by the lights the view collected, M
@@ -1121,10 +1166,23 @@ mod tests {
         PortalGraph { family: Some(GameFamily::Reach), ..g }
     }
 
-    /// Halo 2, Halo 4 and Halo 2 Anniversary submit an effect's flare while
+    /// Halo 2 0x701536 to 0x70153C: in the cluster that owns the visible sky it is
+    /// the effect with an object that stays awake.
+    #[test]
+    fn the_sky_keeps_only_an_effect_on_an_object_awake() {
+        use blam_sim::objects::object_markers::{Follow, MarkerAt};
+        let on_object = EffectHost::Object(MarkerAt { object: ObjectIndex(0), marker: None, node: 0, local: IDENTITY_TRANSFORM, follow: Follow::Node });
+        let on_none = EffectHost::World { frame: IDENTITY_TRANSFORM, cluster: Some(at(1)) };
+        assert!(kept_by_sky(Some(&on_object), true));
+        assert!(!kept_by_sky(Some(&on_object), false));
+        assert!(!kept_by_sky(Some(&on_none), true));
+        assert!(!kept_by_sky(None, true));
+    }
+
+    /// Every game from Halo 2 to Halo 4 submits an effect's flare while
     /// the cluster of its location is in the stored PVS row of the camera's
     /// cluster, whatever the portal walk reached (`effect_update`: H2 Sapien
-    /// 0x7014C0, H4 Sapien 0x140653A90, H2AMP Sapien 0x140651970). The camera
+    /// 0x7014C0, H3 Sapien 0x1404FB1C0, ODST Sapien 0x140562DF0, Reach Sapien 0x1405C49D0, H4 Sapien 0x140653A90, H2AMP Sapien 0x140651970). The camera
     /// stands in cluster 0; the walk reached clusters 0 and 1.
     #[test]
     fn an_effects_flare_follows_the_cameras_pvs_not_the_walk() {
@@ -1135,7 +1193,7 @@ mod tests {
             running(FlareSourceKind::Effect, None, None),
         ];
         let walked = VisibleLevel { start: Some(at(0)), ..reached(&[0, 1]) };
-        for game in [GameId::Halo4, GameId::Halo2Amp] {
+        for game in [GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach, GameId::Halo4, GameId::Halo2Amp] {
             let listed = listed_in(&world_of(game), &three_rooms_feature(game), &flares, &walked);
             assert_eq!(listed, [true, false, true, false], "{game:?}: an effect without a location is dormant");
         }
@@ -1146,10 +1204,6 @@ mod tests {
         let nowhere = VisibleLevel { start: None, ..reached(&[0, 1]) };
         let listed = listed_in(&world_of(GameId::Halo4), &three_rooms_feature(GameId::Halo4), &flares, &nowhere);
         assert_eq!(listed, [false; 4]);
-
-        // The control: a game whose effects go by the walk.
-        let listed = listed_in(&world_of(GameId::HaloReach), &three_rooms_feature(GameId::HaloReach), &flares, &walked);
-        assert_eq!(listed, [false, true, true, false]);
     }
 
     /// Halo 3, ODST, Reach, Halo 4 and Halo 2 Anniversary collect an object,
@@ -1192,6 +1246,41 @@ mod tests {
         // The control: Halo 2 goes by the object's own cluster.
         let listed = listed_in(&world(GameId::Halo2), &three_rooms_feature(GameId::Halo2), &flares, &reached(&[1]));
         assert_eq!(listed, [false, false], "Halo 2");
+    }
+
+    /// Halo 2 queues the flares of the objects that the view collected (0x8210B0
+    /// goes through the children, 0x8208A0 queues), whatever clusters it
+    /// reached.
+    #[test]
+    fn a_halo2_attachment_is_seen_with_the_root_of_its_object() {
+        use crate::render::render_visibility::Walk;
+        use blam_sim::visibility::visibility_projections_and_volumes::VisibilityProjection;
+        use blam_tags::math::RealVector3d;
+        let mut child = test_placed_object(0, "", translation([90.0, 0.0, 0.0]));
+        child.parent = Some(ObjectIndex(0));
+        let other = blam_sim::objects::object_placement::LevelObject { root: ObjectIndex(2), ..test_placed_object(0, "", translation([0.0; 3])) };
+        let objects = vec![test_placed_object(0, "", translation([0.0; 3])), child, other];
+        let tags = test_kits::documents(GameId::Halo2, Vec::new()).tags();
+        let mut world = RenderWorld::of_scene(GameId::Halo2, Scene::default());
+        world.objects = Arc::new(ObjectStates::new(Arc::new(LevelObjects { game: GameId::Halo2, objects, ..LevelObjects::default() }), &ObjectClips::new(&tags)));
+        let walk = Walk {
+            region: Default::default(),
+            projection: VisibilityProjection {
+                position: RealPoint3d { x: 0.0, y: 0.0, z: 0.0 },
+                forward: RealVector3d { i: 1.0, j: 0.0, k: 0.0 },
+                up: RealVector3d { i: 0.0, j: 0.0, k: 1.0 },
+                tan_half: [1.0; 2],
+                z_near: 0.1,
+                z_far: None,
+            },
+            far: None,
+            roots: vec![ObjectIndex(0)],
+            casters: Vec::new(),
+            listed: Vec::new(),
+        };
+        let visible = VisibleLevel { walk: Some(Arc::new(walk)), ..reached(&[0]) };
+        let flares = [0, 1, 2].map(|object| running(FlareSourceKind::Attachment, Some(object), None));
+        assert_eq!(listed_in(&world, &three_rooms_feature(GameId::Halo2), &flares, &visible), [true, true, false]);
     }
 
     /// ODST, Reach and Halo 4 draw a flare only with a share over 0.05.

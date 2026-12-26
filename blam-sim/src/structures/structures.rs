@@ -936,6 +936,7 @@ fn structure_bsp_read_gen3(root: &TagStruct<'_>, game: GameId) -> Result<Structu
                 render_method: material.reference("render method").map(owned),
                 runtime_global_material: material.int_or("runtime global material index", -1) as i16,
                 seam_mapping: field_index(material, "seam mapping index"),
+                is_seam: material.field("flags").and_then(|flags| flags.flag("is seam")).is_some_and(|flag| flag.is_set()),
             })
             .collect(),
         instance_groups: structure_instance_groups_read(root).map(Arc::new),

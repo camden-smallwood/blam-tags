@@ -178,7 +178,7 @@ pub struct MeshDesc {
     pub bounds: Aabb,
     /// Slot -> node of the model; empty: the mesh has no bones.
     pub nodes: Arc<[u16]>,
-    /// Original render-model mesh and vertex order for Halo 4 PCA.
+    /// A Halo 4 mesh whose face can move: its place in the render model.
     pub facial: Option<FacialGeometry>,
 }
 
@@ -225,6 +225,21 @@ impl MeshDesc {
     /// and streams. Hashes: a draw takes `GpuMesh::layout_id`.
     pub fn layout_id(&self) -> VertexLayoutId {
         layout_id_with(&self.layout, &self.streams)
+    }
+
+    /// [`Self::layout_id`] with the stream of a moving face behind the mesh's
+    /// own. `None`: the face can never move.
+    pub fn blendshaped_layout_id(&self) -> Option<VertexLayoutId> {
+        self.facial.as_ref()?;
+        let shapes = StreamDesc::of(VertexStream::Blendshape, None);
+        Some(layout_id_with(&self.layout, self.streams.iter().chain([&shapes])))
+    }
+
+    /// [`Self::buffer_descs`] of [`Self::blendshaped_layout_id`].
+    pub fn blendshaped_buffer_descs(&self) -> Vec<VertexBufferDesc> {
+        let mut buffers = self.buffer_descs();
+        buffers.push(StreamDesc::of(VertexStream::Blendshape, None).layout.buffer_desc());
+        buffers
     }
 
     /// The pipeline's vertex buffers: the layout's (per vertex), then each
@@ -318,6 +333,22 @@ mod tests {
         let per_vertex = triangle(vec![stream(StreamStep::Vertex)]);
         assert_ne!(per_vertex.layout_id(), instanced.layout_id(), "the step is part of the id");
         assert_eq!(per_vertex.stream_instances(), None);
+    }
+
+    /// A pass for a moving face reads one more buffer than the mesh has, and
+    /// only a face that can move has a layout for it.
+    #[test]
+    fn a_moving_face_adds_a_stream_behind_the_mesh_s_own() {
+        let uv = || StreamDesc::of(VertexStream::LightmapUv, Some(vec![0u8; 24].into()));
+        let mut mesh = triangle(vec![uv()]);
+        assert_eq!(mesh.blendshaped_layout_id(), None);
+        mesh.facial = Some(FacialGeometry { mesh_index: 0, source: SourceVertices { count: 3, indices: Vec::new().into() } });
+        let shapes = StreamDesc::of(VertexStream::Blendshape, None);
+        assert_eq!(mesh.blendshaped_layout_id(), Some(layout_id_with(&mesh.layout, [&uv(), &shapes])));
+        assert_ne!(mesh.blendshaped_layout_id(), Some(mesh.layout_id()));
+        let buffers = mesh.blendshaped_buffer_descs();
+        assert_eq!(buffers.len(), mesh.buffer_descs().len() + 1);
+        assert_eq!((buffers[2].stride, buffers[2].step), (32, wgpu::VertexStepMode::Vertex));
     }
 
     /// Two placements of one definition with lightmap coordinates of their

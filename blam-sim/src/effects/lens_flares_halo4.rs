@@ -169,10 +169,12 @@ pub(crate) fn sprites(
             continue;
         };
         let on_plane = |to: [f32; 2]| on_plane(position, w, to, camera);
+        let extent = std::array::from_fn(|side| flips[side] * reflection.aspect[side] * reflection.scale[side].evaluate(lit.input, 0.0) * radius);
         let sprite = FlareSprite {
             center: on_plane(place),
-            extent: std::array::from_fn(|side| flips[side] * reflection.aspect[side] * reflection.scale[side].evaluate(lit.input, 0.0) * radius),
+            extent,
             rotation,
+            world_axes: reflection.flags.world_space.then(|| in_marker_plane(flare.rules.quad.axes(extent, rotation), input, camera)),
             color,
             alpha: lit.brightness * brightness * opacity,
             image: usize::from(image),
@@ -184,9 +186,23 @@ pub(crate) fn sprites(
         out.push(sprite);
         if reflection.flags.mirror {
             let across = std::array::from_fn(|side| 2.0 * center[side] - place[side]);
-            out.push(FlareSprite { center: on_plane(across), rotation: rotation + PI, ..sprite });
+            let world_axes = sprite.world_axes.map(|axes| axes.map(|axis| axis.map(|along| -along)));
+            out.push(FlareSprite { center: on_plane(across), rotation: rotation + PI, world_axes, ..sprite });
         }
     }
+}
+
+/// The `axes` of a quad that faces the view, laid into the plane of the marker
+/// of `input`: the shader (`lens_flare.fx`, `transformedAxes`) takes a corner's
+/// place on screen, right and up, along the two ways of
+/// [`FlareCamera::marker_plane`] instead.
+fn in_marker_plane(axes: [[f32; 2]; 2], input: &FlareInput, camera: &FlareCamera) -> [[f32; 2]; 2] {
+    let [across, upward] = camera.marker_plane(input.position, input.forward, input.up);
+    let [wide, high] = camera.focal;
+    axes.map(|[right, up]| {
+        let on_screen: [f32; 2] = std::array::from_fn(|side| right * wide * across[side] + up * high * upward[side]);
+        [on_screen[0] / wide, on_screen[1] / high]
+    })
 }
 
 /// Where the draw puts a reflection that lies at `position`, the flare on
@@ -315,6 +331,31 @@ mod tests {
         let [here, there] = [on_screen(&sprites[0]), on_screen(&sprites[1])];
         assert!((here[0] + there[0]).abs() < 1e-5 && (here[1] + there[1]).abs() < 1e-5, "{here:?} {there:?}");
         assert_eq!(sprites[0].extent, [7.0; 2]);
+    }
+
+    /// Halo 4 Sapien 0x140C2BA80: a reflection in the world takes its marker's
+    /// left and up on screen as its axes. A marker that faces the eye, 10 away,
+    /// has its left to the right of the screen and both ends a tenth of the
+    /// focal length off; seen edge on, the picture has no width.
+    #[test]
+    fn a_reflection_in_the_world_lies_in_its_markers_plane() {
+        let camera = FlareCamera::of(&view_ahead());
+        let world = FlareReflection { flags: ReflectionFlags { world_space: true, mirror: true, ..ReflectionFlags::default() }, ..FlareReflection::bare() };
+        let flare = LensFlareDefinition::bare(&FlareRules::HALO4, vec![world]);
+        let near = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() < 1e-4 && (a[1] - b[1]).abs() < 1e-4;
+
+        let facing = drawn(&flare, &white_at([10.0, 0.0, 0.0]), 1.0);
+        let [right, top] = facing[0].world_axes.expect("in the world");
+        assert!(near(right, [camera.focal[0] / 10.0, 0.0]) && near(top, [0.0, camera.focal[1] / 10.0]), "{right:?} {top:?}");
+        let [right_mirrored, top_mirrored] = facing[1].world_axes.expect("in the world");
+        assert_eq!((right_mirrored, top_mirrored), (right.map(|along| -along), top.map(|along| -along)));
+
+        let edge_on = drawn(&flare, &FlareInput { forward: [0.0, 1.0, 0.0], ..white_at([10.0, 0.0, 0.0]) }, 1.0);
+        let [right, _] = edge_on[0].world_axes.expect("in the world");
+        assert!(near(right, [0.0; 2]), "{right:?}");
+
+        let plain = LensFlareDefinition::bare(&FlareRules::HALO4, vec![FlareReflection::bare()]);
+        assert_eq!(drawn(&plain, &white_at([10.0, 0.0, 0.0]), 1.0)[0].world_axes, None, "the control");
     }
 
     /// What the draw does on screen: a locked column, the nearest place an

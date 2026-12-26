@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use blam_shade::shader_library::engine_shaders::HALO4_WATER_TESSELLATION;
 use blam_sim::geometry::water::{WaterPatchMesh, WaterRecords, WATER_PATCH_TABLE, displacement_reach, water_patch, water_records_halo3};
 use blam_sim::physics::water_physics::{DEFAULT_UNDERWATER_FOG_COLOR, DEFAULT_UNDERWATER_MURKINESS, WaterVolumes};
 use blam_sim::render::render_view::{View, invert};
@@ -29,7 +30,7 @@ use crate::render::render_mesh::{MeshDesc, MeshPart, StreamDesc};
 use crate::render::render_object_model::PrtKind;
 use crate::render::render_scene_patch::EditReport;
 use crate::render::render_scene_sink::SceneSink;
-use crate::render::render_stages::{DrawOverrides, DrawStage, OverrideValue, PassFilter, Read, Select, StageDesc, StageParts, StageView, TargetDesc, TargetRef, TargetSet, TextureSlot};
+use crate::render::render_stages::{DrawOverrides, DrawStage, OverrideValue, PassFilter, Read, Select, StageDesc, StageIndirect, StageKind, StageParts, StageView, TargetDesc, TargetRef, TargetSet, TextureSlot};
 use crate::render::render_structure::LightKind;
 pub use crate::render::render_view_features::UnderwaterView;
 use crate::render::render_visibility::{VisibleSet, WorldClipVolume};
@@ -37,21 +38,22 @@ use crate::render::render_world::SimWorld;
 use crate::render::views::game_views::{Halo3Game, Halo3View, Halo3ViewState, Halo4Game, Halo4View, Halo4ViewState, ReachGame, ReachView, ReachViewState};
 use crate::render::views::render_view_frame::GameView;
 use crate::render_methods::engine_rows::ExternTexture;
-use crate::render_methods::gen3_entries::{HALO3_WATER, WATER, WATER_DEPTH};
+use crate::render_methods::gen3_entries::{HALO3_WATER, WATER, WATER_DEPTH, WATER_DEPTH_RIPPLES, WATER_RIPPLES};
 use crate::render_methods::gen3_material::Gen3Material;
+use crate::render_methods::hook_shader::HookCompute;
 use crate::render_methods::material_build::guarded_result;
 use crate::render_methods::material_refresh::MaterialOrigin;
 use crate::render_methods::render_method_submit::{EntryName, MaterialEntry, MaterialId, MaterialPasses, MaterialTexture, StorageData, VertexKind};
 
 use super::render_water_h2a::UnderwaterPass;
 use super::render_water_halo4::{self as halo4, Tessellation};
-use super::render_water_reach::{self as reach, Ripples};
+use super::render_water_reach::{self as reach, RippleShaders, Ripples};
 
 pub const WATER_ENTRY: EntryName = EntryName("static_per_vertex");
 pub(crate) const WATER_COPY: TargetRef = TargetRef::Frame(TargetId::Behind);
 pub(crate) const WATER_DEPTH_COPY: TargetRef = TargetRef::Frame(TargetId::WaterDepth);
 pub(crate) const UNDERWATER_COPY: TargetRef = TargetRef::Frame(TargetId::SecondCopy);
-const RIPPLE_RADIUS: f32 = 10.0;
+pub(super) const RIPPLE_RADIUS: f32 = 10.0;
 const GEN3_WATER_PICK_KIND: u8 = 3;
 const H4_WATER_PICK_KIND: u8 = 9;
 
@@ -85,6 +87,16 @@ impl WaterGame {
             Self::Halo4 | Self::H2a => WATER,
         }
     }
+
+    /// `None`: no ripple shows on the game's water.
+    fn ripples(self) -> Option<RippleShaders> {
+        match self {
+            Self::Halo3 => Some(RippleShaders::Halo3),
+            Self::Reach => Some(RippleShaders::Reach),
+            Self::Halo4 => Some(RippleShaders::Halo4),
+            Self::H2a => None,
+        }
+    }
 }
 
 struct Surface {
@@ -94,7 +106,7 @@ struct Surface {
     lightmap: bool,
     material: MaterialId,
     light: LightKind,
-    halo4: Option<Tessellation>,
+    halo4: Option<Arc<Tessellation>>,
 }
 
 pub struct WaterFeature {
@@ -103,6 +115,8 @@ pub struct WaterFeature {
     fog: Option<UnderwaterPass>,
     ripples: Option<Ripples>,
     surfaces: Vec<Surface>,
+    /// Halo 4's: what splits the triangles of [`Surface::halo4`].
+    tessellate: Option<Arc<HookCompute>>,
 }
 
 impl WaterFeature {
@@ -116,6 +130,15 @@ impl WaterFeature {
             return Ok(None);
         }
         let build = cx.materials()?;
+        let tessellate = if parts.peek().is_some() && matches!(game, WaterGame::Halo4 | WaterGame::H2a) {
+            let shader = HookCompute::engine(build, &HALO4_WATER_TESSELLATION, &[]);
+            shader.map(Arc::new).map_err(|why| cx.note(format!("water: {why}"))).ok()
+        } else {
+            None
+        };
+        // Sapien 0x140C40CE0 asks for Halo 4's flag.
+        let disabled = game == WaterGame::Halo4 && level.throttles.set.flags.disable_water_interaction;
+        let ripples = game.ripples().filter(|_| !disabled && !cx.effects.runnable().ripples.is_empty());
         let patch = Patch::new();
         let mut surfaces = Vec::new();
         let mut materials = HashMap::new();
@@ -165,10 +188,11 @@ impl WaterFeature {
                         (mesh, id, tessellated, None)
                     }
                     WaterGame::Halo4 | WaterGame::H2a => {
-                        let Some((mesh, tessellation)) = halo4::surface(cx, build, sink, part, &shader, origin.clone(), light, inputs.clone()) else { continue };
+                        if tessellate.is_none() { continue; }
+                        let Some((mesh, tessellation)) = halo4::surface(cx, build, sink, part, &shader, origin.clone(), light, ripples.is_some(), inputs.clone()) else { continue };
                         bounds = mesh.bounds;
                         let material = mesh.parts[0].material;
-                        (mesh, material, false, Some(tessellation))
+                        (mesh, material, false, Some(Arc::new(tessellation)))
                     }
                 };
                 let mesh = sink.mesh(mesh);
@@ -193,12 +217,8 @@ impl WaterFeature {
             };
             shader.and_then(|shader| UnderwaterPass::load(cx, build, sink, shader, game == WaterGame::H2a))
         };
-        let ripples = if surfaces.is_empty() || !matches!(game, WaterGame::Halo3 | WaterGame::Reach) {
-            None
-        } else {
-            Ripples::load(cx, build, sink, game == WaterGame::Reach)
-        };
-        Ok(Some(Self { game, volumes: Arc::clone(&level.water), fog, ripples, surfaces }))
+        let ripples = ripples.filter(|_| !surfaces.is_empty()).and_then(|shaders| Ripples::load(cx, build, sink, shaders));
+        Ok(Some(Self { game, volumes: Arc::clone(&level.water), fog, ripples, surfaces, tessellate }))
     }
 
     fn underwater(&self, view: &View) -> Option<UnderwaterView> {
@@ -216,7 +236,7 @@ impl WaterFeature {
     }
 
     fn view_values(&self, cx: &ViewContext<'_>) -> WaterView {
-        let visible = cx.visible.is_some_and(|visible| self.visible(&cx.input.view, &visible.set, false).next().is_some());
+        let visible = self.ripples.is_some() && cx.visible.is_some_and(|visible| self.visible(&cx.input.view, &visible.set, false).next().is_some());
         WaterView {
             visible,
             underwater: self.underwater(&cx.input.view),
@@ -260,8 +280,8 @@ impl WaterFeature {
         if self.game == WaterGame::H2a && self.fog.is_some() {
             out.push(TargetDesc::full(TargetId::SecondCopy, cx.caps.hdr));
         }
-        if self.ripples.is_some() {
-            out.extend(Ripples::targets());
+        if let Some(ripples) = &self.ripples {
+            out.extend(ripples.targets());
         }
     }
 
@@ -313,14 +333,22 @@ impl WaterFeature {
         // plan doesn't see those bindings, so keep the copies and ripple map.
         let input_read = if h4 { Read::Material } else { Read::Sample };
         let mut reads = vec![(WATER_COPY, input_read), (depth, input_read)];
-        if self.ripples.is_some() {
+        // Halo 4's materials read the slope only in their entries with ripples.
+        let rippled = self.ripples.is_some() && (!h4 || water.ripple_rows.is_some() || warm);
+        if rippled {
             reads.push((reach::SLOPE, input_read));
         }
         let mut state = PassState::opaque();
         state.depth_write = reach;
         state.cull = if water.underwater.is_some() { CullKey::FRONT } else { CullKey::BACK };
         if self.game != WaterGame::Halo3 { state.write_mask = [wgpu::ColorWrites::COLOR.bits() as u8; 4]; }
-        let indices = (h4 && !warm).then(|| halo4::view_indices(view, parts.iter().filter_map(|part| Some((part.slot, part.halo4.as_ref()?))))).flatten();
+        let mut indirect = None;
+        if let Some(shader) = &self.tessellate {
+            let split: Vec<_> = parts.iter().filter_map(|part| part.halo4.clone()).collect();
+            stages.push(StageDesc::hook(StageId::WaterTessellation, Arc::new(halo4::Tessellate::new(shader, view, split))));
+            let counts = parts.iter().filter_map(|part| Some((part.slot, Arc::clone(&part.halo4.as_ref()?.counts)))).collect();
+            indirect = Some(Arc::new(StageIndirect(counts)));
+        }
         let select = Select { tags: DrawableTags::WATER, pass: PassFilter::All };
         let surface = StageDesc {
             targets: TargetSet { color: vec![TargetRef::Hdr], depth: Some(TargetRef::Depth), inputs: Vec::new() },
@@ -328,9 +356,9 @@ impl WaterFeature {
             view: Some(Arc::clone(&visible)),
             depth_read_only: !reach,
             ..StageDesc::draw(StageId::Water, DrawStage {
-                select, entry: self.game.entry(), overrides: Some(Arc::new(values)), state_override: Some(state.clone()),
+                select, entry: if h4 && rippled { WATER_RIPPLES } else { self.game.entry() }, overrides: Some(Arc::new(values)), state_override: Some(state.clone()),
                 parts: (!h4).then(|| Arc::new(StageParts(patch_parts))),
-                indices: indices.clone(), ..DrawStage::default()
+                indirect: indirect.clone(), ..DrawStage::default()
             })
         };
         if warm {
@@ -339,6 +367,7 @@ impl WaterFeature {
                 state.cull = if state.cull == CullKey::BACK { CullKey::FRONT } else { CullKey::BACK };
                 draw.state_override = Some(state.clone());
             }
+            if h4 && rippled { stages.extend([&surface, &back].map(|stage| with_entry(stage, WATER))); }
             stages.extend([surface, back]);
         } else {
             stages.push(surface);
@@ -346,9 +375,12 @@ impl WaterFeature {
         if h4 {
             let depth = StageDesc {
                 targets: TargetSet { depth: Some(TargetRef::Depth), ..TargetSet::default() },
+                // The ripples raise the vertices here too.
+                reads: rippled.then_some((reach::SLOPE, Read::Material)).into_iter().collect(),
                 view: Some(visible),
                 ..StageDesc::draw(StageId::WaterDepth, DrawStage {
-                    select, entry: WATER_DEPTH, indices, state_override: Some(PassState { cull: state.cull, ..PassState::depth_only() }),
+                    select, entry: if rippled { WATER_DEPTH_RIPPLES } else { WATER_DEPTH }, indirect,
+                    overrides: rippled.then(|| Arc::new(self.surface_values(view, water))), state_override: Some(PassState { cull: state.cull, ..PassState::depth_only() }),
                     ..DrawStage::default()
                 })
             };
@@ -358,6 +390,7 @@ impl WaterFeature {
                     let cull = if state.cull == CullKey::BACK { CullKey::FRONT } else { CullKey::BACK };
                     draw.state_override = Some(PassState { cull, ..PassState::depth_only() });
                 }
+                if rippled { stages.extend([&depth, &other].map(|stage| with_entry(stage, WATER_DEPTH))); }
                 stages.extend([depth, other]);
             } else {
                 stages.push(depth);
@@ -368,7 +401,7 @@ impl WaterFeature {
 
     fn surface_values(&self, view: &View, water: &WaterView) -> DrawOverrides {
         if matches!(self.game, WaterGame::Halo4 | WaterGame::H2a) {
-            return halo4::view_values(view);
+            return halo4::view_values(view, water.ripple_center);
         }
         let mut values = common_values(view, water.underwater, self.volumes.murkiness_scale.unwrap_or(1.0));
         let [x, y] = water.ripple_center;
@@ -418,7 +451,8 @@ impl FrameFeature<ReachGame> for WaterFeature {
 }
 
 impl FrameFeature<Halo4Game> for WaterFeature {
-    fn view(&self, cx: &ViewContext<'_>, _: &mut Halo4ViewState, out: &mut Halo4View) { out.underwater = self.underwater(&cx.input.view); }
+    fn step(&mut self, _: &StepContext<'_>, sim: &mut SimWorld) { self.step_ripples(sim); }
+    fn view(&self, cx: &ViewContext<'_>, _: &mut Halo4ViewState, out: &mut Halo4View) { out.water = self.view_values(cx); }
     fn targets(&self, cx: &FrameContext<'_>, out: &mut Vec<TargetDesc>) { self.targets_for(cx, out); }
     fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo4Game>) { self.halo4_stages(cx, out, false); }
     fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo4Game>) { self.halo4_stages(cx, out, true); }
@@ -443,8 +477,10 @@ impl WaterFeature {
 
     fn halo4_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo4Game>, warm: bool) {
         let GameView::Halo4(view) = cx.game else { return };
-        let water = WaterView { underwater: view.underwater, ..WaterView::default() };
-        for stage in self.surface_stages(cx, &water, warm) {
+        if let Some(ripples) = &self.ripples {
+            for stage in ripples.stages(&cx.input.view, &view.water, warm) { out.push(Halo4Slot::WaterRipples, stage); }
+        }
+        for stage in self.surface_stages(cx, &view.water, warm) {
             let slot = match stage.id {
                 StageId::UnderwaterCopy | StageId::UnderwaterFog => Halo4Slot::UnderwaterCopy,
                 StageId::WaterDepth => Halo4Slot::WaterDepth,
@@ -453,6 +489,13 @@ impl WaterFeature {
             out.push(slot, stage);
         }
     }
+}
+
+/// The same draw with another of its materials' entries.
+fn with_entry(stage: &StageDesc, entry: EntryName) -> StageDesc {
+    let mut stage = stage.clone();
+    if let StageKind::Draw(draw) = &mut stage.kind { draw.entry = entry; }
+    stage
 }
 
 fn can_displace(passes: &dyn MaterialPasses, game: WaterGame) -> bool {
@@ -561,6 +604,7 @@ mod tests {
         let water = WaterFeature {
             game: WaterGame::Reach, volumes: Arc::default(), fog: None, ripples: None,
             surfaces: vec![surface(0, 3.0), surface(1, -3.0), surface(2, 3.0)],
+            tessellate: None,
         };
         let rules = CameraRules::REACH;
         let view = View {

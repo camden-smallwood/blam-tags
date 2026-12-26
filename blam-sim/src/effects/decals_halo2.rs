@@ -120,6 +120,8 @@ pub(crate) fn request_decals_halo2(cx: &WorldStep<'_>, out: &mut Vec<DecalReques
                 bsp: cx.around.cluster(origin).map(|cluster| cluster.bsp),
                 time: onset.at,
                 owner: at.run.owner,
+                priority: part.priority,
+                object_ahead: None,
             });
         }
     }
@@ -127,28 +129,43 @@ pub(crate) fn request_decals_halo2(cx: &WorldStep<'_>, out: &mut Vec<DecalReques
 
 impl DecalPart {
     fn roll(&self, random: &mut Random, scale: [f32; 2], forward: [f32; 3]) -> Option<DecalRoll> {
-        let mut unit = || random.real_random_range(0.0, 1.0);
-        if !self.always && unit() >= DECAL_CHANCE {
+        if !self.always && random.real_random_range(0.0, 1.0) >= DECAL_CHANCE {
             return None;
         }
-        let by = |bit| self.scales.iter().zip(scale).filter(|(flags, _)| flags.has(bit)).map(|(_, scale)| scale).product::<f32>();
-        let lower = self.velocity[0] * by(PartScales::VELOCITY);
-        let spread = (self.velocity[1] - self.velocity[0]) * by(PartScales::VELOCITY_DELTA);
-        let speed = lower + spread * unit();
-        let cone = self.cone * by(PartScales::VELOCITY_CONE) * unit();
         let forward = if self.face_down { [0.0, 0.0, -1.0] } else { forward };
-        let direction = if cone != 0.0 {
-            let z = 2.0 * unit() - 1.0;
-            let phi = std::f32::consts::TAU * unit();
-            let r = (1.0 - z * z).max(0.0).sqrt();
-            let (sine, cosine) = cone.sin_cos();
-            rotate_about_scaled_last(forward, [r * phi.cos(), r * phi.sin(), z], sine, cosine)
-        } else {
-            forward
-        };
+        let velocity = decal_velocity(random, self.velocity, self.cone, self.scales, scale, forward);
         let radius_modifier = random.real_random_range(self.radius_modifier[0], self.radius_modifier[1]);
-        Some(DecalRoll { velocity: direction.map(|c| c * speed), radius_modifier })
+        Some(DecalRoll { velocity, radius_modifier })
     }
+}
+
+/// `forward` at a speed within `bounds`, turned by up to `cone` (radians) about
+/// a random axis; `scale` are the values of the part's A and B scales. Halo 2's
+/// and Reach's decal parts.
+pub(super) fn decal_velocity(
+    random: &mut Random,
+    bounds: [f32; 2],
+    cone: f32,
+    scales: [PartScales; 2],
+    scale: [f32; 2],
+    forward: [f32; 3],
+) -> [f32; 3] {
+    let mut unit = || random.real_random_range(0.0, 1.0);
+    let by = |bit| scales.iter().zip(scale).filter(|(flags, _)| flags.has(bit)).map(|(_, scale)| scale).product::<f32>();
+    let lower = bounds[0] * by(PartScales::VELOCITY);
+    let spread = (bounds[1] - bounds[0]) * by(PartScales::VELOCITY_DELTA);
+    let speed = lower + spread * unit();
+    let cone = cone * by(PartScales::VELOCITY_CONE) * unit();
+    let direction = if cone != 0.0 {
+        let z = 2.0 * unit() - 1.0;
+        let phi = std::f32::consts::TAU * unit();
+        let r = (1.0 - z * z).max(0.0).sqrt();
+        let (sine, cosine) = cone.sin_cos();
+        rotate_about_scaled_last(forward, [r * phi.cos(), r * phi.sin(), z], sine, cosine)
+    } else {
+        forward
+    };
+    direction.map(|c| c * speed)
 }
 
 #[cfg(test)]

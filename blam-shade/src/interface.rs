@@ -174,7 +174,7 @@ pub struct SamplerBinding {
     pub binding: u32,
 }
 
-/// A read-only storage buffer ([`STORAGE_GROUP`]).
+/// A storage buffer ([`STORAGE_GROUP`]).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StorageBinding {
     pub name: String,
@@ -210,6 +210,9 @@ pub struct WgpuInterface {
     pub textures: Vec<TextureBinding>,
     pub samplers: Vec<SamplerBinding>,
     pub buffers: Vec<StorageBinding>,
+    /// The bindings of the buffers that a compute or a pixel stage writes; the
+    /// others are read only.
+    pub written: Vec<u32>,
     pub attributes: Vec<Attribute>,
     pub varyings: Vec<Varying>,
 }

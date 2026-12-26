@@ -9,11 +9,14 @@
 //! [`parse`] builds a tree, and [`emit`] types it and writes GLSL for what one
 //! entry point reaches.
 
+pub(crate) mod atomics;
+mod early_returns;
 pub mod emit;
+mod known_indices;
 pub mod parse;
 pub mod pre;
 pub mod wgpu_layout;
-#[cfg(any(test, feature = "naga"))]
+#[cfg(any(test, feature = "naga-check"))]
 pub mod naga_check;
 
 /// Serde for an `Arc<str>` (the crate's serde has no `rc` feature): as a
@@ -33,17 +36,19 @@ pub mod serde_arc_str {
 }
 
 /// Serde for a wgpu stage's textures, `(name, kind, GLSL texture type)`:
-/// the type is the kind's ([`wgpu_layout::glsl_texture_type`]), so only the name
-/// and kind are kept.
+/// the type is the kind's ([`wgpu_layout::glsl_texture_type`]) or a stencil's
+/// ([`wgpu_layout::STENCIL_TEXTURE`]), so the name, the kind and which of the
+/// two are kept.
 pub mod serde_binding_textures {
+    use super::wgpu_layout::{STENCIL_TEXTURE, glsl_texture_type};
     use crate::interface::TextureKind;
 
     pub fn serialize<S: serde::Serializer>(value: &[(String, TextureKind, &'static str)], serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(value.iter().map(|(name, kind, _)| (name, kind)))
+        serializer.collect_seq(value.iter().map(|(name, kind, ty)| (name, kind, *ty == STENCIL_TEXTURE)))
     }
 
     pub fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<(String, TextureKind, &'static str)>, D::Error> {
-        let kept: Vec<(String, TextureKind)> = serde::Deserialize::deserialize(deserializer)?;
-        Ok(kept.into_iter().map(|(name, kind)| { let ty = super::wgpu_layout::glsl_texture_type(kind); (name, kind, ty) }).collect())
+        let kept: Vec<(String, TextureKind, bool)> = serde::Deserialize::deserialize(deserializer)?;
+        Ok(kept.into_iter().map(|(name, kind, is_stencil)| { let ty = if is_stencil { STENCIL_TEXTURE } else { glsl_texture_type(kind) }; (name, kind, ty) }).collect())
     }
 }

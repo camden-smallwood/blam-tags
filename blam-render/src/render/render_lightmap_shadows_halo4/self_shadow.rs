@@ -34,7 +34,7 @@ impl H4SelfShadow {
         }
         let Some(object) = cx.object else { return Ok(None) };
         let Some(caster) = object.objects.definition_of(ObjectIndex(0)).and_then(|definition| definition.shadow.caster) else { return Ok(None) };
-        let receiver = Receiver::load(sink, SELF_MAP)?;
+        let Some(receiver) = Receiver::load(cx, sink, SELF_MAP)? else { return Ok(None) };
         let casters = CasterSet::load(cx, sink, &H4Casters, false);
         Ok(Some(Self { casters, blob: caster.blob, receiver }))
     }
@@ -58,7 +58,7 @@ impl FrameFeature<Halo4Game> for H4SelfShadow {
         let bounds = family_box(objects, root, DOWN, false);
         let (mode, _, side) = object_shadow_mode(cx.input.view.sphere_pixels(&objects.row(root).sphere), 1.0, self.blob, false, false);
         let bias = ShadowRules::HALO4.apply.caster;
-        out.shadows.own.push(ShadowDraw { object: Some(root), slot: 0, view: bias.camera(bounds.camera(side)), side, bounds, alpha: 1.0, mode, casters });
+        out.shadows.own.push(ShadowDraw { object: Some(root), slot: 0, view: bias.map_camera(bounds.camera(side)), side, bounds, alpha: 1.0, mode, casters });
     }
 
     fn targets(&self, cx: &FrameContext<'_>, out: &mut Vec<TargetDesc>) {

@@ -19,6 +19,7 @@ use blam_tags::math::real_math::{checked_unit, cross, dot, minus, plus};
 use blam_tags::render_method::AlphaBlendMode;
 use blam_tags_definitions::runtime::TagReference;
 
+use crate::effects::classic_effects::CeSpriteLook;
 use crate::effects::contrails_halo1;
 use crate::effects::contrails_halo2;
 use crate::effects::sort_bias::SortBias;
@@ -30,7 +31,6 @@ use crate::math::random_math::Random;
 use crate::math::random_math_halo1::CeRandom;
 use crate::objects::object_functions::names::FunctionValue;
 use crate::physics::point_physics::{PhysicsConstants, PointPhysicsDefinition};
-use crate::render::render_blend_halo1::FramebufferBlend;
 use crate::tag_files::runtime_tag::BuildContext;
 use crate::tag_files::tag_options_halo1::{CeOption, FadeMode, TransitionFunction};
 
@@ -116,7 +116,7 @@ pub struct ClassicTrailDefinition {
 pub enum ContrailShape {
     Vertical,
     Horizontal,
-    /// Lies as [`Self::Horizontal`].
+    /// Built as [`Self::Horizontal`], but neither game draws it.
     MediaMapped,
     /// Neither game draws it.
     GroundMapped,
@@ -138,20 +138,24 @@ impl ContrailShape {
         }
     }
 
+    /// Both games leave out media and ground mapped by a mask (CE Sapien
+    /// `0x6745E0`, halo2_tag_test `0x6D2450`).
     fn is_drawn(self) -> bool {
         match self {
-            Self::Vertical | Self::Horizontal | Self::MediaMapped | Self::ViewerFacing => true,
-            Self::GroundMapped | Self::DoubleMarkerLinked => false,
+            Self::Vertical | Self::Horizontal | Self::ViewerFacing => true,
+            Self::MediaMapped | Self::GroundMapped | Self::DoubleMarkerLinked => false,
         }
     }
 }
 
 /// How the ribbon meets the picture behind it.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ContrailBlend {
-    Halo1 { blend: FramebufferBlend, nonlinear_tint: bool },
+    /// The tag holds the same `effect` shader as a sprite's, second map and all
+    /// (CE Sapien `0x6746C0` hands it to `0x571C10`).
+    Halo1(Arc<CeSpriteLook>),
     /// `own_color`: `dont't inherit object change color`.
-    Halo2 { blend: AlphaBlendMode, own_color: bool },
+    Halo2 { blend: AlphaBlendMode, nonlinear_tint: bool, own_color: bool },
 }
 
 /// One of `point states`.
@@ -739,10 +743,11 @@ impl ClassicTrail {
         let Some(shape) = definition.shape.filter(|shape| shape.is_drawn()) else { return };
         // Which side of the ribbon a segment's first corners lie on, which
         // decides the way its quad is split; Halo CE holds the whole color to
-        // 0 to 1, Halo 2 its alpha alone.
-        let (first_side, tint, holds_color) = match definition.blend {
-            ContrailBlend::Halo1 { .. } => (-1.0, tint, true),
-            ContrailBlend::Halo2 { own_color, .. } => (1.0, tint.filter(|_| !own_color), false),
+        // 0 to 1, Halo 2 its alpha alone. Halo 2 leaves the head of a line of
+        // two points its alpha.
+        let (first_side, tint, holds_color, head_clears_from) = match definition.blend {
+            ContrailBlend::Halo1(_) => (-1.0, tint, true, 2),
+            ContrailBlend::Halo2 { own_color, .. } => (1.0, tint.filter(|_| !own_color), false, 3),
         };
         let tint = tint.unwrap_or([1.0; 3]);
         let [repeats_u, repeats_v] = [0, 1].map(|at| scaled_by(definition.repeats[at], definition.scales.repeats[at], self.density));
@@ -752,14 +757,15 @@ impl ClassicTrail {
                 continue;
             }
             let last = line.len() - 1;
+            let clears_head = !definition.first_point_unfaded && line.len() >= head_clears_from;
             let pair = |at: usize| -> ([[f32; 5]; 2], [f32; 4]) {
                 let point = &line[at];
                 let (width, [alpha, red, green, blue]) = point_look(point, &definition.states);
                 let (across, normal) = ribbon_axes(shape, line, at, eye);
                 let fade = contrail_fade(definition.fade_mode, definition.edge_fades_slowly, normal, minus(eye, point.place));
                 // The head's pair and the tail's go clear unless flagged
-                // unfaded, however few points there are.
-                let is_clear = (at == 0 && !definition.first_point_unfaded) || (at == last && !definition.last_point_unfaded);
+                // unfaded.
+                let is_clear = (at == 0 && clears_head) || (at == last && !definition.last_point_unfaded);
                 let alpha = if is_clear { 0.0 } else { (alpha * fade).clamp(0.0, 1.0) };
                 let mut color = [red * tint[0], green * tint[1], blue * tint[2], alpha];
                 if holds_color {
@@ -921,7 +927,7 @@ mod tests {
             sequences: Vec::new(),
             first_sequence: 0,
             sequence_count: 0,
-            blend: ContrailBlend::Halo2 { blend: AlphaBlendMode::AlphaBlend, own_color: false },
+            blend: ContrailBlend::Halo2 { blend: AlphaBlendMode::AlphaBlend, nonlinear_tint: false, own_color: false },
             fade_mode: FadeMode::None,
             sort: SortBias::default(),
             states,
@@ -1000,7 +1006,7 @@ mod tests {
         let middle = count / 2;
         let [red, green, blue, alpha] = quads[middle].colors[0];
         assert_eq!(tinted[middle].colors[0], [red * 0.5, green * 0.25, blue * 0.0, alpha]);
-        let own = ClassicTrailDefinition { blend: ContrailBlend::Halo2 { blend: AlphaBlendMode::AlphaBlend, own_color: true }, ..definition.clone() };
+        let own = ClassicTrailDefinition { blend: ContrailBlend::Halo2 { blend: AlphaBlendMode::AlphaBlend, nonlinear_tint: false, own_color: true }, ..definition.clone() };
         let mut untinted = Vec::new();
         trail.quads(&own, Some([0.5, 0.25, 0.0]), EYE, &mut untinted);
         assert_eq!(untinted, quads, "`dont't inherit object change color`");
@@ -1012,18 +1018,19 @@ mod tests {
         }
     }
 
-    /// Two points: both ends go clear, unless `first point unfaded` and `last
-    /// point unfaded` keep them.
+    /// Two points: the tail goes clear and the head does not (`0x6D15E0`);
+    /// `last point unfaded` keeps the tail too.
     #[test]
-    fn a_two_point_contrail_fades_both_ends_unless_flagged() {
+    fn a_two_point_halo2_contrail_fades_its_tail_alone() {
         let mut definition = halo2(1.0, vec![state(100.0, 0.0), state(0.0, 0.0)]);
         definition.shape = Some(ContrailShape::Vertical);
         let trail = two_points(&definition, [0.0; 3], [1.0, 0.0, 0.0]);
         let mut quads = Vec::new();
         trail.quads(&definition, None, EYE, &mut quads);
         assert_eq!(quads.len(), 1);
-        assert!(quads[0].colors.iter().all(|color| color[3] == 0.0), "{:?}", quads[0].colors);
-        definition.first_point_unfaded = true;
+        let [head, tail, other_head, other_tail] = quads[0].colors.map(|color| color[3]);
+        assert!(head > 0.0 && other_head > 0.0, "{:?}", quads[0].colors);
+        assert_eq!([tail, other_tail], [0.0; 2]);
         definition.last_point_unfaded = true;
         let mut quads = Vec::new();
         trail.quads(&definition, None, EYE, &mut quads);
@@ -1160,13 +1167,13 @@ mod tests {
         assert_eq!(scaled_range([1.0, 3.0], [true, true], 0.5, 0.5), 1.0);
     }
 
-    /// Of the six render types, ground mapped and double-marker linked are not
-    /// drawn.
+    /// Of the six render types, the two mapped ones and double-marker linked
+    /// are not drawn.
     #[test]
     fn a_shape_comes_from_its_render_type_and_the_unsupported_have_none() {
         use ContrailShape::*;
         let drawn = [Vertical, Horizontal, MediaMapped, GroundMapped, ViewerFacing, DoubleMarkerLinked].map(ContrailShape::is_drawn);
-        assert_eq!(drawn, [true, true, true, false, true, false]);
+        assert_eq!(drawn, [true, true, false, false, true, false]);
     }
 
     /// The color lies between its bounds by the density the point was let go

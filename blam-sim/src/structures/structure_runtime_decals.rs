@@ -55,6 +55,7 @@ use crate::physics::collision_instanced_geometry::{to_local, to_world};
 use crate::physics::collisions::LeafLocator;
 use crate::scenario::par_map::par_map;
 use crate::scenario::scenario_constants::{BspIndex, BspMask};
+use crate::scenario::scenario_layers::reference;
 use crate::scenario::scenario_zone_state::{Level, LevelError};
 use crate::structures::cluster_partitions::structure_clusters_in_sphere;
 use crate::structures::structure_bsp_constants::ClusterReference;
@@ -119,8 +120,13 @@ pub struct DecalSystemFlags {
     pub use_primary_collision_only: bool,
     pub no_structure_collision: bool,
     pub no_instance_collision: bool,
+    /// The overlapping threshold counts in the system's radius, not in world
+    /// units.
+    pub relative_overlapping_radius: bool,
     /// ODST.
     pub draws_only_in_vision_mode: bool,
+    /// Reach: a placed decal's negative scale mirrors it, across and up.
+    pub respects_negative_scale: [bool; 2],
 }
 
 /// Which pass a decal draws in (`runtime pass`).
@@ -133,6 +139,13 @@ pub enum DecalPass {
     PostStaticLighting,
 }
 
+/// The `decay time` and `lifespan` of a decal that has none (Reach Sapien
+/// 0x14064EBD0).
+const SHORTEST_LIFE: f32 = 1.0e-4;
+
+/// A placed scale below it is none (Reach Sapien 0x1408AD5A0).
+const LEAST_SIZE: f32 = 1.0e-4;
+
 /// One decal of a system, with the runtime fields the tools derive
 /// (`c_decal_definition` block postprocess, T `0x140A87A20`, 2-h3 §6.2).
 #[derive(Debug, Clone, Default)]
@@ -141,6 +154,10 @@ pub struct DecalDefinition {
     /// `radius` after the postprocess (min ≤ max; a max at or below 0 is
     /// `(0.1, 0.1)`).
     pub radius: (f32, f32),
+    /// Seconds, after the same step (a max at or below 0 is `1e-4`):
+    /// how long it fades, and how long it lasts with that.
+    pub decay: (f32, f32),
+    pub lifespan: (f32, f32),
     /// Degrees, `min(clamp, 89, cull)`.
     pub clamp_angle: f32,
     /// Degrees, at least 1.
@@ -156,7 +173,9 @@ pub struct DecalDefinition {
     /// Option `blend_mode` is additive, `add_src_times_srcalpha` or
     /// `add_src_times_dstalpha`.
     pub additive: bool,
-    /// The base map's width over height; 1 when it can't be read.
+    /// The width over height of the base map's first image, whichever sprite is
+    /// drawn (H3 Sapien 0x1405C8480, ODST 0x140651200, Reach 0x14064EE25); 1 when
+    /// it can't be read.
     pub bitmap_aspect: f32,
     /// The embedded render method's definition and option names, by
     /// category, for the shader.
@@ -172,6 +191,11 @@ pub struct DecalSystemDefinition {
     pub flags: DecalSystemFlags,
     pub max_overlapping: i32,
     pub overlapping_threshold: f32,
+    /// `next decal chain`: what stands in for this one where too many would
+    /// overlap, how many near ones that takes, and how near.
+    pub next_chain: Option<TagReference>,
+    pub chain_upgrade_threshold: i32,
+    pub chain_checking_radius: f32,
     /// `distance fade range`, `(0, 0)` → `(10, 15)` (1-h3 §11 row 12).
     pub distance_fade_range: (f32, f32),
     pub decals: Vec<DecalDefinition>,
@@ -211,6 +235,8 @@ fn decal_definition(cx: &BuildContext<'_>, e: &TagStruct<'_>, index: usize) -> D
     let mut out = DecalDefinition {
         name: e.read_string_id("decal name").unwrap_or_default(),
         radius,
+        decay: bounds("decay time").unwrap_or((SHORTEST_LIFE, SHORTEST_LIFE)),
+        lifespan: bounds("lifespan").unwrap_or((SHORTEST_LIFE, SHORTEST_LIFE)),
         clamp_angle,
         cull_angle,
         bitmap_aspect: 1.0,
@@ -277,7 +303,9 @@ fn decal_system_definition(cx: &BuildContext<'_>, root: &TagStruct<'_>) -> Decal
         use_primary_collision_only: has("use primary collision only"),
         no_structure_collision: has("don't collide with structure"),
         no_instance_collision: has("don't collide with instances"),
+        relative_overlapping_radius: has("using relative overlapping radius"),
         draws_only_in_vision_mode: has("draws only in vision mode"),
+        respects_negative_scale: ["horizontal", "vertical"].map(|axis| has(&format!("respects negative {axis} scale"))),
     };
     let fade = root.read_real_bounds("distance fade range");
     let distance_fade_range = if fade.lower == 0.0 && fade.upper == 0.0 { (10.0, 15.0) } else { (fade.lower, fade.upper) };
@@ -292,6 +320,9 @@ fn decal_system_definition(cx: &BuildContext<'_>, root: &TagStruct<'_>) -> Decal
         flags,
         max_overlapping: root.read_int_any("max overlapping").unwrap_or(0) as i32,
         overlapping_threshold: root.read_real("overlapping threshold").unwrap_or(0.0),
+        next_chain: reference(*root, "next decal chain"),
+        chain_upgrade_threshold: root.read_int_any("chain upgrade threshold").unwrap_or(0) as i32,
+        chain_checking_radius: root.read_real("chain upgrade checking radius").unwrap_or(0.0),
         distance_fade_range,
         decals,
         runtime_max_radius,
@@ -341,22 +372,107 @@ pub struct DecalMesh {
     pub floating: bool,
 }
 
+/// What a system further lies on, about its first hit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SecondaryReach {
+    /// The hits in a cylinder that stands along the projection's `up`, not along
+    /// the cast (H3 Sapien 0x1406A46A0, ODST 0x1407166B0 read that row).
+    Cylinder,
+    /// The structure hit in the sphere of the system's radius, and what a cast at
+    /// each instance hits that touches the box around it (Reach Sapien
+    /// 0x1404FAF30, 0x14078F2F0).
+    Sphere,
+}
+
+impl SecondaryReach {
+    /// Whether what the second cast hit counts. Offsets are from the first hit.
+    fn holds(self, offset: [f32; 3], up: [f32; 3], radius: f32) -> bool {
+        match self {
+            Self::Cylinder => in_cylinder(offset, up, radius, 0.0),
+            Self::Sphere => dot(offset, offset) <= radius * radius,
+        }
+    }
+
+    /// Whether an instance whose sphere of radius `size` is centered there is
+    /// cast at.
+    fn meets(self, offset: [f32; 3], size: f32, up: [f32; 3], radius: f32) -> bool {
+        match self {
+            Self::Cylinder => in_cylinder(offset, up, radius, size),
+            Self::Sphere => {
+                let outside = offset.map(|axis| (axis.abs() - radius).max(0.0));
+                dot(outside, outside) <= size * size
+            }
+        }
+    }
+}
+
+/// Which way the cast at an instance leans: towards its center, and along the
+/// normal by the radius (H3 Sapien 0x14043BDFD, ODST 0x140441ABD, Reach
+/// 0x1404FB3E8). The games mean to take out the part along the cast, whose
+/// length is the radius, and divide by that length once instead of twice.
+fn instance_lean(offset: [f32; 3], normal: [f32; 3], radius: f32) -> [f32; 3] {
+    unit_or_unchanged(plus_scaled(offset, normal, radius * dot(offset, normal)))
+}
+
+fn in_cylinder(offset: [f32; 3], axis: [f32; 3], radius: f32, padding: f32) -> bool {
+    let along = dot(offset, axis);
+    let lateral = plus_scaled(offset, axis, -along);
+    along.abs() <= radius * 0.5 + padding && dot(lateral, lateral) <= (radius + padding).powi(2)
+}
+
+/// How a game lays decals down.
 #[derive(Clone, Copy)]
-struct DecalLimits {
+pub(super) struct DecalLimits {
     vertices: usize,
     indices: usize,
     clusters: usize,
     reject_system: bool,
+    secondary: SecondaryReach,
+    /// The placed systems stand together, so `max overlapping` counts them (H3
+    /// Sapien 0x14043B5A0, ODST 0x140441260). Reach's bake deletes each once it
+    /// is copied (0x1404F9250): none ever meets another.
+    placed_overlap: bool,
+    /// A placed decal's scale is its size (Reach Sapien 0x1408AD440). Halo 3 and
+    /// ODST place a decal by its rotation and position and never read its scale
+    /// (H3 Sapien 0x14043ED70, ODST 0x140444A20).
+    scale_is_size: bool,
 }
 
 impl DecalLimits {
-    const HALO3: Self = Self { vertices: 5120, indices: 7168, clusters: 6, reject_system: true };
-    const ODST: Self = Self { vertices: 1024, indices: 1024, clusters: 4, reject_system: true };
-    const REACH: Self = Self { vertices: 1024, indices: usize::MAX, clusters: 4, reject_system: false };
+    const HALO3: Self = Self { vertices: 5120, indices: 7168, clusters: 6, reject_system: true, ..Self::ODST };
+    const ODST: Self = Self {
+        vertices: 1024, indices: 1024, clusters: 4, reject_system: true,
+        secondary: SecondaryReach::Cylinder, placed_overlap: true, scale_is_size: false,
+    };
+    pub(super) const REACH: Self = Self {
+        vertices: 1024, indices: usize::MAX, clusters: 4, reject_system: false,
+        secondary: SecondaryReach::Sphere, placed_overlap: false, scale_is_size: true,
+    };
     const PIECES: usize = 16;
 
     fn permits(self, vertices: usize, indices: usize) -> bool {
         vertices < self.vertices && indices < self.indices
+    }
+
+    /// Half the width and height of a placed decal of radius `rolled`, whose
+    /// picture has `aspect`.
+    fn placed_extents(self, flags: DecalSystemFlags, scale: (f32, f32), rolled: f32, aspect: f32) -> [f32; 2] {
+        let [width, height] = if self.scale_is_size {
+            let size = |scale: f32, keeps_sign: bool| {
+                if scale.abs() < LEAST_SIZE {
+                    rolled
+                } else if keeps_sign {
+                    scale
+                } else {
+                    scale.abs()
+                }
+            };
+            let [across, up] = flags.respects_negative_scale;
+            [size(scale.0, across), size(scale.1, up)]
+        } else {
+            [rolled; 2]
+        };
+        [width * aspect, height]
     }
 }
 
@@ -498,19 +614,23 @@ fn surface_ring(model: &CollisionBspModel, s: u32) -> Vec<SurfaceEdge> {
     Vec::new()
 }
 
+/// How far behind its place a decal's cast starts.
+pub(crate) const DECAL_CAST_BACK: f32 = 0.01;
+
 /// The primary collision of a decal (`c_decal_system::collide`, Ares
 /// `decals.cpp:2763`): structure and instances (unless the system drops
 /// one), front faces, invisible surfaces ignored; the hit must be on a
 /// decalable surface, and an instance's definition must have no render BSP.
 fn primary_collision(level: &Level, flags: DecalSystemFlags, origin: [f32; 3], forward: [f32; 3]) -> Option<Hit> {
-    let start = RealPoint3d { x: origin[0] - 0.01 * forward[0], y: origin[1] - 0.01 * forward[1], z: origin[2] - 0.01 * forward[2] };
+    let [x, y, z] = std::array::from_fn(|axis| origin[axis] - DECAL_CAST_BACK * forward[axis]);
+    let start = RealPoint3d { x, y, z };
     let v = RealVector3d { i: forward[0], j: forward[1], k: forward[2] };
     let test = CollisionTestFlags::new(CollisionTestFlags::FRONT_FACING | CollisionTestFlags::IGNORE_INVISIBLE);
     let mut best: Option<Hit> = None;
     let mut best_t = 1.0f32;
     for (index, b) in level.collision.bsps.iter().filter(|(index, _)| level.active.contains(*index)) {
         if !flags.no_structure_collision
-            && let Some(h) = b.structure.test_vector(start, v, best_t, test)
+            && let Some(h) = b.structure_test_vector(start, v, best_t, test)
             && best.is_none_or(|x| h.t < x.t)
         {
             best_t = h.t;
@@ -545,7 +665,7 @@ fn collision_model<'a>(level: &'a Level, hit: &Hit) -> Option<(&'a CollisionBspM
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Hit {
+pub(super) struct Hit {
     bsp: BspIndex,
     leaf: Option<u32>,
     instance: Option<u16>,
@@ -883,12 +1003,8 @@ pub fn decals_place(level: &Level, tags: &Tags, threads: usize) -> Result<Placed
         let mut overlaps = HashMap::<(u16, [i32; 3]), Vec<[f32; 3]>>::new();
         for (index, center, cluster, meshes) in built.into_iter().flatten() {
             let Some(system) = out.systems[usize::from(index)].1.as_deref() else { continue };
-            let reach = if level.scenario.game == GameId::HaloReach {
-                (1.0 - system.overlapping_threshold) * system.runtime_max_radius
-            } else {
-                2.0 * system.runtime_max_radius - system.overlapping_threshold
-            };
-            if system.max_overlapping > 0 && reach.is_finite() && reach > 0.0
+            let reach = 2.0 * system.runtime_max_radius - system.overlapping_threshold;
+            if limits.placed_overlap && system.max_overlapping > 0 && reach.is_finite() && reach > 0.0
                 && !admit_overlap(&mut overlaps, index, center, reach, system.max_overlapping as usize)
             {
                 continue;
@@ -906,14 +1022,7 @@ pub fn decals_place(level: &Level, tags: &Tags, threads: usize) -> Result<Placed
         let clusters = match limits {
             Some(limits) => {
                 let key = (mesh.scenario_decal, primary, mesh.center.map(f32::to_bits), mesh.radius.to_bits());
-                coverage.entry(key).or_insert_with(|| {
-                    let mut clusters = structure_clusters_in_sphere(&level.portals, primary, arr_point(mesh.center), mesh.radius, limits.clusters);
-                    if !clusters.contains(&primary) {
-                        clusters.truncate(limits.clusters - 1);
-                        clusters.insert(0, primary);
-                    }
-                    clusters
-                }).as_slice()
+                coverage.entry(key).or_insert_with(|| decal_clusters(level, primary, mesh.center, mesh.radius, limits)).as_slice()
             }
             None => std::slice::from_ref(&primary),
         };
@@ -924,6 +1033,17 @@ pub fn decals_place(level: &Level, tags: &Tags, threads: usize) -> Result<Placed
     }
     out.clusters = by_cluster.into_iter().map(|((bsp, cluster), meshes)| (ClusterReference { bsp, cluster }, meshes)).collect();
     Ok(out)
+}
+
+/// The clusters a decal system is drawn with: those its sphere reaches from the
+/// one it lies in.
+pub(super) fn decal_clusters(level: &Level, primary: ClusterReference, center: [f32; 3], radius: f32, limits: DecalLimits) -> Vec<ClusterReference> {
+    let mut clusters = structure_clusters_in_sphere(&level.portals, primary, arr_point(center), radius, limits.clusters);
+    if !clusters.contains(&primary) {
+        clusters.truncate(limits.clusters - 1);
+        clusters.insert(0, primary);
+    }
+    clusters
 }
 
 fn admit_overlap(
@@ -955,29 +1075,36 @@ fn admit_overlap(
 }
 
 impl DecalDefinition {
-    pub(super) fn sprite(&self, sequence: usize, index: usize, manual: bool) -> (DecalSprite, f32) {
+    pub(super) fn sprite(&self, sequence: usize, index: usize, manual: bool) -> DecalSprite {
         let full = DecalSprite { right: 1.0, bottom: 1.0, ..DecalSprite::default() };
-        let Some(bitmap) = &self.bitmap else { return (full, self.bitmap_aspect) };
+        let Some(bitmap) = &self.bitmap else { return full };
         let sequences = if manual && !bitmap.manual_sequences.is_empty() { &bitmap.manual_sequences } else { &bitmap.sequences };
-        let Some(sprite) = sequences.get(sequence).and_then(|sequence| sequence.sprites.get(index)) else { return (full, self.bitmap_aspect) };
-        let width = (sprite.right - sprite.left).abs();
-        let height = (sprite.bottom - sprite.top).abs();
-        if width == 0.0 || height == 0.0 {
-            return (full, self.bitmap_aspect);
+        let Some(sprite) = sequences.get(sequence).and_then(|sequence| sequence.sprites.get(index)) else { return full };
+        if sprite.left == sprite.right || sprite.top == sprite.bottom {
+            return full;
         }
-        let image = usize::try_from(sprite.bitmap_index).ok().and_then(|index| bitmap.images.get(index));
-        let aspect = image.map_or(self.bitmap_aspect, |image| aspect(image.width, image.height)) * width / height;
-        (DecalSprite {
+        DecalSprite {
             bitmap_index: sprite.bitmap_index, left: sprite.left, right: sprite.right,
             top: sprite.top, bottom: sprite.bottom, registration: sprite.registration_point,
-        }, aspect)
+        }
+    }
+
+    /// Every sprite a roll can give.
+    pub fn sprites(&self) -> Vec<DecalSprite> {
+        let Some(bitmap) = self.bitmap.as_ref().filter(|_| self.has_sprite) else { return vec![self.sprite(0, 0, true)] };
+        let sequences = if bitmap.manual_sequences.is_empty() { &bitmap.sequences } else { &bitmap.manual_sequences };
+        sequences
+            .iter()
+            .enumerate()
+            .flat_map(|(at, sequence)| (0..sequence.sprites.len().max(1)).map(move |index| self.sprite(at, index, true)))
+            .collect()
     }
 
     pub(super) fn first_sequence_sprites(&self) -> usize {
         self.bitmap.as_ref().and_then(|bitmap| bitmap.sequences.first()).map_or(0, |sequence| sequence.sprites.len())
     }
 
-    fn roll_sprite(&self, random: &mut Random) -> (DecalSprite, f32) {
+    fn roll_sprite(&self, random: &mut Random) -> DecalSprite {
         let (sequence, index) = match &self.bitmap {
             Some(bitmap) if self.has_sprite => {
                 // 0x14043B380 uses the upper bits for both draws, and prefers manual sequences.
@@ -990,6 +1117,129 @@ impl DecalDefinition {
         };
         self.sprite(sequence, index, true)
     }
+}
+
+/// What one decal of a system draws as it is made.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct DecalRoll {
+    pub radius: f32,
+    pub decay: f32,
+    pub lifespan: f32,
+    pub sprite: DecalSprite,
+}
+
+impl DecalDefinition {
+    pub(super) fn roll(&self, random: &mut Random) -> DecalRoll {
+        let radius = random.real_random_range(self.radius.0, self.radius.1);
+        let decay = random.real_random_range(self.decay.0, self.decay.1);
+        let lifespan = random.real_random_range(self.lifespan.0, self.lifespan.1);
+        let sprite = self.roll_sprite(random);
+        DecalRoll { radius, decay, lifespan, sprite }
+    }
+}
+
+/// A decal system's projection onto what it hit first.
+pub(super) struct DecalCast {
+    projection: Projection,
+    left_handed: bool,
+    primary: Hit,
+}
+
+impl DecalCast {
+    /// Along the unit vector `forward`, `up` roughly up. The turn and the
+    /// mirrors are drawn before the cast, whether or not it hits.
+    pub(super) fn new(level: &Level, flags: DecalSystemFlags, origin: [f32; 3], forward: [f32; 3], up: [f32; 3], random: &mut Random) -> Option<Self> {
+        let left = unit_or_unchanged(cross(up, forward));
+        let up = cross(forward, left);
+        let (projection, left_handed) = Projection { forward, left, up, position: origin, scale: 1.0 }.turned(flags, random);
+        let primary = primary_collision(level, flags, origin, forward)?;
+        Some(Self { projection: Projection { position: primary.point, ..projection }, left_handed, primary })
+    }
+
+    pub(super) fn center(&self) -> [f32; 3] {
+        self.primary.point
+    }
+
+    /// How far along the ray it hit, as a part of its length.
+    pub(super) fn distance(&self) -> f32 {
+        self.primary.t
+    }
+
+    pub(super) fn cluster(&self, level: &Level, fallback: Option<ClusterReference>) -> Option<ClusterReference> {
+        hit_cluster(level, &self.primary, fallback)
+    }
+
+    /// Everything the system lies on, the first hit first.
+    pub(super) fn hits(&self, level: &Level, flags: DecalSystemFlags, radius: f32, limits: DecalLimits) -> Vec<Hit> {
+        let mut hits = vec![self.primary];
+        secondary_hits(level, flags, limits.secondary, self.projection.up, radius, &mut hits);
+        hits
+    }
+}
+
+impl Projection {
+    /// Turned about its forward and mirrored as `flags` ask, and whether that
+    /// left it left-handed.
+    fn turned(mut self, flags: DecalSystemFlags, random: &mut Random) -> (Self, bool) {
+        let rotation = if flags.random_rotation { random.real_random_range(0.0, std::f32::consts::TAU) } else { 0.0 };
+        let u_mirror = flags.random_u_mirror && random.random_boolean();
+        let v_mirror = flags.random_v_mirror && random.random_boolean();
+        // The texture rotation about forward, then the mirrors.
+        let (s, c) = rotation.sin_cos();
+        let (l, u) = (self.left, self.up);
+        self.left = [0, 1, 2].map(|k| c * l[k] + s * u[k]);
+        self.up = [0, 1, 2].map(|k| -s * l[k] + c * u[k]);
+        if u_mirror {
+            self.left = self.left.map(|v| -v);
+        }
+        if v_mirror {
+            self.up = self.up.map(|v| -v);
+        }
+        (self, u_mirror != v_mirror)
+    }
+}
+
+/// One decal of a system as it is laid down.
+pub(super) struct DecalPlacing<'a> {
+    pub system: &'a DecalSystemDefinition,
+    pub decal: &'a DecalDefinition,
+    /// What its pieces are called ([`DecalMesh`]).
+    pub names: (u32, u16, u16),
+    pub sprite: DecalSprite,
+    pub extents: [f32; 2],
+    /// The system's.
+    pub radius: f32,
+    /// For a hit in no cluster.
+    pub fallback: Option<ClusterReference>,
+}
+
+/// The pieces of one decal over `hits`. `None`: it cannot be built, or is too
+/// large for `limits`.
+pub(super) fn decal_pieces(level: &Level, cast: &DecalCast, hits: &[Hit], placing: &DecalPlacing<'_>, limits: DecalLimits) -> Option<Vec<DecalMesh>> {
+    let DecalPlacing { system, decal, names: (scenario_decal, system_index, index), sprite, extents, radius, fallback } = *placing;
+    if extents.iter().any(|&extent| !extent.is_finite() || extent == 0.0) {
+        return None;
+    }
+    let mut pieces = Vec::new();
+    let (mut vertex_count, mut index_count) = (0, 0);
+    for (i, hit) in hits.iter().enumerate() {
+        let Some(cluster) = hit_cluster(level, hit, fallback) else { continue };
+        let (vertices, indices, floating) =
+            build_mesh(level, system, decal, hit, cast.projection, extents, cast.left_handed, i == 0, hits.len() == 1, limits)?;
+        if vertices.is_empty() || indices.len() < 3 {
+            continue;
+        }
+        vertex_count += vertices.len();
+        index_count += indices.len();
+        pieces.push(DecalMesh {
+            scenario_decal, system: system_index, decal: index, cluster, instance: hit.instance,
+            vertices, indices, sprite, texture_scale: extents,
+            radius,
+            extents, center: cast.center(), pass: decal.pass,
+            specular: if decal.specular_modulate { decal.specular_multiplier } else { 1.0 }, floating,
+        });
+    }
+    (limits.permits(vertex_count, index_count) && !pieces.is_empty()).then_some(pieces)
 }
 
 /// The meshes of one runtime decal (`c_decal_system::create_at_index`, 0x14043C2D0).
@@ -1006,81 +1256,31 @@ fn decal_meshes(
     let mut forward = [-m[2][0], -m[2][1], -m[2][2]];
     forward = if dot(forward, forward) > 0.0 { unit_or_unchanged(forward) } else { [1.0, 0.0, 0.0] };
     let up = unit_or_unchanged([-m[0][0], -m[0][1], -m[0][2]]);
-    let left = unit_or_unchanged(cross(up, forward));
-    let up = cross(forward, left);
-    let mut projection = Projection { forward, left, up, position: [rd.position.x, rd.position.y, rd.position.z], scale: 1.0 };
-    let rotation = if system.flags.random_rotation { random.real_random_range(0.0, std::f32::consts::TAU) } else { 0.0 };
-    let u_mirror = system.flags.random_u_mirror && random.random_boolean();
-    let v_mirror = system.flags.random_v_mirror && random.random_boolean();
-    // The texture rotation about forward, then the mirrors.
-    let (s, c) = rotation.sin_cos();
-    let (l, u) = (projection.left, projection.up);
-    projection.left = [0, 1, 2].map(|k| c * l[k] + s * u[k]);
-    projection.up = [0, 1, 2].map(|k| -s * l[k] + c * u[k]);
-    if u_mirror {
-        projection.left = projection.left.map(|v| -v);
-    }
-    if v_mirror {
-        projection.up = projection.up.map(|v| -v);
-    }
-    let left_handed = u_mirror != v_mirror;
-    let primary = primary_collision(level, system.flags, projection.position, projection.forward)?;
-    let primary_cluster = hit_cluster(level, &primary, rd)?;
-    projection.position = primary.point;
+    let cast = DecalCast::new(level, system.flags, [rd.position.x, rd.position.y, rd.position.z], forward, up, &mut random)?;
+    let fallback = Some(ClusterReference { bsp: rd.bsp, cluster: rd.cluster });
+    let primary_cluster = cast.cluster(level, fallback)?;
+    let radius = system.runtime_max_radius;
+    let hits = cast.hits(level, system.flags, radius, limits);
     let mut out = Vec::new();
-    let mut hits = vec![primary];
-    let scale = placement_scale(rd.scale);
-    let system_radius = system.runtime_max_radius * scale[0].abs().max(scale[1].abs());
-    for (di, decal) in system.decals.iter().enumerate() {
-        let radius = random.real_random_range(decal.radius.0, decal.radius.1);
-        random.skip(2); // Decay and lifespan.
-        let (sprite, aspect) = decal.roll_sprite(&mut random);
-        let extents = [radius * aspect * scale[0], radius * scale[1]];
-        if extents.iter().any(|&extent| !extent.is_finite() || extent == 0.0) {
-            if limits.reject_system {
-                return None;
-            }
-            continue;
-        }
-        if di == 0 {
-            secondary_hits(level, system.flags, projection.forward, system_radius, &mut hits);
-        }
-        let mut pieces = Vec::new();
-        let (mut vertex_count, mut index_count) = (0, 0);
-        for (i, hit) in hits.iter().enumerate() {
-            let Some(cluster) = hit_cluster(level, hit, rd) else { continue };
-            let Some((vertices, indices, floating)) = build_mesh(level, system, decal, hit, projection, extents, left_handed, i == 0, hits.len() == 1, limits) else {
-                pieces.clear();
-                break;
-            };
-            if vertices.is_empty() || indices.len() < 3 {
-                continue;
-            }
-            vertex_count += vertices.len();
-            index_count += indices.len();
-            pieces.push(DecalMesh {
-                scenario_decal: rd.scenario_decal, system: system_index, decal: di as u16, cluster, instance: hit.instance,
-                vertices, indices, sprite, texture_scale: extents,
-                radius: system_radius,
-                extents, center: primary.point, pass: decal.pass,
-                specular: if decal.specular_modulate { decal.specular_multiplier } else { 1.0 }, floating,
-            });
-        }
+    for (index, decal) in (0u16..).zip(&system.decals) {
+        let roll = decal.roll(&mut random);
+        let extents = limits.placed_extents(system.flags, rd.scale, roll.radius, decal.bitmap_aspect);
+        let placing = DecalPlacing { system, decal, names: (rd.scenario_decal, system_index, index), sprite: roll.sprite, extents, radius, fallback };
         // 0x140442390 and 0x14043C2D0 keep the system only if every decal built.
-        if !limits.permits(vertex_count, index_count) || pieces.is_empty() {
-            if limits.reject_system {
-                return None;
-            }
-        } else {
-            out.extend(pieces);
+        match decal_pieces(level, &cast, &hits, &placing, limits) {
+            Some(pieces) => out.extend(pieces),
+            None if limits.reject_system => return None,
+            None => {}
         }
     }
-    (!out.is_empty()).then_some((system_index, primary.point, primary_cluster, out))
+    (!out.is_empty()).then_some((system_index, cast.center(), primary_cluster, out))
 }
 
 /// The second cast goes through a primary instance and then each instance in
-/// the cylinder gets an individual cast (0x14043BBB1, 0x14043BF67).
-fn secondary_hits(level: &Level, flags: DecalSystemFlags, forward: [f32; 3], radius: f32, hits: &mut Vec<Hit>) {
+/// `reach` gets an individual cast (0x14043BBB1, 0x14043BF67). The first
+/// is `collision_test_vector` without its instance bit (0x140440420 →
+/// 0x1403F4640), so it passes the open seams as the primary cast does.
+fn secondary_hits(level: &Level, flags: DecalSystemFlags, reach: SecondaryReach, up: [f32; 3], radius: f32, hits: &mut Vec<Hit>) {
     if flags.use_primary_collision_only || flags.force_quad || flags.force_planar || !radius.is_finite() || radius <= 0.0 {
         return;
     }
@@ -1105,22 +1305,16 @@ fn secondary_hits(level: &Level, flags: DecalSystemFlags, forward: [f32; 3], rad
         collision_model(level, hit).and_then(|(model, _)| model.surfaces.get(hit.surface as usize)).is_some_and(decalable_surface)
             && (!flags.restrict_to_single_material || material(hit) == primary_material)
     };
-    let inside = |point: [f32; 3], padding: f32| {
-        let offset = minus(point, primary.point);
-        let along = dot(offset, forward);
-        let lateral = plus_scaled(offset, forward, -along);
-        along.abs() <= radius * 0.5 + padding && dot(lateral, lateral) <= (radius + padding).powi(2)
-    };
     let active = || level.collision.bsps.iter().filter(|(index, _)| level.active.contains(*index));
     if primary.instance.is_some() && !flags.no_structure_collision {
         let mut closest: Option<Hit> = None;
         for (index, bsp) in active() {
             let max = closest.map_or(1.0, |hit| hit.t);
-            if let Some(h) = bsp.structure.test_vector(arr_point(from), vector(step), max, ray_flags) {
+            if let Some(h) = bsp.structure_test_vector(arr_point(from), vector(step), max, ray_flags) {
                 closest = Some(Hit { bsp: *index, leaf: Some(h.leaf), instance: None, surface: h.surface, t: h.t, point: [h.point.x, h.point.y, h.point.z] });
             }
         }
-        if let Some(hit) = closest.filter(|hit| inside(hit.point, 0.0) && accepts(hit)) {
+        if let Some(hit) = closest.filter(|hit| reach.holds(minus(hit.point, primary.point), up, radius) && accepts(hit)) {
             hits.push(hit);
         }
     }
@@ -1142,13 +1336,13 @@ fn secondary_hits(level: &Level, flags: DecalSystemFlags, forward: [f32; 3], rad
                 return;
             }
             let Some(instance) = instances.get(candidate as usize) else { continue };
+            let offset = minus(instance.center, primary.point);
             if (*index == primary.bsp && Some(instance.instance) == primary.instance)
-                || instance.radius < 0.0 || !inside(instance.center, instance.radius)
+                || instance.radius < 0.0 || !reach.meets(offset, instance.radius, up, radius)
             {
                 continue;
             }
-            let offset = minus(instance.center, primary.point);
-            let shift = unit_or_unchanged(plus_scaled(offset, normal, -dot(offset, normal)));
+            let shift = instance_lean(offset, normal, radius);
             let start = plus_scaled(from, shift, 0.5 * radius);
             let cast = plus_scaled(step, shift, 0.5 * radius);
             let (start, cast) = to_local(&instance.transform, start, cast);
@@ -1168,11 +1362,11 @@ pub(super) fn placement_scale((x, y): (f32, f32)) -> [f32; 2] {
     [x, if y == 0.0 { x } else { y }]
 }
 
-fn hit_cluster(level: &Level, hit: &Hit, rd: &RuntimeDecal) -> Option<ClusterReference> {
+fn hit_cluster(level: &Level, hit: &Hit, fallback: Option<ClusterReference>) -> Option<ClusterReference> {
     let bsp = level.collision.bsp(hit.bsp)?;
     let cluster = hit.leaf.and_then(|leaf| bsp.cluster_of_leaf(leaf))
         .or_else(|| level.collision.cluster_at(BspMask::single(hit.bsp), arr_point(hit.point)).map(|c| c.cluster))
-        .or_else(|| (hit.bsp == rd.bsp).then_some(rd.cluster))?;
+        .or_else(|| fallback.filter(|fallback| fallback.bsp == hit.bsp).map(|fallback| fallback.cluster))?;
     Some(ClusterReference { bsp: hit.bsp, cluster })
 }
 
@@ -1185,7 +1379,7 @@ mod tests {
     use crate::structures::structure_seams::{SeamBspInput, SeamIdentifierInput};
 
     #[test]
-    fn the_sprite_roll_prefers_manual_sequences_and_uses_the_window_aspect() {
+    fn the_sprite_roll_prefers_manual_sequences() {
         let sheet = BitmapSequence { sprites: vec![BitmapSprite { right: 1.0, bottom: 1.0, ..BitmapSprite::default() }], ..BitmapSequence::default() };
         let sprite = BitmapSprite { bitmap_index: 2, left: 0.25, right: 0.75, top: 0.5, bottom: 0.75, ..BitmapSprite::default() };
         let manual = BitmapSequence {
@@ -1194,18 +1388,51 @@ mod tests {
         };
         let decal = DecalDefinition {
             bitmap: Some(Arc::new(BitmapHeader { sequences: vec![sheet], manual_sequences: vec![manual], ..BitmapHeader::default() })),
-            bitmap_aspect: 2.0,
             has_sprite: true,
             ..DecalDefinition::default()
         };
         let mut random = Random(1);
-        let (made, aspect) = decal.roll_sprite(&mut random);
+        let made = decal.roll_sprite(&mut random);
         assert_eq!(made.bitmap_index, 2);
         assert_eq!([made.left, made.top, made.right, made.bottom], [0.25, 0.5, 0.75, 0.75]);
-        assert_eq!(aspect, 4.0);
         let mut control = Random(1);
         control.skip(2);
         assert_eq!(random, control);
+    }
+
+    /// Halo 3 leaves the scale unread; Reach takes it for the size, where there
+    /// is one. The picture widens both.
+    #[test]
+    fn a_placed_scale_is_a_size_in_reach() {
+        let flags = DecalSystemFlags::default();
+        let extents = |limits: DecalLimits, flags, scale| limits.placed_extents(flags, scale, 0.5, 2.0);
+        assert_eq!(extents(DecalLimits::HALO3, flags, (3.0, 4.0)), [1.0, 0.5]);
+        assert_eq!(extents(DecalLimits::REACH, flags, (3.0, 4.0)), [6.0, 4.0]);
+        assert_eq!(extents(DecalLimits::REACH, flags, (0.0, 4.0)), [1.0, 4.0], "the radius stands in for one that is missing");
+        assert_eq!(extents(DecalLimits::REACH, flags, (-3.0, -4.0)), [6.0, 4.0]);
+        let mirrored = DecalSystemFlags { respects_negative_scale: [true, false], ..flags };
+        assert_eq!(extents(DecalLimits::REACH, mirrored, (-3.0, -4.0)), [-6.0, 4.0]);
+    }
+
+    /// Halo 3's cylinder stands along the projection's `up`. There a sphere
+    /// reaches further, and less far at the cylinder's edge.
+    #[test]
+    fn reach_takes_second_hits_in_a_sphere() {
+        let up = [0.0, 0.0, -1.0];
+        let holds = |offset| [SecondaryReach::Cylinder, SecondaryReach::Sphere].map(|reach| reach.holds(offset, up, 1.0));
+        assert_eq!(holds([0.0, 0.0, -0.9]), [false, true]);
+        assert_eq!(holds([0.95, 0.0, -0.45]), [true, false]);
+        assert_eq!(holds([0.5, 0.0, 0.2]), [true, true]);
+        assert_eq!(holds([1.1, 0.0, 0.0]), [false, false]);
+        let meets = |offset| SecondaryReach::Sphere.meets(offset, 0.5, up, 1.0);
+        assert!(meets([0.0, 0.0, -1.4]) && meets([1.3, 1.3, 0.0]));
+        assert!(!meets([1.4, 1.4, 0.0]) && !meets([0.0, 1.6, 0.0]));
+    }
+
+    #[test]
+    fn a_cast_at_an_instance_leans_along_the_normal() {
+        let (offset, normal) = ([3.0, 0.0, 2.0], [0.0, 0.0, 1.0]);
+        assert!((dot(instance_lean(offset, normal, 1.0), [0.6, 0.0, 0.8]) - 1.0).abs() < 1.0e-5);
     }
 
     #[test]

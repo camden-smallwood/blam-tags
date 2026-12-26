@@ -136,6 +136,7 @@ fn a_register_that_can_become_zero_has_no_material_value_in_any_lane() {
     let request = PassRequest::Halo2 {
         vertex: Halo2Vertex::World, file: ShaderFile::Kit("test.psh".to_owned()), cases: Box::default(), alpha_test: None,
         og_xbox_mip_slots: 0,
+        depth_target: false,
     };
     let layer = Dx9Layer::Lightmap;
     let mut draw = Dx9DrawPass::new(layer_entry(layer), layer, request, Dx9Depth::default());
@@ -172,6 +173,32 @@ fn live_ce_glass_bank_keeps_partial_writes_and_zero_is_a_write() {
     assert_eq!(device.vertex_c15_c25[6..], [[7.0; 4], [8.0; 4], [9.0; 4], [10.0; 4], [11.0; 4]]);
 }
 
+/// A queued generic (MCC Sapien `0x753E10`, `0x7B1800`): the lights first, then
+/// its maps' transforms over c15 to c20, which glass drawn next then reads.
+#[test]
+fn a_groups_maps_lie_over_the_lights_it_uploads() {
+    let rows: [[f32; 4]; 8] = std::array::from_fn(|row| [100.0 + row as f32; 4]);
+    let lights = CeCarryWrites { vertex_c15_c25: std::array::from_fn(|at| Some([at as f32 + 1.0; 4])), ..CeCarryWrites::default() };
+    let after = |written: usize| {
+        let mut writes = lights;
+        writes.maps(&rows[..written]);
+        let mut device = CeCarryState::default();
+        device.apply(writes);
+        device.vertex_c15_c25.map(|row| row[0])
+    };
+    // c13 and c14, the first map's, are not among the carried registers.
+    assert_eq!(after(8), [102.0, 103.0, 104.0, 105.0, 106.0, 107.0, 7.0, 8.0, 9.0, 10.0, 11.0]);
+    // A plasma writes c13 to c18; a generic without maps nothing.
+    assert_eq!(after(6), [102.0, 103.0, 104.0, 105.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0]);
+    assert_eq!(after(0), std::array::from_fn(|at| at as f32 + 1.0));
+    // One drawn at once uploads no lights: c21 to c25 keep what was there.
+    let mut device = CeCarryState { vertex_c15_c25: [[0.5; 4]; 11], stage0_max_lod: None };
+    let mut writes = CeCarryWrites::default();
+    writes.maps(&rows);
+    device.apply(writes);
+    assert_eq!((device.vertex_c15_c25[5], device.vertex_c15_c25[6..].to_vec()), ([107.0; 4], vec![[0.5; 4]; 5]));
+}
+
 #[test]
 fn ce_water_cap_is_retained_until_another_reflection_sets_it() {
     use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
@@ -187,11 +214,16 @@ fn ce_water_cap_is_retained_until_another_reflection_sets_it() {
     assert_eq!(device.stage0_sampler(ordinary).lod, [None, Some(3)]);
 }
 
+/// A pass of a template that a surface draws.
+fn surface_pass(path: &str) -> Dx9Pass {
+    Dx9Pass { path: path.to_owned(), vertex_shader: "test".to_owned(), ..Dx9Pass::default() }
+}
+
 #[test]
 fn halo2_turns_stay_in_template_order_at_each_lod() {
     let level = |max_pixels, passes: &[&str]| {
         let mut layers: [Box<[Dx9Pass]>; blam_sim::render::render_layers_dx9::DX9_LAYER_COUNT] = std::array::from_fn(|_| Box::default());
-        layers[Dx9Layer::Transparent as usize] = passes.iter().map(|&path| Dx9Pass { path: path.to_owned(), ..Dx9Pass::default() }).collect();
+        layers[Dx9Layer::Transparent as usize] = passes.iter().map(|&path| surface_pass(path)).collect();
         Halo2ShaderLevel { max_pixels, layers, available_layers: 0 }
     };
     let shader = SurfaceShader::Halo2(Arc::new(Halo2Shader {
@@ -244,9 +276,8 @@ fn halo2_sky_uses_only_layer_fifteen_even_when_the_shader_has_camouflage() {
 
     let level = |max_pixels, sky: &str| {
         let mut layers: [Box<[Dx9Pass]>; blam_sim::render::render_layers_dx9::DX9_LAYER_COUNT] = std::array::from_fn(|_| Box::default());
-        let pass = |path: &str| Dx9Pass { path: path.to_owned(), ..Dx9Pass::default() };
-        layers[Dx9Layer::ActiveCamo as usize] = Box::new([pass("camo")]);
-        layers[Dx9Layer::Transparent as usize] = Box::new([pass(sky)]);
+        layers[Dx9Layer::ActiveCamo as usize] = Box::new([surface_pass("camo")]);
+        layers[Dx9Layer::Transparent as usize] = Box::new([surface_pass(sky)]);
         Halo2ShaderLevel { max_pixels, layers, available_layers: 0 }
     };
     let shader = SurfaceShader::Halo2(Arc::new(Halo2Shader {
@@ -270,11 +301,11 @@ fn halo2_studio_lights_keep_the_authored_diffuse_and_specular_passes() {
 
     let mut layers: [Box<[Dx9Pass]>; blam_sim::render::render_layers_dx9::DX9_LAYER_COUNT] = std::array::from_fn(|_| Box::default());
     layers[Dx9Layer::LightDiffuse as usize] = Box::new([
-        Dx9Pass { path: "diffuse0".to_owned(), ..Dx9Pass::default() },
-        Dx9Pass { path: "diffuse1".to_owned(), ..Dx9Pass::default() },
+        surface_pass("diffuse0"),
+        surface_pass("diffuse1"),
     ]);
-    layers[Dx9Layer::LightDiffuseHigh as usize] = Box::new([Dx9Pass { path: "high".to_owned(), ..Dx9Pass::default() }]);
-    layers[Dx9Layer::LightSpecular as usize] = Box::new([Dx9Pass { path: "specular".to_owned(), ..Dx9Pass::default() }]);
+    layers[Dx9Layer::LightDiffuseHigh as usize] = Box::new([surface_pass("high")]);
+    layers[Dx9Layer::LightSpecular as usize] = Box::new([surface_pass("specular")]);
     let shader = SurfaceShader::Halo2(Arc::new(Halo2Shader {
         template: TagKey::kit_file(StoreId::of(Path::new("dx9 material"), None, None), "test"),
         lighting: H2ShaderLighting { specular_brightness: 1.0, ambient_bias: 0.0 },
@@ -306,7 +337,7 @@ fn halo2_objects_answer_the_self_shadow_and_bloom_entries() {
 
     let mut layers: [Box<[Dx9Pass]>; blam_sim::render::render_layers_dx9::DX9_LAYER_COUNT] = std::array::from_fn(|_| Box::default());
     for (layer, path) in [(Dx9Layer::ObjectLightmap, "object lightmap"), (Dx9Layer::Prt, "prt"), (Dx9Layer::Bloom, "bloom")] {
-        layers[layer as usize] = Box::new([Dx9Pass { path: path.to_owned(), ..Dx9Pass::default() }]);
+        layers[layer as usize] = Box::new([surface_pass(path)]);
     }
     let shader = SurfaceShader::Halo2(Arc::new(Halo2Shader {
         template: TagKey::kit_file(StoreId::of(Path::new("dx9 material"), None, None), "test"),
@@ -348,6 +379,7 @@ fn halo2_lightmap_draw() -> Dx9DrawPass {
     let request = PassRequest::Halo2 {
         vertex: Halo2Vertex::World, file: ShaderFile::Kit("test.psh".to_owned()), cases: Box::default(), alpha_test: None,
         og_xbox_mip_slots: 0,
+        depth_target: false,
     };
     Dx9DrawPass::new(layer_entry(Dx9Layer::Lightmap), Dx9Layer::Lightmap, request, Dx9Depth::default())
 }
@@ -453,4 +485,51 @@ fn halo2_water_sections_take_c0_to_c2_every_draw() {
     let drawn: Vec<(BlockLifetime, u32)> = changing.iter().map(|row| (row.lifetime, row.member.offset / 16)).collect();
     assert_eq!(drawn, [(BlockLifetime::Draw, 0), (BlockLifetime::Draw, 1), (BlockLifetime::Draw, 2)]);
     assert_eq!(row_at(&fixed, 3), [4.0; 4]);
+}
+
+/// With the Halo 2 kit, every vertex shader that draws a surface links for a
+/// level's vertices, a mesh of one node and a skinned one, and hands on its clip
+/// position, which the materials' second target is made from.
+#[test]
+fn every_halo_2_surface_stage_links() {
+    use blam_shade::hlsl::emit::Stage;
+    use blam_shade::hlsl::naga_check::naga_check;
+    use blam_shade::link_dx9::link_dx9;
+    use blam_shade::shader_library::ShaderSources;
+    use blam_shade::translate::Dx9Pixel;
+    use blam_sim::render_methods::shader_files::TagShaderFiles;
+    use blam_sim::tag_files::test_kits::{kit, kit_tags, tags_under};
+    use blam_tags::game::GameId;
+
+    let Some(kit) = kit(GameId::Halo2) else { return };
+    let files = TagShaderFiles::new(&kit.tags());
+    let sources: &dyn ShaderSources = &*files;
+    let varyings = ["v_color0", "v_color1", "v_tc0", "v_tc1", "v_tc2", "v_tc3", "v_tc4", "v_tc5", "v_tc6", "v_tc7"];
+    let declared: String = varyings.iter().map(|name| format!("in vec4 {name};\n")).collect();
+    let pixel = Dx9Pixel {
+        text: format!("{declared}in float v_fog;\nlayout(location = 0) out vec4 out_color;\nvoid main() {{\n    out_color = {} + vec4(v_fog);\n}}\n", varyings.join(" + ")),
+        interface: WgpuInterface::default(),
+        registers: Box::default(),
+        samplers: Box::default(),
+    };
+    let root = kit_tags(GameId::Halo2);
+    let mut surfaces = 0;
+    for name in tags_under(&root, &root.join("rasterizer").join("vertex_shaders_dx9"), "vertex_shader") {
+        for field in ["geometry classifications dx11[0]/code", "geometry classifications dx11[1]/code", "geometry classifications dx11[6]/code"] {
+            let vertex = Halo2Vertex::Translated(ShaderFile::Tag { group: *b"vrtx", name: name.clone(), field });
+            // The rest keep their bank, and the classifications they have.
+            if vertex.link_rules().kit_clip {
+                continue;
+            }
+            let text = vertex.text(sources).unwrap_or_else(|fault| panic!("{name} {field}: {:?}", fault.why));
+            assert!(!text.contains("uniform vec4 c["), "{name}: {text}");
+            assert!(text.contains("v_tc7 = "), "{name}: {text}");
+            let linked = link_dx9(&text, &pixel, &vertex.link_rules()).unwrap_or_else(|why| panic!("{name} {field}: {why}"));
+            naga_check(&linked.vertex, Stage::Vertex).unwrap_or_else(|why| panic!("{name} {field}: {why}\n{}", linked.vertex));
+            let nodes = linked.interface.attributes.iter().any(|attribute| attribute.semantic == "BLENDWEIGHT0");
+            assert_eq!(nodes, field.contains("[6]"), "{name} {field}");
+            surfaces += 1;
+        }
+    }
+    assert!(surfaces >= 3 * 52, "{surfaces} stages");
 }

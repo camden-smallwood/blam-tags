@@ -41,6 +41,9 @@ pub struct RunningTracer {
     pub placed_real: bool,
     /// The last real profile's length along the trail (`Tracer+60`).
     pub length: f32,
+    /// How far the location is past the last real profile (`Tracer+64`: Halo 4
+    /// Sapien 0x1409BE2E0).
+    pub remaining: f32,
     /// The newest slot holds the temporary leading profile.
     pub leading_temporary: bool,
     pub location: Option<[f32; 3]>,
@@ -209,6 +212,7 @@ impl RunningTracer {
             remaining -= step;
             left -= 1.0;
         }
+        self.remaining = remaining;
         if !self.placed_real || remaining > PLACE_EPSILON {
             self.extend(tracer, state, true, direction, remaining);
         }

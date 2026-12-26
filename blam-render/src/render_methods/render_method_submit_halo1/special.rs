@@ -90,7 +90,7 @@ pub(super) fn water_passes(shader: &Halo1WaterShader, image: u32, place: Dx9Plac
             blend(strength, Dx9BlendFactor::One)
         }
     };
-    let mut reflection = surface(Halo1Vertex::ModelReflection, "transparent_water_reflection.psh", "main", laid, RGB);
+    let mut reflection = surface(kit_vertex("transparent_water_reflection.vsh"), "transparent_water_reflection.psh", "main", laid, RGB);
     reflection.textures = vec![ripples(shader), map(3, TextureKind::Cube, &shader.reflection_map, image)];
     // The tint of water on no plane is white (0x9E0040); on a level's plane it
     // goes by how squarely the camera looks at it.
@@ -146,6 +146,7 @@ pub(super) fn plasma_pass(shader: &Halo1PlasmaShader, image: u32) -> Dx9DrawPass
     pass.channels = RGB;
     let volume = |slot, noise| wrapped(map(slot, TextureKind::D3, noise, image));
     pass.textures = vec![volume(0, &shader.primary_noise_map), volume(1, &shader.secondary_noise_map)];
+    pass.map_registers = 6;
     pass.own_animation = Some(Arc::new(CeModelAnimation { plasma: Some(shader.plasma.clone()), ..CeModelAnimation::default() }));
     pass
 }

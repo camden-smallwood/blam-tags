@@ -90,6 +90,58 @@ fn the_far_lod_ramps_between_its_distances() {
     assert_eq!(lod.at(5.0), 1.0);
     assert_eq!(lod.at(15.0), 0.5);
     assert_eq!(lod.at(25.0), 0.0);
+    assert_eq!(TracerLod { start: 0.0, end: 0.0, ..lod }.at(5.0), 0.0, "neither distance set");
+    assert_eq!(TracerLod { start: 0.0, end: 10.0, ..lod }.at(5.0), 0.5, "the control: one is");
+}
+
+/// The far lod counts by the observer's own scale, 1 at rest, not by the one of
+/// the view's distance tests, and takes the greatest of all views, whichever
+/// pane comes first (Halo 4 Sapien 0x1409BD4D0, 0x140600C10).
+#[test]
+fn the_far_lod_is_the_greatest_of_all_eyes_by_the_observers_scale() {
+    let lod = TracerLod { start: 10.0, end: 20.0, start_value: 1.0, end_value: 0.0 };
+    let tracer = TracerElement { lod: Some(lod), ..trail(1.0, None) };
+    let eye = |x, observer_scale| View { position: [x, 0.0, 0.0], fov_scale: 0.785, observer_scale, ..View::default() };
+    let at = [30.0, 0.0, 0.0];
+    assert_eq!(tracer.lod_from(&[eye(15.0, 1.0)], at), 0.5, "15 away at rest");
+    assert_eq!(tracer.lod_from(&[eye(0.0, 0.5)], at), 0.5, "30 away zoomed in counts as 15");
+    assert_eq!(tracer.lod_from(&[eye(0.0, 1.0), eye(25.0, 1.0)], at), 1.0, "the second pane is near");
+    assert_eq!(tracer.lod_from(&[], at), 0.0, "no view");
+    assert_eq!(trail(1.0, None).lod_from(&[], at), 1.0, "one without a lod");
+}
+
+/// A system has one lod for all its locations: a marker far from the camera
+/// takes that of the near one. Another part's and another effect's markers have
+/// no say, nor has another tracer on the same object.
+#[test]
+fn a_far_marker_takes_the_lod_of_the_near_one() {
+    let lod = TracerLod { start: 10.0, end: 20.0, start_value: 1.0, end_value: 0.0 };
+    let tracer = TracerElement { lod: Some(lod), ..trail(1.0, None) };
+    let (near, far) = ([0.0; 3], [100.0, 0.0, 0.0]);
+    let eyes = [View { observer_scale: 1.0, ..View::default() }];
+    let marker = |run, part: u32, marker| PartKey { run, slot: 1 << 16 | part << 4 | marker };
+    let of = |places: &[(PartKey, [f32; 3])], key| system_lod(&tracer, &eyes, places, key, far);
+    assert_eq!(of(&[(marker(1, 2, 0), near), (marker(1, 2, 1), far)], marker(1, 2, 1)), 1.0);
+    assert_eq!(of(&[(marker(1, 3, 0), near), (marker(1, 2, 1), far)], marker(1, 2, 1)), 0.0, "another part");
+    assert_eq!(of(&[(marker(2, 2, 0), near), (marker(1, 2, 1), far)], marker(1, 2, 1)), 0.0, "another effect");
+    let hung = |slot| attachment_key(ObjectIndex(1), slot);
+    assert_eq!(of(&[(hung(0), near), (hung(1), far)], hung(1)), 0.0, "another attachment");
+}
+
+/// A trail keeps how far its location is past the last real profile, as its
+/// sphere reaches over that too (`Tracer+64`, Halo 4 Sapien 0x1409BE2E0): all of
+/// the way while a profile is not yet due, nothing once they reach the location.
+#[test]
+fn a_trail_keeps_what_remains_past_its_last_profile() {
+    let reach = |density| {
+        let tracer = TracerElement { density: fixed(density), ..trail(10.0, None) };
+        let mut running = RunningTracer { random: 1, ..Default::default() };
+        run(&tracer, &mut running, &[[0.0; 3], [4.0, 0.0, 0.0]], 0.1);
+        [running.length, running.remaining]
+    };
+    let near = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() < 1e-3 && (a[1] - b[1]).abs() < 1e-3;
+    assert!(near(reach(0.2), [0.0, 4.0]), "{:?}", reach(0.2));
+    assert!(near(reach(2.0), [4.0, 0.0]), "{:?}", reach(2.0));
 }
 
 #[test]
@@ -107,7 +159,7 @@ fn a_tracer_reads_fractional_time_and_live_scales() {
         age: 42.0,
         made_by_effect: true,
     };
-    let state = trail(1.0, None).state(&now, [0.1, 0.2], 0.75, 5.0, 3.0, 4.0);
+    let state = trail(1.0, None).state(&now, [0.1, 0.2], 0.75, 1.0, 3.0, 4.0);
     assert_eq!([state.game_time, state.system_age, state.effect_a, state.effect_b], [0.25, 0.75, 0.5, 1.0]);
 }
 
@@ -375,6 +427,10 @@ fn kit_halo_4_tracers_read_and_run_between_their_markers() {
     let (first, last) = (profiles[0].position, profiles[profiles.len() - 1].position);
     assert!(last[2] > first[2], "the profiles run toward the end: {first:?} {last:?}");
     assert_eq!([last[0], last[1]], [first[0], first[1]], "along the gap");
+
+    let core_path = r"objects\weapons\rifle\storm_forerunner_rifle\fx\parts\core_energy";
+    let core = tags.runtime::<TracerDefinition>((b"trac", core_path), &()).expect(core_path);
+    assert!(core.first_person_pass && !beam.first_person_pass, "only the flagged system");
 
     let (mut read, mut failures) = (0, Vec::new());
     for relative in tags_under(&root, &root, "tracer_system") {

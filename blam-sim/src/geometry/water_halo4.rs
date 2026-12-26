@@ -24,15 +24,14 @@
 //! # The draw
 //!
 //! `c_water_renderer::render_water` (0x1408A0010) has the compute pass
-//! `WaterTessellationCS` turn each visible triangle into 1, 4, 16 or 64. At
-//! edge factor 0 it writes the three corners unchanged as
-//! `s_water_render_vertex_out`: [`water_corners_halo4`]. The material's entry
-//! 2 then reads them by `SV_VertexID`.
+//! `WaterTessellationCS` read [`water_records_halo4`] and turn each visible
+//! triangle into 1, 4, 16 or 64, three `s_water_render_vertex_out` of 64 bytes
+//! each. The material's entry 2 then reads them by `SV_VertexID`.
 
-use blam_tags::render_geometry::{GeometryBuffer, VertexFormat, VertexTable};
+use blam_tags::render_geometry::GeometryBuffer;
 use blam_tags_definitions::runtime::TagReference;
 
-use super::water::{ListedParts, MissingCorner, RawVertexValue, WaterCorner, WaterPart, WaterRecords, WaterRules, element, push_floats, records};
+use super::water::{ListedParts, MissingCorner, RawVertexValue, WaterCorner, WaterPart, WaterRules, push_floats};
 use crate::tag_files::Tags;
 
 pub(super) const HALO4: WaterRules = WaterRules {
@@ -67,38 +66,6 @@ pub fn water_records_halo4(part: &WaterPart) -> GeometryBuffer {
     GeometryBuffer::new(bytes)
 }
 
-/// `s_water_render_vertex_out`. The game's shaders fetch it from a storage
-/// buffer by vertex number, so the names are only labels.
-static CORNER: VertexTable = VertexTable {
-    stride: 64,
-    elements: &[
-        element("POSITION0", VertexFormat::Float32x3, 0),
-        element("TEXCOORD0", VertexFormat::Float32x2, 12),
-        element("NORMAL0", VertexFormat::Float32x3, 20),
-        element("TANGENT0", VertexFormat::Float32x3, 32),
-        element("TEXCOORD1", VertexFormat::Float32x2, 44),
-        element("TEXCOORD2", VertexFormat::Float32x2, 52),
-        element("TEXCOORD3", VertexFormat::Float32, 60),
-    ],
-};
-
-/// The water without tessellation, 16 floats a corner, three corners a
-/// triangle: position, texcoord, normal, tangent, base texcoord, lightmap
-/// texcoord, water scale. The table describes one corner.
-pub fn water_corners_halo4(part: &WaterPart) -> WaterRecords {
-    records(part, &CORNER, |triangle, out| {
-        for corner in triangle {
-            push_floats(out, &corner.position);
-            push_floats(out, &corner.texcoord);
-            push_floats(out, &corner.normal);
-            push_floats(out, &corner.tangent);
-            push_floats(out, &corner.base_texcoord[..2]);
-            push_floats(out, &corner.lightmap_texcoord);
-            push_floats(out, &[corner.water_scale]);
-        }
-    })
-}
-
 /// `GetMaterialIsWater` (0x1408AAEE0) for a `material`: the flags of its
 /// `material shader` hold `is_water`. A tag that cannot be read is not water,
 /// with a note.
@@ -111,7 +78,7 @@ pub fn halo4_material_is_water(tags: &Tags, material: &TagReference) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::water::tests::{assert_covers, floats, numbered_part};
+    use super::super::water::tests::{floats, numbered_part};
     use super::*;
 
     /// The build's byte offsets (0x1404E0DB0). An array of corners would have
@@ -127,14 +94,5 @@ mod tests {
         assert_eq!(record[132 / 4..156 / 4], [16.0, 17.0, 116.0, 117.0, 216.0, 217.0]);
         assert_eq!(record[156 / 4..180 / 4], [14.0, 15.0, 114.0, 115.0, 214.0, 215.0]);
         assert_eq!(record[180 / 4..], [22.0, 122.0, 222.0]);
-    }
-
-    /// Edge factor 0 writes each corner unchanged, in order.
-    #[test]
-    fn untessellated_water_is_the_corners() {
-        let corners = water_corners_halo4(&numbered_part());
-        assert_covers(corners.table);
-        assert_eq!((corners.triangles, corners.data.bytes().len()), (1, 3 * 64));
-        assert_eq!(floats(&corners.data)[16..32], [100.0, 101.0, 102.0, 103.0, 104.0, 105.0, 106.0, 107.0, 108.0, 109.0, 110.0, 116.0, 117.0, 114.0, 115.0, 122.0]);
     }
 }

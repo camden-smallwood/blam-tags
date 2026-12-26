@@ -1,15 +1,19 @@
 //! Halo 2 weather: palette entries in visibility order, each with its plates
-//! before the particles. Weather lives in the view, and billboards expand on
-//! the GPU from one record per particle.
+//! before the particles. Weather lives in the view.
+//!
+//! Particles of every kind are drawn with global vertex shader 22,
+//! `weather_particle` (`rasterizer_draw_weather_particles`, `0x6AACA0`). The game
+//! writes four vertices for each on the CPU; here a record for each becomes the
+//! same four in front of that shader ([`PARTICLE_FEED`]).
 
 mod plates;
 
-use std::fmt::Write as _;
 use std::sync::{Arc, LazyLock};
 
 use blam_shade::dxbc::{Library, Role};
 use blam_shade::interface::TextureKind;
-use blam_shade::stage::ShaderStage;
+use blam_shade::shader_library::ShaderSources;
+use blam_shade::translate::blob_vertex_halo2::BlobFeed;
 use blam_sim::effects::surroundings::WindUse;
 use blam_sim::render::render_weather_halo2::{
     PlateCamera, PlateFrame, PlateLive, TagWind, WeatherBackgroundPlate, WeatherCamera, WeatherLive,
@@ -17,6 +21,7 @@ use blam_sim::render::render_weather_halo2::{
 };
 use blam_sim::render::render_view::view_frame_of;
 use blam_sim::render_methods::render_method_forms::DefaultImage;
+use blam_sim::render_methods::shader_files::TagShaderFiles;
 use blam_sim::scenario::scenario_constants::BspIndex;
 use blam_sim::scenario::scenario_zone_state::Level;
 use blam_sim::sky_atm::weather_shelter::WeatherShelter;
@@ -26,6 +31,7 @@ use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 use blam_tags::math::real_math::Aabb;
 
 use crate::effects::weather::WeatherDraw;
+use crate::effects::weather_particle_systems_halo1::weather_cluster;
 use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout;
@@ -39,7 +45,7 @@ use crate::render::render_quad_batches::{QuadList, QuadRecord, quad_indices};
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_stages::{DrawOverrides, DrawStage, PassFilter, Select, StageDesc, StageView, TargetRef};
 use crate::render::render_visibility::VisibleSet;
-use crate::render::screen_postprocess_halo2::{BlobQuad, BlobRecipe, BlobVertex, H2BlobMaterial, into_picture, pixel_rows, screen_state, view_planes};
+use crate::render::screen_postprocess_halo2::{BlobQuad, BlobRecipe, BlobVertex, H2BlobMaterial, into_picture, kit_vertex, screen_state, view_planes};
 use crate::render::views::game_views::{Halo2Game, Halo2View, Halo2ViewState};
 use crate::render_methods::render_method_submit::{EntryName, MaterialEntry, StorageData};
 
@@ -112,6 +118,7 @@ impl Halo2Weather {
             let rows = cluster_palettes(&level.scenario, bsp.index, &bsp.structure.parts.palettes);
             (bsp.index, rows.clusters.into_iter().map(|row| row.source.and(row.weather).map(|entry| entry as usize)).collect::<Vec<_>>())
         }).collect();
+        let sources = TagShaderFiles::new(cx.tags);
         let mut plates = Vec::new();
         let mut particles = Vec::new();
         let mut palette = Vec::new();
@@ -121,14 +128,14 @@ impl Halo2Weather {
             let Some(WeatherSystem { systems, background_plates, fade_radius, .. }) = system else { palette.push(None); continue };
             let first_plate = plates.len();
             for definition in background_plates {
-                match plates::material(cx, &library, &definition, plates.len())? {
+                match plates::material(cx, &library, &*sources, &definition, plates.len())? {
                     Ok(material) => plates.push(Plate { definition, quad: BlobQuad::new(sink, Layer::Weather, vec![material]) }),
                     Err(why) => cx.note(why),
                 }
             }
             let first_particles = particles.len();
             for definition in systems.into_iter().filter(|system| system.max_particles > 0) {
-                match particle_slot(cx, sink, &library, &definition, particles.len())? {
+                match particle_slot(cx, sink, &library, &*sources, &definition, particles.len())? {
                     Ok(slot) => particles.push(Particles { definition, slot }),
                     Err(why) => cx.note(why),
                 }
@@ -192,8 +199,9 @@ impl LayerOutput for Halo2Weather {
 
 impl FrameFeature<Halo2Game> for Halo2Weather {
     fn view(&self, cx: &ViewContext<'_>, state: &mut Halo2ViewState, out: &mut Halo2View) {
-        let Some(visible) = cx.visible.filter(|visible| !visible.outside) else { return };
-        let Some(at) = visible.start else { return };
+        let Some(visible) = cx.visible else { return };
+        // The camera's last cluster when it left the map (0x801A80, 0x80E650).
+        let Some(at) = weather_cluster(cx.visible) else { return };
         let weather_of = |cluster: blam_sim::structures::structure_bsp_constants::ClusterReference| {
             self.clusters.iter().find(|(bsp, _)| *bsp == cluster.bsp)?.1.get(usize::from(cluster.cluster)).copied().flatten()
         };
@@ -244,7 +252,7 @@ impl FrameFeature<Halo2Game> for Halo2Weather {
                 let mut list = QuadList::default();
                 list.records = records;
                 frame.draws.push(WeatherPart::Particles(id));
-                out.weather.feeds.push(WeatherDraw::Quads { feed: Arc::new(list), weight });
+                out.weather.feeds.push(WeatherDraw::Quads { feed: Arc::new(list) });
             }
         }
     }
@@ -253,7 +261,7 @@ impl FrameFeature<Halo2Game> for Halo2Weather {
         let Some(view) = cx.game.halo2() else { return };
         for (&part, feed) in view.weather.halo2.draws.iter().zip(&view.weather.feeds) {
             let count = match feed {
-                WeatherDraw::Quads { feed, .. } => feed.records.len() as u32,
+                WeatherDraw::Quads { feed } => feed.records.len() as u32,
                 WeatherDraw::System { .. } => 1,
                 WeatherDraw::Rain { .. } => continue,
             };
@@ -273,16 +281,20 @@ impl FrameFeature<Halo2Game> for Halo2Weather {
     }
 }
 
-fn particle_slot(cx: &LoadCx<'_>, sink: &mut SceneSink, library: &Library, system: &WeatherParticleSystem, id: usize) -> Result<Result<u32, String>, LoadError> {
+fn particle_slot(cx: &LoadCx<'_>, sink: &mut SceneSink, library: &Library, sources: &dyn ShaderSources, system: &WeatherParticleSystem, id: usize) -> Result<Result<u32, String>, LoadError> {
     let role = if system.kind.streaks() { Role::VertexColor } else { Role::WeatherTinted };
     if !system.kind.streaks() && system.sprites.is_none() {
         return Ok(Err("Halo 2 weather: a sprite system has no sprites bitmap".to_owned()));
     }
+    let vertex = match kit_vertex(sources, "weather_particle", &PARTICLE_FEED) {
+        Ok(vertex) => vertex,
+        Err(why) => return Ok(Err(format!("Halo 2 weather: {why}"))),
+    };
     let image = cx.materials()?.textures.bitmap(cx.tags, system.sprites.as_ref(), DefaultImage::White, TextureKind::D2, SamplerState::wrap());
     let over = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add };
     let material = H2BlobMaterial::with_storage(library, role, BlobRecipe {
         entry: WEATHER,
-        vertex: BlobVertex::Own { stage: weather_vertex, rows: 7, layout: placeholder_layout().id(), attributes: Vec::new() },
+        vertex: BlobVertex::Kit { shader: &vertex, layout: placeholder_layout().id() },
         state: screen_state(crate::rasterizer::rasterizer_states::BlendKey::new(Some(wgpu::BlendState {
             color: over,
             alpha: over,
@@ -293,8 +305,8 @@ fn particle_slot(cx: &LoadCx<'_>, sink: &mut SceneSink, library: &Library, syste
         values: Arc::new(|draw, rows| {
             let camera = view_frame_of(draw.view);
             let vector = |v: [f32; 3]| [v[0], v[1], v[2], 0.0];
-            rows.vertex(0, &draw.view.view_projection());
-            rows.vertex(4, &[vector(camera.right), vector(camera.up), vector(camera.forward)]);
+            rows.view(draw.view);
+            rows.vertex(0, &[vector(camera.right), vector(camera.up), vector(camera.forward)]);
         }),
     }, Arc::new(move |draw| {
         draw.frame.game.halo2().and_then(|view| view.weather.halo2.particles.get(id)?.clone()).unwrap_or_else(|| EMPTY_WEATHER.clone())
@@ -336,60 +348,44 @@ fn quad_record(quad: WeatherQuad) -> QuadRecord {
     }
 }
 
-fn weather_vertex(rows: u32) -> Arc<ShaderStage> {
-    let pad = pixel_rows(rows);
-    let mut outputs = String::new();
-    let mut writes = String::new();
-    for n in 0..8 {
-        let _ = writeln!(outputs, "    @location({}) tc{n}: vec4<f32>,", 3 + n);
-        let _ = writeln!(writes, "    out.tc{n} = vec4<f32>(uv, 0.0, 1.0);");
-    }
-    // QuadRecord's fields have the same 96-byte layout as the shared quad program.
-    let source = format!(r"struct WeatherBlock {{
-{pad}    view_projection: mat4x4<f32>,
-    right: vec4<f32>,
-    up: vec4<f32>,
-    forward: vec4<f32>,
-}}
-@group(3) @binding(3) var<uniform> weather: WeatherBlock;
-struct QuadRecord {{
-    center: vec3<f32>, rotation: f32,
-    half: vec2<f32>, registration: vec2<f32>,
-    uv: vec4<f32>, color: vec4<f32>, tint: vec4<f32>,
-    axis: vec3<f32>, kind: u32,
-}}
-@group(2) @binding(0) var<storage, read> quads: array<QuadRecord>;
-struct VsOut {{
-    @builtin(position) position: vec4<f32>,
-    @location(1) color0: vec4<f32>,
-    @location(2) color1: vec4<f32>,
-{outputs}}}
-fn unit_or_zero(v: vec3<f32>) -> vec3<f32> {{
+/// The four vertices of a [`QuadRecord`], which is six rows of the buffer. A
+/// sprite stands across the view, a streak along its own axis.
+const PARTICLE_FEED: BlobFeed<'static> = BlobFeed {
+    attributes: &[],
+    rows: 3,
+    buffer: true,
+    functions: "\
+vec3 unit_or_zero(vec3 v) {
     return v / max(length(v), 0.0001);
-}}
-@vertex
-fn vs_h2_weather(@builtin(vertex_index) index: u32) -> VsOut {{
-    let quad = quads[index / 4u];
-    let corner = vec2<f32>(f32(index & 1u), f32((index >> 1u) & 1u));
-    let offset = (corner * 2.0 - vec2<f32>(1.0)) * quad.half;
-    var across = weather.right.xyz;
-    var up = weather.up.xyz;
-    if ((quad.kind & 15u) == {streak}u) {{
-        up = unit_or_zero(quad.axis);
-        across = unit_or_zero(cross(up, weather.forward.xyz));
-    }}
-    var clip = weather.view_projection * vec4<f32>(quad.center + across * offset.x + up * offset.y, 1.0);
-    clip.y = -clip.y;
-    let uv = mix(quad.uv.xw, quad.uv.zy, corner);
-    var out: VsOut;
-    out.position = clip;
-    out.color0 = select(quad.color, quad.tint, (quad.kind & {two_ends}u) != 0u && corner.y > 0.0);
-    out.color1 = vec4<f32>(1.0);
-{writes}    return out;
-}}
-", streak = QuadRecord::STREAK, two_ends = QuadRecord::TWO_ENDS);
-    ShaderStage::wgsl("halo 2 weather vertex", source, "vs_h2_weather")
 }
+",
+    code: "\
+    int quad = int(gl_VertexIndex) / 4 * 6;
+    vec2 corner = vec2(float(int(gl_VertexIndex) & 1), float((int(gl_VertexIndex) >> 1) & 1));
+    uvec4 shape = feed_buffer[quad + 5];
+    vec4 size = uintBitsToFloat(feed_buffer[quad + 1]);
+    vec4 edges = uintBitsToFloat(feed_buffer[quad + 2]);
+    vec3 across = feed_rows[0].xyz;
+    vec3 up = feed_rows[1].xyz;
+    if ((shape.w & 15u) == 4u) {
+        up = unit_or_zero(uintBitsToFloat(shape.xyz));
+        across = unit_or_zero(cross(up, feed_rows[2].xyz));
+    }
+    vec2 offset = (corner * 2.0 - 1.0) * size.xy;
+    vec3 place = uintBitsToFloat(feed_buffer[quad].xyz) + across * offset.x + up * offset.y;
+    bool far_end = (shape.w & 256u) != 0u && corner.y > 0.0;
+    vec4 tint = uintBitsToFloat(feed_buffer[quad + (far_end ? 4 : 3)]);
+",
+    inputs: &[
+        ("POSITION0", "vec4(place, 1.0)"),
+        ("TEXCOORD0", "vec4(mix(edges.xw, edges.zy, corner), 0.0, 1.0)"),
+        ("COLOR0", "tint"),
+    ],
+    registers: &[],
+};
+
+// The numbers that `PARTICLE_FEED` spells out.
+const _: () = assert!(QuadRecord::STREAK == 4 && QuadRecord::TWO_ENDS == 256 && size_of::<QuadRecord>() == 96);
 
 #[cfg(test)]
 mod tests {
@@ -404,14 +400,24 @@ mod tests {
         assert_eq!((record.tint[3], record.color[3]), (1.0, 0.25));
     }
 
+    /// The kit's vertex shader stands behind our corners and hands the sprite's
+    /// place on in TEXCOORD3, where the tinted pixel shader reads it.
     #[test]
-    fn translated_weather_uses_the_draw_block_and_one_record_per_quad() {
-        use blam_shade::stage::StageSource;
+    fn the_kits_particle_shader_takes_our_corners() {
+        use blam_shade::hlsl::emit::Stage;
+        use blam_shade::hlsl::naga_check::naga_check;
+
+        let Some(kit) = blam_sim::tag_files::test_kits::kit(GameId::Halo2) else { return };
+        let sources = TagShaderFiles::new(&kit.tags());
+        let shader = kit_vertex(&*sources, "weather_particle", &PARTICLE_FEED).unwrap_or_else(|why| panic!("{why}"));
         for rows in [0, 3] {
-            let stage = weather_vertex(rows);
-            let StageSource::Wgsl(text) = stage.source() else { panic!("WGSL") };
-            let module = naga::front::wgsl::parse_str(text).unwrap_or_else(|error| panic!("{}", error.emit_to_string(text)));
-            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).expect("valid vertex stage");
+            let stage = shader.stage(rows);
+            let text = stage.source().text();
+            naga_check(text, Stage::Vertex).unwrap_or_else(|why| panic!("{why}\n{text}"));
+            assert!(text.contains("layout(location = 6) out vec4 v_TEXCOORD3;"), "{text}");
         }
+        let mut registers = shader.registers().to_vec();
+        registers.sort_unstable();
+        assert_eq!(registers, [0, 1, 2, 3, 10], "the view's rows and the depth's");
     }
 }

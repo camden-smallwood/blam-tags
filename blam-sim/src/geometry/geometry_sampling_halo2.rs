@@ -23,6 +23,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use blam_tags::math::real_math::{cross, dot, minus};
 use blam_tags::math::{RealPoint3d, RealVector3d};
 use blam_tags::render_geometry::{RenderMeshView, VertexStream};
 use blam_tags::render_model::GeometryPartType;
@@ -30,6 +31,7 @@ use blam_tags::{Reads, TagKey, TagStruct, Want};
 use blam_tags_definitions::runtime::TagReference;
 
 use crate::geometry::geometry_sampling::{SampledBsp, StoredTexels, int_rows, shade, vertices_of};
+use crate::physics::bsp2d::{project_point, projection_axis, projection_sign};
 use crate::physics::collision_bsp::{BspHit, CollisionBspModel, CollisionTestFlags};
 use crate::render::render_objects_static_lighting_halo2::{Halo2Radiosity, pixel32_round_trip};
 use crate::scenario::scenario_constants::BspIndex;
@@ -201,39 +203,26 @@ impl Halo2TriangleHit {
     }
 }
 
-/// The point-in-triangle test of M `0x41F0B0`: on the axis where the
-/// triangle's normal is largest; `(s, t)` the weights of `b` and `c`.
-/// `None` when the point lies outside (a 1e-4 tolerance) or the triangle is
-/// degenerate.
+/// The point-in-triangle test of M `0x41F0B0` (Sapien `0x586000`): on the axis
+/// where the triangle's normal is largest; `(s, t)` the weights of `b` and
+/// `c`. `None` when the point lies 0.01 or more off the plane or outside the
+/// triangle, or the triangle is too small. Every tolerance is the game's: an
+/// amount of area, not a share of the triangle's.
 pub fn point_in_triangle(p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> Option<(f32, f32)> {
-    let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-    let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-    let ap = [p[0] - a[0], p[1] - a[1], p[2] - a[2]];
-    let n = [ab[1] * ac[2] - ab[2] * ac[1], ab[2] * ac[0] - ab[0] * ac[2], ab[0] * ac[1] - ab[1] * ac[0]];
-    let nn = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
-    if nn <= 1e-12 {
+    const TOLERANCE: f32 = 1e-4;
+    let (ab, ac, ap) = (minus(b, a), minus(c, a), minus(p, a));
+    let normal = cross(ab, ac);
+    let off = dot(normal, ap);
+    if off * off >= dot(normal, normal) * TOLERANCE {
         return None;
     }
-    let axis = if n[2].abs() >= n[1].abs() && n[2].abs() >= n[0].abs() {
-        2
-    } else if n[1].abs() >= n[0].abs() {
-        1
-    } else {
-        0
-    };
-    let (u, v) = match axis {
-        0 => (1, 2),
-        1 => (2, 0),
-        _ => (0, 1),
-    };
-    let det = ab[u] * ac[v] - ab[v] * ac[u];
-    if det.abs() < 1e-12 {
-        return None;
-    }
-    let s = (ap[u] * ac[v] - ap[v] * ac[u]) / det;
-    let t = (ab[u] * ap[v] - ab[v] * ap[u]) / det;
-    let eps = 1e-4;
-    (s >= -eps && t >= -eps && s + t <= 1.0 + eps).then_some((s, t))
+    let axis = projection_axis(normal);
+    let sign = projection_sign(normal, axis, false);
+    let [ab, ac, ap] = [ab, ac, ap].map(|edge| project_point(edge, axis, sign));
+    let area = |e: [f32; 2], f: [f32; 2]| e[0] * f[1] - e[1] * f[0];
+    let (s, t, whole) = (area(ap, ac), area(ab, ap), area(ab, ac));
+    let inside = s > -TOLERANCE && t > -TOLERANCE && whole.abs() > TOLERANCE && s + t <= whole + TOLERANCE;
+    inside.then(|| (s / whole, t / whole))
 }
 
 /// `structure_hit_find_render_triangle` (M `0x52A910`) for one BSP hit:
@@ -408,6 +397,10 @@ mod tests {
         let (s, t) = point_in_triangle([0.25, 0.5, 0.0], a, b, c).unwrap();
         assert!((s - 0.25).abs() < 1e-6 && (t - 0.5).abs() < 1e-6);
         assert!(point_in_triangle([0.75, 0.5, 0.0], a, b, c).is_none());
+        assert!(point_in_triangle([0.25, 0.5, 0.011], a, b, c).is_none(), "off the plane");
+        assert!(point_in_triangle([0.25, 0.5, 0.009], a, b, c).is_some());
+        let small = |edge: f32| point_in_triangle([0.0; 3], a, [edge, 0.0, 0.0], [0.0, edge, 0.0]);
+        assert!(small(0.011).is_some() && small(0.009).is_none(), "twice its area against 1e-4");
     }
 
     #[test]

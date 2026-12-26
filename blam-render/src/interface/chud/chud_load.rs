@@ -1,6 +1,7 @@
 //! What a HUD's widgets draw with, read from the kit: each one's bitmap and
 //! shader, as its game reads them.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -11,6 +12,7 @@ use blam_sim::interface::chud::chud_definitions::{HudDefinition, Render, ScreenM
 use blam_sim::interface::chud::chud_globals_definitions::HudGlobals;
 use blam_sim::interface::chud::chud_layout::{ELITE, Values};
 use blam_sim::interface::chud::chud_text::HudText;
+use blam_sim::interface::chud::hud_interfaces_halo1::{CeLook, Multitexture};
 use blam_sim::interface::chud::new_hud_definitions_halo2::{SPLIT_ART, SpecialHudType};
 use blam_sim::render_methods::render_method_forms::BitmapUse;
 use blam_sim::tag_files::Tags;
@@ -20,8 +22,8 @@ use blam_tags::{StoreId, TagKey, TagVersion};
 
 use super::chud_draw::widget_string;
 use super::chud_shader_definitions::{HudPass, engine_request};
-use super::chud_shaders_halo1::{ce_hud_pass, ce_request, ce_shader_file};
-use super::chud_shaders_halo2::{DAMAGE_TIMER, H2Shading, H2Source, REMEMBERED_SHIELD, SIDE_CHANNELS};
+use super::chud_shaders_halo1::{ce_hud_pass, ce_passes, ce_request};
+use super::chud_shaders_halo2::{DAMAGE_TIMER, H2Shading, H2Source, REMEMBERED_SHIELD, SIDE_CHANNELS, ShaderMap};
 use crate::cache::texture_table::TextureTable;
 use crate::rasterizer::SamplerState;
 use crate::render_methods::material_build::fault_text;
@@ -34,6 +36,8 @@ pub struct HudArt {
     pub(super) h2_shading: HashMap<WidgetKey, Arc<H2Shading>>,
     pub(super) h2_screen_readers: HashSet<WidgetKey>,
     pub(super) passes: BTreeMap<String, Arc<PassArt>>,
+    /// The bitmaps of Halo CE's multitexture overlays.
+    pub(super) ce_maps: HashMap<WidgetKey, Arc<[ShaderMap]>>,
     h2: BTreeMap<String, Arc<H2Art>>,
     additional_inputs: BTreeSet<&'static str>,
     animated: bool,
@@ -119,6 +123,7 @@ impl HudArt {
         let old_images = std::mem::take(&mut self.images);
         let old_passes = std::mem::take(&mut self.passes);
         let old_h2 = std::mem::take(&mut self.h2);
+        let old_ce_maps = std::mem::take(&mut self.ce_maps);
         let mut known: HashMap<ImageRequest, Arc<BitmapArt>> = HashMap::new();
         let old_known: HashMap<_, _> = old_images.values().map(|image| (&image.request, image)).collect();
         let halo2 = tags.game() == Some(GameId::Halo2);
@@ -177,8 +182,23 @@ impl HudArt {
                     }
                 }
                 // CE's elements name no shader: what each is says which.
-                let shader_file = widget.base.ce.as_ref().map(ce_shader_file).or(shader_file);
-                if let Some(file) = shader_file {
+                let files: Vec<Cow<'_, str>> = match &widget.base.ce {
+                    Some(look) => ce_passes(look),
+                    None => shader_file.into_iter().map(Cow::Borrowed).collect(),
+                };
+                if let Some(CeLook::Multitexture(overlay)) = &widget.base.ce {
+                    let last = old_ce_maps.get(&key);
+                    match overlay_maps(textures, tags, overlay) {
+                        Some(maps) => {
+                            let kept = last.filter(|last| same_maps(last, &maps));
+                            changed |= kept.is_none();
+                            self.ce_maps.insert(key, kept.map_or_else(|| maps.into(), Arc::clone));
+                        }
+                        None => changed |= last.is_some(),
+                    }
+                }
+                for file in &files {
+                    let file = &**file;
                     self.passes.entry(file.to_owned()).or_insert_with(|| {
                         let request = if ce { Some(ce_request(file)) } else { engine_request(tags.game(), file) };
                         let translated = request.as_ref().map(|request| shaders.pass(request));
@@ -355,6 +375,23 @@ fn image_art(textures: &TextureTable, tags: &Tags, image: WidgetImage) -> Option
     let WidgetBitmap::Tag { key, index } = &image.bitmap else { return None };
     let texture = textures.get(tags, &BitmapUse::Tag(key.clone()), *index, TextureKind::D2, SamplerState::LINEAR_CLAMP)?;
     Some(ArtImage { image, texture })
+}
+
+/// The bitmaps `overlay` blends, on the slots its shader reads them from.
+/// `None` where the kit lacks one.
+fn overlay_maps(textures: &TextureTable, tags: &Tags, overlay: &Multitexture) -> Option<Vec<ShaderMap>> {
+    let maps = (0..).zip(overlay.maps()).filter_map(|(slot, map)| Some((slot, map?)));
+    maps.map(|(slot, map)| {
+        let key = tags.key((b"bitm", map.bitmap.as_str())).ok()?;
+        let texture = textures.get(tags, &BitmapUse::Tag(key), 0, TextureKind::D2, SamplerState::LINEAR_CLAMP)?;
+        let address = if map.wraps { wgpu::AddressMode::Repeat } else { wgpu::AddressMode::ClampToEdge };
+        Some(ShaderMap { slot, texture, address: Some(address) })
+    }).collect()
+}
+
+fn same_maps(a: &[ShaderMap], b: &[ShaderMap]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| a.slot == b.slot && a.address == b.address && a.texture.key == b.texture.key)
 }
 
 fn same_pass(a: &Option<PassResult>, b: &Option<PassResult>) -> bool {

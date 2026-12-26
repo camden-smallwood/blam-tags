@@ -1,48 +1,93 @@
-//! Reach rain parameters, per-view motion and GPU draw.
+//! Reach's rain: its parameters, its motion in each view, and its draw by the
+//! kit's own shaders. `player_view_render` (Sapien `0x140B71A30`) moves the
+//! drops and draws the rings before the lighting (`0x140B73B90`), and the drops
+//! and splashes after the transparents (`0x140BA9E60`).
+//!
+//! The kit's `rain_sheet` and `rain_light_volume` have no pass here because the
+//! game draws neither: nothing calls the sheets' draw (`0x140BB8CB0`), and
+//! `rasterizer_globals` names no shader for the light volumes (place 151).
 
-use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+use blam_shade::interface::TextureKind;
+use blam_shade::shader_library::engine_shaders::{
+    EngineShaderId, REACH_INITIALIZE_RAIN_PARTICLES, REACH_INITIALIZE_SPLASH_PARTICLES, REACH_RENDER_RAIN_PARTICLES,
+    REACH_RENDER_SPLASH_PARTICLES, REACH_RENDER_SPLASH_RIPPLES, REACH_UPDATE_RAIN_PARTICLES, REACH_UPDATE_RAIN_PARTICLES_ALBEDO,
+    REACH_UPDATE_SPLASH_PARTICLES,
+};
+use blam_shade::uniform_writer::UniformValue;
 use blam_sim::effects::rain_reach::{RainDefinition, ReachWeather};
 use blam_sim::effects::weather_particle_systems::WeatherOcclusion;
 use blam_sim::render::camera_fx_settings::ExposureStops;
-use blam_sim::render::render_view::{View, view_frame_of};
-use blam_sim::render_methods::render_method_forms::{BitmapUse, DefaultImage};
+use blam_sim::render::rasterizer_performance_throttles::ThrottleFlags;
+use blam_sim::render::render_view::{MAT4_IDENTITY, Mat4, View, invert, look_along, mat_mul, view_frame_of};
+use blam_sim::render_methods::render_method_forms::{BitmapUse, DefaultImage, MethodPlace};
 use blam_sim::scenario::scenario_constants::BspIndex;
 use blam_sim::scenario::scenario_zone_state::LoadedLevel;
 use blam_sim::sky_atm::atmosphere::setting_weights;
-use blam_sim::tag_files::Tags;
-use blam_shade::interface::TextureKind;
+use blam_sim::visibility::visibility_collection::FadeRange;
 use blam_tags::TagStruct;
 use blam_tags::game::GameId;
-use blam_tags::math::real_math::length;
+use blam_tags::math::RealMatrix4x3;
+use blam_tags::math::real_math::{Aabb, length};
+use blam_tags::render_geometry::{GeometryMeshes, GeometryParams, RenderGeometry};
+use blam_tags::render_model::RenderMeshPart;
 use blam_tags_definitions::runtime::TagReference;
 
 use crate::cache::texture_cache::{CachedTexture, TextureKey, TextureLevels, TextureShape};
 use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
+use crate::rasterizer::DEPTH_COMPARE;
 use crate::rasterizer::rasterizer::Gpu;
-use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
+use crate::rasterizer::rasterizer_sampler_state_cache::{Filter, SamplerCache, SamplerState};
+use crate::rasterizer::rasterizer_states::{CompareKey, CullKey, PassState};
 use crate::rasterizer::rasterizer_textures::{GpuTexture, create_texture};
+use crate::render::render_frame_graph::GraphCaps;
 use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_frame_slots::ReachSlot;
 use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList, ViewContext};
+use crate::render::render_instance::{DrawableTags, Instance, InstanceLighting, PartChoice, PickId};
 use crate::render::render_layer_filter::Layer;
+use crate::render::render_mesh::{MeshDesc, MeshId, MeshPart};
+use crate::render::render_object_model::PrtKind;
+use crate::render::render_objects_reach::surface_material;
 use crate::render::render_scene_sink::SceneSink;
-use crate::render::render_stages::{FrameHook, HookContext, Read, StageDesc, TargetDesc, TargetRef, TargetSet};
-use crate::render::render_structure::InstanceOrigin;
+use crate::render::render_shadow_pass::{SHADOW_GENERATE, casts_itself};
+use crate::render::render_stages::{
+    ClearValues, DrawStage, FrameHook, HookContext, PassFilter, Read, Select, StageDesc, StageParts, StageView, TargetDesc, TargetRef, TargetSet,
+};
+use crate::render::render_structure::{InstanceOrigin, LightKind, transform_of};
+use crate::render::render_surface_library::{SurfaceKey, SurfaceLibrary};
+use crate::render::render_visibility::VisibleSet;
+use crate::render::render_world::WorldId;
 use crate::render::views::game_views::{ReachGame, ReachView, ReachViewState};
 use crate::render_methods::engine_rows::Wetness;
+use crate::render_methods::gen3_entries::REACH_RAIN_BLOCKER;
+use crate::render_methods::hook_shader::{HookCompute, HookShader, HookState, HookValues};
+use crate::render_methods::material_build::{SurfaceInputs, guarded_material};
 use crate::render_methods::render_method_submit::MaterialTexture;
 
 use super::weather::{ShelterMap, WeatherDraw, WetnessEase};
 
+/// The shelter map, the drops' step and the rings end `render_shadow_buffer`
+/// (Sapien `0x140B73B90`), after the ambient occlusion: a shadow falls by the
+/// normals without rings, the baked light by those with them.
+const RAIN_SLOT: ReachSlot = ReachSlot::Ssao;
 const OCCLUSION_SIZE_SCALE: f32 = 2.03;
-const DROP_COUNT: u32 = 16_384;
+/// One drop a texel of its state.
+const DROP_SIDE: u32 = 128;
+const DROP_COUNT: u32 = DROP_SIDE * DROP_SIDE;
+const DROP_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const SPLASH_COUNT: u32 = 512;
+/// The thread groups that reach every splash: the kit's have 64 threads.
+const SPLASH_GROUPS: [u32; 3] = [SPLASH_COUNT / 64, 1, 1];
 const SHELTER_SIDE: u32 = WeatherOcclusion::RESOLUTION;
+/// The shelter map holds this much height.
+const SHELTER_RANGE: f32 = 180.0;
 const SHELTER_TARGET: TargetRef = TargetRef::Frame(TargetId::RainShelter);
 const SHELTER_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+const NORMAL_TARGET: TargetRef = TargetRef::Frame(TargetId::Normal);
+const NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgb10a2Unorm;
 
 /// `s_rain_parameters` (296 bytes; X `reset` `0x827947B8`, `accum`
 /// `0x82794870`, M `accum` `0x140800740`): every definition's values summed
@@ -129,33 +174,56 @@ pub(super) struct ReachRainState {
 #[derive(Default)]
 struct RainMotion {
     time: Option<f64>,
+    /// The camera of the frame before.
+    previous: Option<View>,
     inverse_side: Option<f32>,
     offset: [f32; 3],
-    stretch_dt: f32,
+    /// The fall in the last frame that took time: it draws the streaks, which
+    /// stay while the clock is held.
+    streak: [f32; 3],
+    /// The world of this camera to that of the one before, less the fall.
+    to_previous: Mat4,
 }
 
 impl RainMotion {
-    fn advance(&mut self, view: &View, time: f64, side: f32, velocity: [f32; 3]) -> ([f32; 3], [f32; 3], f32) {
+    /// MCC 0x140B6A240. The box round the drops, how far they are wrapped in
+    /// it, and the seconds since the last frame.
+    fn advance(&mut self, view: &View, time: f64, side: f32, velocity: [f32; 3], max_vertical_motion: f32) -> ([f32; 3], [f32; 3], f32) {
         let dt = match self.time.replace(time) {
             None => 1.0 / 60.0,
             Some(previous) if time >= previous => (time - previous) as f32,
             Some(_) => {
                 self.inverse_side = None;
+                self.previous = None;
                 self.offset = [0.0; 3];
                 1.0 / 60.0
             }
         };
-        let inverse = side.recip();
-        if dt > 0.0 {
-            self.stretch_dt = dt;
+        let before = self.previous.replace(*view).unwrap_or(*view);
+        let mut motion = velocity.map(|component| component * dt);
+        if dt > 0.001 {
+            // The rain keeps up with a camera that climbs or falls faster than
+            // the tag's most.
+            let climb = view.position[2] - before.position[2];
+            let most = max_vertical_motion;
+            motion[2] += climb - if most > 0.01 { (climb / most).atan() * most } else { 0.0 };
         }
+        if dt > 0.0 {
+            self.streak = motion;
+        }
+        let inverse = side.recip();
         let change = inverse - self.inverse_side.replace(inverse).unwrap_or(1.0);
         for axis in 0..3 {
-            // MCC 0x140B6A240 rescales the virtual offset around the view
-            // when the cube changes size, then integrates in cube units.
+            // The virtual offset is rescaled around the view when the cube
+            // changes size, then integrated in cube units.
             let anchor = view.position[axis] + view.forward[axis] * 0.15;
-            self.offset[axis] = wrap(self.offset[axis] + anchor * change + velocity[axis] * dt * inverse);
+            self.offset[axis] = wrap(self.offset[axis] + anchor * change + motion[axis] * inverse);
         }
+        let [x, y, z] = if length(self.streak) < 0.01 { view_frame_of(view).up.map(|component| -0.01 * component) } else { self.streak };
+        let mut fall = MAT4_IDENTITY;
+        fall[3] = [x, y, z, 1.0];
+        let camera = invert(&before.view).map_or(MAT4_IDENTITY, |to_world| mat_mul(&to_world, &view.view));
+        self.to_previous = mat_mul(&fall, &camera);
         let center = std::array::from_fn(|axis| view.position[axis] + view.forward[axis] * side * 0.45);
         let offset = std::array::from_fn(|axis| wrap(self.offset[axis] - center[axis] * inverse));
         (center, offset, dt)
@@ -166,11 +234,33 @@ impl RainMotion {
             *self = Self::default();
         }
         self.time = Some(time);
+        self.previous = None;
     }
 }
 
 fn wrap(value: f32) -> f32 {
     value - value.floor()
+}
+
+/// One frame's rain in one view.
+#[derive(Debug, Default)]
+pub struct RainFrame {
+    rain: RainParameters,
+    center: [f32; 3],
+    offset: [f32; 3],
+    to_previous: Mat4,
+    /// The highest point of the shelter map.
+    shelter_top: f32,
+    exposure: f32,
+    time: f64,
+    dt: f32,
+}
+
+impl RainFrame {
+    /// The side of the shelter map's square.
+    fn shelter_size(&self) -> f32 {
+        self.rain.occlusion_size.max(0.001)
+    }
 }
 
 pub struct ReachRain {
@@ -179,10 +269,13 @@ pub struct ReachRain {
     textures: Vec<Option<RainImages>>,
     noise: Option<RainImage>,
     splash_ripples: Option<RainImage>,
-    ripples: Option<MaterialTexture>,
-    ripple_settings: [f32; 2],
+    /// `group period time` and `reflection intensify`, with a ripple texture set
+    /// and a period above 0.
+    ripple_settings: Option<[f32; 2]>,
     surface: Arc<SurfaceWetness>,
-    blockers: Arc<[[f32; 3]]>,
+    /// By slot.
+    blockers: Vec<Blocker>,
+    shaders: Arc<RainShaders>,
 }
 
 /// Baked shelter from the scenario lightmap, indexed by authored BSP and piece.
@@ -285,7 +378,6 @@ impl WetnessAtlas {
         (u64::from(offset) < capacity).then_some([self.width as f32, offset as f32, 0.0, 1.0])
     }
 }
-
 #[derive(Clone)]
 struct RainImages {
     drop: Option<RainImage>,
@@ -293,10 +385,32 @@ struct RainImages {
 }
 
 #[derive(Clone)]
-struct RainImage {
+pub(super) struct RainImage {
     key: TextureKey,
     kind: TextureKind,
     pixels: Arc<TextureLevels>,
+}
+
+impl RainImage {
+    pub(super) fn layers(&self) -> u32 {
+        self.pixels.layers
+    }
+
+    /// On the device, from `images` once it is there.
+    pub(super) fn uploaded(&self, gpu: &Gpu, images: &mut HashMap<TextureKey, Arc<CachedTexture>>) -> Result<Arc<GpuTexture>, String> {
+        use std::collections::hash_map::Entry;
+        let backing = match images.entry(self.key.clone()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let image = create_texture(gpu, &self.pixels)
+                    .and_then(|texture| CachedTexture::uploaded(gpu, texture, self.pixels.shape))
+                    .map_err(|error| format!("{error:?}"))?;
+                entry.insert(Arc::new(image))
+            }
+        };
+        backing.bound_as(self.kind).map(|image| Arc::clone(&image.texture))
+            .ok_or_else(|| format!("{:?} cannot bind as {:?}", self.key, self.kind))
+    }
 }
 
 impl std::fmt::Debug for RainImage {
@@ -305,10 +419,10 @@ impl std::fmt::Debug for RainImage {
     }
 }
 
-fn read_image(cx: &LoadCx<'_>, reference: Option<&TagReference>) -> Result<Option<RainImage>, LoadError> {
+pub(super) fn read_image(cx: &LoadCx<'_>, reference: Option<&TagReference>, kind: TextureKind) -> Result<Option<RainImage>, LoadError> {
     let Some(reference) = reference else { return Ok(None) };
-    let texture = cx.materials()?.textures.bitmap(cx.tags, Some(reference), DefaultImage::White, TextureKind::D2, SamplerState::LINEAR_CLAMP);
-    Ok(read_pixels(cx, reference, texture, TextureKind::D2))
+    let texture = cx.materials()?.textures.bitmap(cx.tags, Some(reference), DefaultImage::White, kind, SamplerState::LINEAR_CLAMP);
+    Ok(read_pixels(cx, reference, texture, kind))
 }
 
 fn read_pixels(cx: &LoadCx<'_>, reference: &TagReference, texture: MaterialTexture, kind: TextureKind) -> Option<RainImage> {
@@ -321,7 +435,7 @@ fn read_pixels(cx: &LoadCx<'_>, reference: &TagReference, texture: MaterialTextu
             Some(RainImage { key: texture.key, kind, pixels: Arc::new(pixels) })
         }
         Ok(_) => {
-            cx.note(format!("{}: rain needs a {kind:?} texture view", reference.path));
+            cx.note(format!("{}: a {kind:?} texture is needed", reference.path));
             None
         }
         Err(error) => {
@@ -336,76 +450,159 @@ fn reference(root: &TagStruct<'_>, field: &str) -> Option<TagReference> {
     Some(TagReference { group: Some(at.group), path: at.name.to_owned() })
 }
 
-fn load_blockers(tags: &Tags, level: &LoadedLevel) -> Arc<[[f32; 3]]> {
-    use blam_tags::geometry::{CompressionBounds, read_compression_bounds_at};
-    use blam_tags::render_model::{IndexFormatPolicy, extract_render_geometry_meshes_at_with};
+/// What keeps the rain off: a piece of a structure design flagged `rain blocker`.
+#[derive(Debug, Clone)]
+struct Blocker {
+    slot: u32,
+    /// The parts whose material casts.
+    parts: Arc<[u16]>,
+}
 
-    let mut vertices = Vec::new();
+/// The meshes of one mesh number, and the materials of the parts of each.
+type BlockerMeshes = Vec<(MeshId, Arc<[u16]>)>;
+
+/// The blockers with their own materials. A part without a material, or with one
+/// that casts nothing, is left out as the game leaves it out (`0x140B66590`).
+fn load_blockers(cx: &LoadCx<'_>, level: &LoadedLevel, sink: &mut SceneSink) -> Result<Vec<Blocker>, LoadError> {
+    let materials = cx.materials()?;
+    let mut blockers = Vec::new();
+    let mut library = SurfaceLibrary::default();
     for row in &level.scenario.settings.structure_designs {
         if row.tag.path.is_empty() {
             continue;
         }
-        let Some(design) = tags.noted(tags.tag(&row.tag)) else { continue };
+        let Some(design) = cx.tags.noted(cx.tags.tag(&row.tag)) else { continue };
         let root = design.root();
-        let blockers: Vec<_> = root.elements("instanced geometry instances").into_iter()
+        let placed: Vec<(u16, [f32; 12])> = root.elements("instanced geometry instances").iter()
             .filter(|row| row.has_flag("flags", "rain blocker"))
+            .filter_map(|row| {
+                let mesh = u16::try_from(row.index("mesh_index")?).ok()?;
+                let [forward, left, up] = ["forward", "left", "up"].map(|axis| row.read_vec3(axis));
+                let placement = RealMatrix4x3 { scale: row.real_or("scale", 1.0), forward, left, up, position: row.read_point3d("position") };
+                Some((mesh, transform_of(&placement)))
+            })
             .collect();
-        if blockers.is_empty() {
+        let numbers: Arc<[u16]> = placed.iter().map(|(mesh, _)| *mesh).collect::<BTreeSet<_>>().into_iter().collect();
+        if numbers.is_empty() {
             continue;
         }
-        let mut compression = HashMap::new();
-        for blocker in &blockers {
-            if let (Some(mesh), Some(index)) = (blocker.index("mesh_index"), blocker.index("compression_index")) {
-                compression.entry(mesh).or_insert(index);
+        let params = GeometryParams { meshes: GeometryMeshes::Of(numbers.clone()), ..GeometryParams::level() };
+        let Some(geometry) = cx.tags.noted(cx.tags.runtime::<RenderGeometry>(&row.tag, &params)) else { continue };
+        let shaders = root.elements("materials");
+        let drawn = |part: &RenderMeshPart| part.index_count > 0 && !part.flags.is_water_surface;
+        let mut asked: HashMap<u16, Option<usize>> = HashMap::new();
+        for part in numbers.iter().filter_map(|&mesh| geometry.mesh(usize::from(mesh))).flat_map(|mesh| &mesh.pieces).flat_map(|piece| &piece.parts) {
+            if drawn(part) {
+                asked.entry(part.material_index).or_insert_with(|| {
+                    let shader = reference(shaders.get(usize::from(part.material_index))?, "render method")?;
+                    let shader = cx.tags.noted(cx.tags.key(&shader))?;
+                    Some(library.request(SurfaceKey { shader: Some(shader), at: MethodPlace::Tag, place: 0 }))
+                });
             }
         }
-        let bounds = |mesh| compression.get(&mesh).map_or_else(CompressionBounds::identity, |&index| {
-            let bounds = read_compression_bounds_at(&root, index);
-            if bounds.pos_compressed || bounds.uv_compressed { bounds } else { CompressionBounds::identity() }
-        });
-        let meshes = match extract_render_geometry_meshes_at_with(&root, "render geometry", bounds, IndexFormatPolicy::ForceTriangleList) {
-            Ok(meshes) => meshes,
-            Err(error) => {
-                tags.note(format!("rain blocker geometry: {error:?}"));
-                continue;
-            }
-        };
-        for blocker in blockers {
-            let Some(mesh) = blocker.index("mesh_index").and_then(|index| meshes.get(index)) else { continue };
-            let origin = blocker.read_point3d("position");
-            let axes = ["forward", "left", "up"].map(|axis| blocker.read_vec3(axis));
-            let scale = blocker.real_or("scale", 1.0);
-            let parts = mesh.parts.iter().map(|part| {
-                let start = part.index_start as usize;
-                let end = start.saturating_add(part.index_count as usize).min(mesh.indices.len());
-                start..end
-            });
-            let whole = mesh.parts.is_empty().then_some(0..mesh.indices.len());
-            for range in whole.into_iter().chain(parts) {
-                let Some(indices) = mesh.indices.get(range) else { continue };
-                for triangle in indices.as_chunks::<3>().0 {
-                    let [Some(a), Some(b), Some(c)] = triangle.map(|index| mesh.vertices.get(index as usize)) else { continue };
-                    vertices.extend([a, b, c].map(|vertex| {
-                        let position = vertex.position;
-                        [
-                            origin.x + scale * (axes[0].i * position.x + axes[1].i * position.y + axes[2].i * position.z),
-                            origin.y + scale * (axes[0].j * position.x + axes[1].j * position.y + axes[2].j * position.z),
-                            origin.z + scale * (axes[0].k * position.x + axes[1].k * position.y + axes[2].k * position.z),
-                        ]
-                    }));
+        let made = library.build(cx, sink, |key| {
+            guarded_material(cx.tags, key.shader.as_ref(), || {
+                surface_material(materials, key, REACH_RAIN_BLOCKER, LightKind::None, PrtKind::None, &SurfaceInputs::default()).into_iter().collect()
+            })
+        })?;
+        let mut meshes: HashMap<u16, BlockerMeshes> = HashMap::new();
+        for &number in numbers.iter() {
+            let Some(mesh) = geometry.mesh(usize::from(number)) else { continue };
+            let bounds = Aabb { min: mesh.bounds[0], max: mesh.bounds[1] };
+            for piece in &mesh.pieces {
+                let parts: Vec<MeshPart> = piece.parts.iter().filter(|part| drawn(part)).filter_map(|part| {
+                    let place = asked.get(&part.material_index).copied().flatten()?;
+                    let material = *made.get(place)?.first()?;
+                    let casts = sink.material_entry(material, None).is_some_and(casts_itself);
+                    casts.then(|| MeshPart::new(part.index_start, part.index_count, material))
+                }).collect();
+                if parts.is_empty() {
+                    continue;
                 }
+                let every: Arc<[u16]> = (0..).take(parts.len()).collect();
+                // Unlit, the shaders take no coordinates of a lightmap.
+                let mesh = sink.mesh(MeshDesc::of_piece(piece, bounds, parts).with_streams(Vec::new()));
+                meshes.entry(number).or_default().push((mesh, every));
+            }
+        }
+        for (number, transform) in placed {
+            for (mesh, parts) in meshes.get(&number).into_iter().flatten() {
+                let slot = sink.instance(Instance {
+                    mesh: *mesh,
+                    transform,
+                    lighting: InstanceLighting::None,
+                    cubemap: None,
+                    fade: FadeRange::default(),
+                    cluster: None,
+                    tags: DrawableTags::SHADOW_CASTER.union(DrawableTags::INSTANCE),
+                    pick: PickId::NONE,
+                    object: None,
+                    // A stage that names no parts of its own must not draw it.
+                    parts: PartChoice::None,
+                    layer: Layer::Weather,
+                });
+                blockers.push(Blocker { slot, parts: parts.clone() });
             }
         }
     }
-    vertices.into()
+    Ok(blockers)
+}
+
+/// The camera of the shelter map (`0x140BB3540`): from its highest point
+/// straight down, the square of the rain round `eye`.
+fn shelter_view(rain: &RainFrame, [x, y, _]: [f32; 3]) -> View {
+    let position = [x, y, rain.shelter_top];
+    let forward = [0.0, 0.0, -1.0];
+    let scale = 2.0 / rain.shelter_size();
+    View {
+        position,
+        forward,
+        view: look_along(position, forward, [0.0, 1.0, 0.0]),
+        projection: [[scale, 0.0, 0.0, 0.0], [0.0, scale, 0.0, 0.0], [0.0, 0.0, -SHELTER_RANGE.recip(), 0.0], [0.0, 0.0, 0.0, 1.0]],
+        size: [SHELTER_SIDE; 2],
+        ..View::default()
+    }
+}
+
+/// What stands over the camera, from above, each blocker with the shadow stage
+/// of its own material and both faces (`0x140BB39D0`, entry 3 of `0x140B66590`).
+/// Without a blocker the map is only cleared: the drops read it.
+fn shelter_stage<'a>(view: View, blockers: impl Iterator<Item = &'a Blocker>) -> StageDesc {
+    // A slot a blocker, so ascending.
+    let parts: Vec<(u32, Arc<[u16]>)> = blockers.map(|blocker| (blocker.slot, blocker.parts.clone())).collect();
+    let visible = VisibleSet::new(parts.iter().map(|(slot, _)| (*slot, 1.0)).collect(), Vec::new());
+    StageDesc {
+        targets: TargetSet { depth: Some(SHELTER_TARGET), ..TargetSet::default() },
+        clear: Some(ClearValues { depth: Some(1.0), ..ClearValues::default() }),
+        view: Some(Arc::new(StageView { view, visible: Some(visible), viewport: Some([0, 0, SHELTER_SIDE, SHELTER_SIDE]) })),
+        ..StageDesc::draw(
+            StageId::RainShelter,
+            DrawStage {
+                select: Select { tags: DrawableTags::ALL, pass: PassFilter::All },
+                entry: SHADOW_GENERATE,
+                state_override: Some(PassState {
+                    depth_write: true,
+                    depth_compare: CompareKey::new(wgpu::CompareFunction::LessEqual),
+                    cull: CullKey::NONE,
+                    ..PassState::default()
+                }),
+                parts: Some(Arc::new(StageParts(parts))),
+                ..DrawStage::default()
+            },
+        )
+    }
 }
 
 impl LayerOutput for ReachRain {
-    fn rebase(&mut self, _: SceneBase) {}
+    fn rebase(&mut self, at: SceneBase) {
+        for blocker in &mut self.blockers {
+            blocker.slot += at.instance;
+        }
+    }
 }
 
 impl ReachRain {
-    pub fn load(cx: &LoadCx<'_>, _: &mut SceneSink) -> Result<Option<Self>, LoadError> {
+    pub fn load(cx: &LoadCx<'_>, sink: &mut SceneSink) -> Result<Option<Self>, LoadError> {
         if cx.game != Some(GameId::HaloReach) {
             return Ok(None);
         }
@@ -417,20 +614,22 @@ impl ReachRain {
         let textures = cx.map(&rows, |row| {
             let Some(row) = row else { return Ok(None) };
             let rain = &row.definition;
-            Ok(Some(RainImages { drop: read_image(cx, rain.drop_texture.as_ref())?, splash: read_image(cx, rain.splash_texture.as_ref())? }))
+            Ok(Some(RainImages {
+                drop: read_image(cx, rain.drop_texture.as_ref(), TextureKind::D2)?,
+                splash: read_image(cx, rain.splash_texture.as_ref(), TextureKind::D2Array)?,
+            }))
         })?;
         let globals = cx.tags.noted(cx.tags.tag(("globals", r"globals\globals")));
         let weather = globals.as_ref().and_then(|globals| globals.root().reference("weather globals"));
         let weather = weather.and_then(|tag| cx.tags.noted(cx.tags.tag(tag)));
         let noise = weather.as_ref().and_then(|tag| tag.root().descend("global textures[0]")).and_then(|row| reference(&row, "texture"));
-        let noise = read_image(cx, noise.as_ref())?;
+        let noise = read_image(cx, noise.as_ref(), TextureKind::D2)?;
         let setting = weather.as_ref().and_then(|tag| tag.root().descend("rain ripple setting"));
         let ripple_texture = setting.as_ref().and_then(|row| reference(row, "rain ripple texture"));
         let ripple_settings = setting.as_ref().map_or([0.0; 2], |row| {
             [row.real("group period time"), row.real("reflection intensify")]
         });
         let mut splash_ripples = None;
-        let mut ripples = None;
         if let Some(tag) = &ripple_texture {
             let textures = &cx.materials()?.textures;
             if let Some(key) = cx.tags.noted(cx.tags.key(tag)) {
@@ -442,15 +641,12 @@ impl ReachRain {
                     .filter(|image| image.key.tag() == Some(&key))
                     .and_then(|image| read_pixels(cx, tag, image, kind));
             }
-            if ripple_settings[0] > 0.0 {
-                // MCC 0x140B69AF0 uses the same reference for the wetness
-                // slot, but wetness.hlsl_include really samples a volume.
-                ripples = Some(textures.bitmap(cx.tags, Some(tag), DefaultImage::Black, TextureKind::D3, SamplerState::LINEAR_CLAMP));
-            }
         }
+        let ripple_settings = Some(ripple_settings).filter(|&[period, _]| ripple_texture.is_some() && period > 0.0);
         let surface = Arc::new(SurfaceWetness::load(cx, level)?);
-        let blockers = load_blockers(cx.tags, level);
-        Ok(Some(Self { level: level.clone(), rows, textures, noise, splash_ripples, ripples, ripple_settings, surface, blockers }))
+        let blockers = load_blockers(cx, level, sink)?;
+        let shaders = Arc::new(RainShaders::load(cx)?);
+        Ok(Some(Self { level: level.clone(), rows, textures, noise, splash_ripples, ripple_settings, surface, blockers, shaders }))
     }
 
     fn images(&self, rain: &RainParameters) -> Option<&RainImages> {
@@ -459,6 +655,12 @@ impl ReachRain {
             (definition.drop_texture == rain.drop_texture && definition.splash_texture == rain.splash_texture).then_some(images.as_ref()).flatten()
         })
     }
+}
+
+/// Whether drops, splashes and rings run. The throttle asks here alone
+/// (Sapien 0x140BAABF0, 0x140BAA250, 0x140BA9E60): what the rain wets stays wet.
+fn drops_fall(rain: &RainParameters, flags: &ThrottleFlags) -> bool {
+    !flags.disable_rain && rain.raining() && rain.density > 0.0 && rain.size > 0.0
 }
 
 impl FrameFeature<ReachGame> for ReachRain {
@@ -471,857 +673,605 @@ impl FrameFeature<ReachGame> for ReachRain {
         let wetness = state.wetness.advance(cx.time, &rain);
         // MCC 0x140B69AF0: the two ripple channels unpack a signed normal;
         // the third varies with rain strength and the weather globals.
-        let [period, reflect] = self.ripple_settings;
-        let amplitude = (3.0 * reflect + 1.0) * rain.ripple_intensity * (5.0 * rain.amount).clamp(0.0, 1.0);
-        let ripples = if wetness > 0.0001 { self.ripples.clone() } else { None };
+        let ripples = self.ripple_settings.filter(|_| wetness > 0.0001).map_or([0.0; 4], |[period, reflect]| {
+            let amplitude = (3.0 * reflect + 1.0) * rain.ripple_intensity * (5.0 * rain.amount).clamp(0.0, 1.0);
+            [2.0 * amplitude, -amplitude, amplitude, period.recip()]
+        });
         out.wetness = Wetness {
             amount: if wetness > 0.0001 { wetness } else { 0.0 },
             rows: [
                 Wetness::NO_VERTEX_TEXTURE,
                 [wetness, cx.time as f32, 0.0, rain.amount],
-                if ripples.is_some() { [2.0 * amplitude, -amplitude, amplitude, period.recip()] } else { [0.0; 4] },
+                ripples,
             ],
-            ripples,
             surface: Some(Arc::clone(&self.surface)),
             dim_point_light: rain.dim_point_light,
             dim_imposters: rain.dim_imposters,
             dim_decorators: rain.dim_decorators,
         };
-        if !rain.raining() || rain.density <= 0.0 || rain.size <= 0.0 || !cx.input.layers.shown(Layer::Weather) {
+        if !drops_fall(&rain, &self.level.throttles.set.flags) || !cx.input.layers.shown(Layer::Weather) {
             state.motion.pause(cx.time);
             return;
         }
 
-        let velocity = rain.velocity();
-        let (center, offset, dt) = state.motion.advance(view, cx.time, rain.density, velocity);
-        let mut motion = velocity.map(|component| component * state.motion.stretch_dt);
-        if length(motion) < 0.01 {
-            motion = view_frame_of(view).up.map(|component| -0.01 * component);
-        }
-        let exposure = ExposureStops { stops: cx.exposure.stops, ..Default::default() }.exposure()[0];
-        let bounds = WeatherOcclusion::reach(view.position, rain.occlusion_size / OCCLUSION_SIZE_SCALE, 0.0).bounds;
+        let (center, offset, dt) = state.motion.advance(view, cx.time, rain.density, rain.velocity(), rain.max_vertical_motion);
+        let shelter = WeatherOcclusion::reach(view.position, rain.occlusion_size / OCCLUSION_SIZE_SCALE, 0.0).bounds;
         out.weather.rain = Some(WeatherDraw::Rain {
-            count: DROP_COUNT,
-            constants: [
-                [center[0], center[1], center[2], rain.density],
-                [offset[0], offset[1], offset[2], rain.amount],
-                [motion[0], motion[1], motion[2], rain.size],
-                [rain.tint[0] * exposure, rain.tint[1] * exposure, rain.tint[2] * exposure, rain.alpha_scale],
-                [view.position[0], view.position[1], view.position[2], rain.drop_near_fade.max(0.0001)],
-                [rain.max_aspect, rain.min_aspect, rain.collision_range, if rain.disable_collision { 0.0 } else { 1.0 }],
-                [view.position[0], view.position[1], bounds.max[2], rain.occlusion_size.max(0.001)],
-                [cx.time as f32, dt, 0.0, 0.0],
-            ],
+            frame: Arc::new(RainFrame {
+                center,
+                offset,
+                to_previous: state.motion.to_previous,
+                shelter_top: shelter.max[2],
+                exposure: ExposureStops { stops: cx.exposure.stops, ..Default::default() }.exposure()[0],
+                time: cx.time,
+                dt,
+                rain,
+            }),
         });
         out.weather.shelter = Some(ShelterMap::Gpu(TargetId::RainShelter));
     }
 
-    fn targets(&self, cx: &FrameContext<'_>, out: &mut Vec<TargetDesc>) {
-        if cx.game.reach().is_some_and(|view| view.weather.rain.is_some()) {
-            out.push(TargetDesc::sized(TargetId::RainShelter, SHELTER_FORMAT, [SHELTER_SIDE; 2]));
-        }
+    fn targets(&self, _: &FrameContext<'_>, out: &mut Vec<TargetDesc>) {
+        out.push(TargetDesc::sized(TargetId::RainShelter, SHELTER_FORMAT, [SHELTER_SIDE; 2]));
     }
 
-    fn images(&self, cx: &FrameContext<'_>, visit: &mut dyn FnMut(MaterialTexture, TextureKind)) {
+    fn images(&self, _: &FrameContext<'_>, visit: &mut dyn FnMut(MaterialTexture, TextureKind)) {
         for atlas in self.surface.bsps.iter().flatten().filter_map(|bsp| bsp.atlas.as_ref()) {
             visit(atlas.texture.clone(), TextureKind::D2);
-        }
-        if let Some(ripples) = cx.game.reach().and_then(|view| view.wetness.ripples.as_ref()) {
-            visit(ripples.clone(), TextureKind::D3);
         }
     }
 
     fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<ReachGame>) {
-        let Some(WeatherDraw::Rain { constants, count }) = cx.game.reach().and_then(|view| view.weather.rain.as_ref()) else { return };
-        let weights = setting_weights(&self.level, cx.input.view.position, cx.visible.start);
-        let rain = RainParameters::sum(&self.rows, &weights.weather);
-        let Some(images) = self.images(&rain) else { return };
-        let shelter = ShelterPass { box_row: constants[6], blockers: self.blockers.clone() };
-        out.push(ReachSlot::Transparents, StageDesc {
-            targets: TargetSet { depth: Some(SHELTER_TARGET), ..TargetSet::default() },
-            content: crate::render::render_stages::Content::Overwrite,
-            ..StageDesc::hook(StageId::RainShelter, Arc::new(shelter))
+        let Some(WeatherDraw::Rain { frame }) = cx.game.reach().and_then(|view| view.weather.rain.as_ref()) else { return };
+        let view = shelter_view(frame, cx.input.view.position);
+        let half = 0.5 * frame.shelter_size();
+        let under = self.blockers.iter().filter(|blocker| {
+            let sphere = cx.world.sphere(blocker.slot);
+            (0..2).all(|axis| (sphere.center[axis] - view.position[axis]).abs() <= half + sphere.radius)
         });
-        if let (Some(image), Some(noise)) = (&images.drop, &self.noise) {
-            out.push(ReachSlot::Splashes, StageDesc {
-                targets: TargetSet { color: vec![TargetRef::Hdr], depth: Some(TargetRef::Depth), inputs: vec![] },
-                reads: vec![(SHELTER_TARGET, Read::Sample), (TargetRef::Depth, Read::Sample)],
-                depth_read_only: true,
-                ..StageDesc::hook(StageId::Rain, Arc::new(DropPass { constants: *constants, count: *count, image: image.clone(), noise: noise.clone(), alpha_blend: rain.alpha_blend }))
-            });
-        }
-        if let Some(image) = &images.splash
-            && !rain.disable_collision && rain.splash_lifetime > 0.0
-        {
-            let splash = SplashPass::new(*constants, &rain, image.clone(), cx.exposure.stops);
-            if rain.ripple_intensity > 0.0 && let Some(ripples) = &self.splash_ripples {
-                out.push(ReachSlot::DecalsBump, splash.rings(ripples.clone()));
+        out.push(RAIN_SLOT, shelter_stage(view, under));
+        self.push(frame, out);
+    }
+
+    /// The camera may start in a dry cluster: a frame for each kind of rain that
+    /// the level has.
+    fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<ReachGame>) {
+        let mut seen = HashSet::new();
+        for (row, images) in self.rows.iter().zip(&self.textures) {
+            let (Some(row), Some(images)) = (row, images) else { continue };
+            let definition = &row.definition;
+            let kind = (definition.alpha_blend, definition.disable_collision, images.drop.is_some(), images.splash.is_some());
+            if definition.amount <= 0.0 || !seen.insert(kind) {
+                continue;
             }
-            out.push(ReachSlot::Splashes, splash.stage());
+            let mut rain = RainParameters::default();
+            rain.accum(Some(definition), 1.0);
+            rain.normalize();
+            let frame = Arc::new(RainFrame { rain, ..RainFrame::default() });
+            if seen.len() == 1 {
+                out.push(RAIN_SLOT, shelter_stage(shelter_view(&frame, cx.input.view.position), self.blockers.iter()));
+            }
+            self.push(&frame, out);
         }
     }
 }
 
-#[derive(Debug)]
-struct ShelterPass {
-    box_row: [f32; 4],
-    blockers: Arc<[[f32; 3]]>,
+impl ReachRain {
+    /// The drops and what they do, after the shelter map.
+    fn push(&self, frame: &Arc<RainFrame>, out: &mut StageList<ReachGame>) {
+        let images = self.images(&frame.rain);
+        let pass = Arc::new(RainPass {
+            frame: Arc::clone(frame),
+            shaders: Arc::clone(&self.shaders),
+            noise: self.noise.clone(),
+            drop: images.and_then(|images| images.drop.clone()),
+            splash: images.and_then(|images| images.splash.clone()),
+            rings: self.splash_ripples.clone(),
+        });
+        let hook = |id, step| StageDesc::hook(id, Arc::new(RainHook { step, pass: Arc::clone(&pass) }));
+        if pass.noise.is_none() || self.shaders.simulation.is_none() {
+            return;
+        }
+        out.push(RAIN_SLOT, StageDesc {
+            reads: vec![(SHELTER_TARGET, Read::Sample), (NORMAL_TARGET, Read::Sample), (TargetRef::Depth, Read::Sample)],
+            ..hook(StageId::Rain, RainStep::Update)
+        });
+        let over = |color, id, step| StageDesc {
+            targets: TargetSet { color: vec![color], depth: Some(TargetRef::Depth), inputs: vec![] },
+            depth_read_only: true,
+            ..hook(id, step)
+        };
+        if pass.rings.is_some() && self.shaders.rings.is_some() {
+            out.push(RAIN_SLOT, StageDesc {
+                reads: vec![(TargetRef::Depth, Read::Sample)],
+                ..over(NORMAL_TARGET, StageId::Splashes, RainStep::Rings)
+            });
+        }
+        if pass.drop.is_some() && self.shaders.drops.is_some() {
+            out.push(ReachSlot::Splashes, over(TargetRef::Hdr, StageId::Rain, RainStep::Drops));
+        }
+        if pass.splash.is_some() && self.shaders.splashes.is_some() {
+            out.push(ReachSlot::Splashes, over(TargetRef::Hdr, StageId::Splashes, RainStep::Splashes));
+        }
+    }
 }
 
+/// The kit's shaders of the rain. One that is missing leaves its pass out, with
+/// a note.
 #[derive(Debug)]
-struct DropPass {
-    constants: [[f32; 4]; 8],
-    count: u32,
-    image: RainImage,
-    noise: RainImage,
+struct RainShaders {
+    simulation: Option<RainSimulation>,
+    drops: Option<HookShader>,
+    splashes: Option<HookShader>,
+    rings: Option<HookShader>,
+}
+
+/// What moves the drops and the splashes (`0x140BAABF0`).
+#[derive(Debug)]
+struct RainSimulation {
+    initialize_drops: HookShader,
+    update_drops: HookShader,
+    /// For rain that collides with nothing.
+    update_open_drops: HookShader,
+    initialize_splashes: HookCompute,
+    update_splashes: HookCompute,
+}
+
+impl RainShaders {
+    fn load(cx: &LoadCx<'_>) -> Result<Self, LoadError> {
+        let materials = cx.materials()?;
+        let noted = |why: String| cx.note(format!("rain: {why}"));
+        let shader = |row: EngineShaderId, unfiltered: &'static [&'static str]| HookShader::engine(materials, row, unfiltered).map_err(noted).ok();
+        let compute = |shader| HookCompute::engine(materials, shader, &[]).map_err(noted).ok();
+        let initialize_drops = shader(REACH_INITIALIZE_RAIN_PARTICLES, &[]);
+        let update_drops = shader(REACH_UPDATE_RAIN_PARTICLES, &["shadow_texture", "depth_buffer"]);
+        let update_open_drops = shader(REACH_UPDATE_RAIN_PARTICLES_ALBEDO, &[]);
+        let initialize_splashes = compute(&REACH_INITIALIZE_SPLASH_PARTICLES);
+        let update_splashes = compute(&REACH_UPDATE_SPLASH_PARTICLES);
+        let simulation = match (initialize_drops, update_drops, update_open_drops, initialize_splashes, update_splashes) {
+            (Some(initialize_drops), Some(update_drops), Some(update_open_drops), Some(initialize_splashes), Some(update_splashes)) => {
+                Some(RainSimulation { initialize_drops, update_drops, update_open_drops, initialize_splashes, update_splashes })
+            }
+            _ => None,
+        };
+        Ok(Self {
+            simulation,
+            drops: shader(REACH_RENDER_RAIN_PARTICLES, &[]),
+            splashes: shader(REACH_RENDER_SPLASH_PARTICLES, &[]),
+            rings: shader(REACH_RENDER_SPLASH_RIPPLES, &["depth_texture"]),
+        })
+    }
+}
+
+/// `m` with its rows as columns: the rain's shaders transpose their matrices.
+fn turned(m: &Mat4) -> [f32; 16] {
+    std::array::from_fn(|at| m[at % 4][at / 4])
+}
+
+/// The constants that `0x140BAA460` makes for all of the rain's shaders.
+struct RainConstants {
+    center: [f32; 4],
+    offset: [f32; 4],
+    shadow_proj: [f32; 4],
+    shadow_depth: [f32; 4],
+    depth: [f32; 4],
+    collision: [f32; 4],
+    right: [f32; 4],
+    up: [f32; 4],
+    back: [f32; 4],
+    eye: [f32; 4],
+    drop_tint: [f32; 4],
+    splash_tint: [f32; 4],
+    ripple: [f32; 4],
+    drop: [f32; 4],
+    drop_fade: [f32; 4],
+    splash: [f32; 4],
     alpha_blend: bool,
+    clip: [f32; 16],
+    to_previous: [f32; 16],
+    to_world: [f32; 16],
+    camera: [f32; 16],
 }
 
+impl RainConstants {
+    fn new(frame: &RainFrame, view: &View) -> Self {
+        let rain = &frame.rain;
+        let axes = view_frame_of(view);
+        let row = |[x, y, z]: [f32; 3], w| [x, y, z, w];
+        let [x, y, z] = view.position;
+        let [rx, ry, rz] = axes.right;
+        let [ux, uy, uz] = axes.up;
+        let back = axes.forward.map(|component| -component);
+        let [bx, by, bz] = back;
+        let size = frame.shelter_size();
+        // The targets hold the picture's bottom row first, and these shaders
+        // look places up by a clip position: y is turned here.
+        let mut clip = view.view_projection();
+        for column in &mut clip {
+            column[1] = -column[1];
+        }
+        // A place in the picture and its depth to clip space.
+        let from_picture = [[2.0, 0.0, 0.0, 0.0], [0.0, -2.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [-1.0, 1.0, 0.0, 1.0]];
+        let to_world = invert(&clip).map_or(MAT4_IDENTITY, |inverse| mat_mul(&inverse, &from_picture));
+        let drop_tint = if rain.alpha_blend { rain.tint.map(|channel| channel * rain.alpha_scale * frame.exposure) } else { rain.tint };
+        Self {
+            center: row(frame.center, rain.density),
+            offset: row(frame.offset, 0.0),
+            // The map's first row lies at the lowest y, as in all our targets.
+            shadow_proj: [size.recip(), size.recip(), 0.5 - x / size, 0.5 - y / size],
+            shadow_depth: [-SHELTER_RANGE, frame.shelter_top, 0.0, 0.0],
+            // They read a depth that is 0 at the near plane.
+            depth: view.inverse_distance().map_or([0.0; 4], |[constant, slope]| [constant + slope, -slope, 0.0, 0.0]),
+            collision: [0.5 * rain.collision_range, rain.splash_height, frame.dt * rain.splash_lifetime, 0.0],
+            right: row(axes.right, 0.0),
+            up: row(axes.up, 0.0),
+            back: row(back, 0.0),
+            eye: row(view.position, 0.0),
+            drop_tint: row(drop_tint, rain.alpha_scale),
+            splash_tint: row(rain.splash_tint, rain.splash_alpha),
+            ripple: [rain.ripple_max_size, rain.ripple_initial_size, rain.ripple_lifetime, rain.ripple_intensity],
+            drop: [rain.size, -0.5 * rain.size, rain.min_aspect, rain.max_aspect],
+            drop_fade: [rain.drop_near_fade.max(1.0e-4).recip(), -1.0, 0.5, 0.0],
+            splash: [rain.splash_size, -0.5 * rain.splash_size, rain.splash_near_fade.max(1.0e-4).recip(), -1.0],
+            alpha_blend: rain.alpha_blend,
+            clip: turned(&clip),
+            to_previous: turned(&frame.to_previous),
+            to_world: turned(&to_world),
+            camera: [rx, ux, bx, x, ry, uy, by, y, rz, uz, bz, z, 0.0, 0.0, 0.0, 1.0],
+        }
+    }
+
+    /// By the shaders' names; the pixel and the vertex stages have their own.
+    fn values(&self) -> [(&'static str, UniformValue<'_>); 28] {
+        use UniformValue::{Bool, Matrix, Vec4};
+        // A corner that the game moves to NaN is not drawn. wgpu may take a NaN
+        // for anything: here all four meet in one point far outside the picture.
+        const NOWHERE: [f32; 4] = [1.0e30; 4];
+        [
+            ("center", Vec4(self.center)),
+            ("vs_center", Vec4(self.center)),
+            ("virtual_offset", Vec4(self.offset)),
+            ("vs_virtual_offset", Vec4(self.offset)),
+            ("shadow_proj", Vec4(self.shadow_proj)),
+            ("vs_shadow_proj", Vec4(self.shadow_proj)),
+            ("shadow_depth", Vec4(self.shadow_depth)),
+            ("vs_shadow_depth", Vec4(self.shadow_depth)),
+            ("rain_depth_constants", Vec4(self.depth)),
+            ("splash_collision", Vec4(self.collision)),
+            ("camera_x", Vec4(self.right)),
+            ("camera_y", Vec4(self.up)),
+            ("camera_z", Vec4(self.back)),
+            ("camera_position", Vec4(self.eye)),
+            ("particle_tint", Vec4(self.drop_tint)),
+            ("splash_tint", Vec4(self.splash_tint)),
+            ("ripple_constants", Vec4(self.ripple)),
+            ("vs_ripple_constants", Vec4(self.ripple)),
+            ("particle_alpha_blend", Bool(self.alpha_blend)),
+            ("drop_constants", Vec4(self.drop)),
+            ("drop_constants2", Vec4(self.drop_fade)),
+            ("splash_constants", Vec4(self.splash)),
+            ("NaN", Vec4(NOWHERE)),
+            ("view_projection", Matrix(&self.clip)),
+            ("vs_view_projection", Matrix(&self.clip)),
+            ("position_to_previous_position", Matrix(&self.to_previous)),
+            ("texcoord_to_world", Matrix(&self.to_world)),
+            ("Camera_To_World", Matrix(&self.camera)),
+        ]
+    }
+}
+
+/// What the rain's shaders call the splashes: a place and an age.
+const SPLASHES: &str = "g_splash_particle_buffer";
+
+/// The stages of a frame's rain, in their order.
+#[derive(Debug, Clone, Copy)]
+enum RainStep {
+    /// The drops and the splashes one frame on (`0x140BAABF0`).
+    Update,
+    /// The splashes' rings, into the normals (`0x140BAA250`).
+    Rings,
+    /// `0x140BA9E60`.
+    Drops,
+    /// `0x140BA9E60`.
+    Splashes,
+}
+
+#[derive(Debug)]
+struct RainPass {
+    frame: Arc<RainFrame>,
+    shaders: Arc<RainShaders>,
+    noise: Option<RainImage>,
+    drop: Option<RainImage>,
+    splash: Option<RainImage>,
+    rings: Option<RainImage>,
+}
+
+#[derive(Debug)]
+struct RainHook {
+    step: RainStep,
+    pass: Arc<RainPass>,
+}
+
+/// What a view keeps of its rain.
 #[derive(Default)]
 struct RainGpu {
     images: HashMap<TextureKey, Arc<CachedTexture>>,
-    shelter: Option<wgpu::RenderPipeline>,
-    shelter_blit: Option<wgpu::RenderPipeline>,
-    covered: Option<CachedShelter>,
-    blockers: Option<(Arc<[[f32; 3]]>, wgpu::Buffer)>,
-    drops: HashMap<(wgpu::TextureFormat, wgpu::TextureFormat, bool), wgpu::RenderPipeline>,
-    update_drops: Option<wgpu::ComputePipeline>,
-    drop_life: Option<DropLife>,
-    splash: SplashGpu,
+    samplers: SamplerCache,
+    particles: Option<RainParticles>,
 }
 
-struct CachedShelter {
-    bounds: [u32; 4],
-    mesh: Arc<[[f32; 3]]>,
-    depth: wgpu::TextureView,
-}
-
-struct DropLife {
-    world: crate::render::render_world::WorldId,
+struct RainParticles {
+    world: WorldId,
     app_frame: u64,
-    time: f32,
-    buffer: wgpu::Buffer,
+    time: f64,
+    /// The state of the drops, read from one and written to the other: the
+    /// height in the box, and whether it falls.
+    drops: [wgpu::TextureView; 2],
+    current: usize,
+    splashes: wgpu::Buffer,
 }
 
-impl RainGpu {
-    fn image(&mut self, gpu: &Gpu, source: &RainImage) -> Result<Arc<GpuTexture>, String> {
-        use std::collections::hash_map::Entry;
-        let backing = match self.images.entry(source.key.clone()) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                let image = create_texture(gpu, &source.pixels)
-                    .and_then(|texture| CachedTexture::uploaded(gpu, texture, source.pixels.shape))
-                    .map_err(|error| format!("{error:?}"))?;
-                entry.insert(Arc::new(image))
-            }
+impl RainParticles {
+    fn new(gpu: &Gpu, world: WorldId) -> Self {
+        let drops = || {
+            let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("rain drops' state"),
+                size: wgpu::Extent3d { width: DROP_SIDE, height: DROP_SIDE, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: DROP_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            texture.create_view(&Default::default())
         };
-        backing.bound_as(source.kind).map(|image| Arc::clone(&image.texture))
-            .ok_or_else(|| format!("rain image cannot bind as {:?}", source.kind))
+        let splashes = vec![0_u8; SPLASH_COUNT as usize * size_of::<[f32; 4]>()];
+        Self {
+            world,
+            app_frame: 0,
+            time: 0.0,
+            drops: [drops(), drops()],
+            current: 0,
+            splashes: gpu.buffer_with_contents("rain splashes", &splashes, wgpu::BufferUsages::STORAGE),
+        }
     }
 }
 
-struct RainPipeline<'a> {
-    label: &'a str,
-    shader: &'a str,
-    vertex: &'a str,
-    buffers: &'a [Option<wgpu::VertexBufferLayout<'a>>],
-    fragment: Option<(&'a str, &'a [Option<wgpu::ColorTargetState>])>,
-    depth: Option<(wgpu::TextureFormat, bool, wgpu::CompareFunction)>,
-    topology: wgpu::PrimitiveTopology,
+/// The depth alone, to be read by a shader.
+pub(super) fn depth_view(depth: &GpuTexture) -> wgpu::TextureView {
+    depth.texture.create_view(&wgpu::TextureViewDescriptor { aspect: wgpu::TextureAspect::DepthOnly, ..Default::default() })
 }
 
-fn pipeline(gpu: &Gpu, desc: &RainPipeline<'_>) -> wgpu::RenderPipeline {
-    let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(desc.label), source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(desc.shader)),
-    });
-    gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(desc.label),
-        layout: None,
-        vertex: wgpu::VertexState { module: &module, entry_point: Some(desc.vertex), buffers: desc.buffers, compilation_options: Default::default() },
-        fragment: desc.fragment.map(|(entry, targets)| wgpu::FragmentState { module: &module, entry_point: Some(entry), targets, compilation_options: Default::default() }),
-        primitive: wgpu::PrimitiveState { topology: desc.topology, ..Default::default() },
-        depth_stencil: desc.depth.map(|(format, write, compare)| wgpu::DepthStencilState {
-            format, depth_write_enabled: Some(write), depth_compare: Some(compare), stencil: Default::default(), bias: Default::default(),
-        }),
-        multisample: Default::default(), multiview_mask: None, cache: None,
-    })
+/// Blend 0 and no depth.
+fn drop_state() -> HookState {
+    HookState {
+        color: Some(wgpu::ColorTargetState { format: DROP_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL }),
+        depth: None,
+        topology: wgpu::PrimitiveTopology::TriangleStrip,
+    }
 }
 
-fn bind(gpu: &Gpu, layout: &wgpu::BindGroupLayout, resources: &[wgpu::BindingResource<'_>]) -> wgpu::BindGroup {
-    let entries: Vec<_> = resources.iter().enumerate().map(|(binding, resource)| wgpu::BindGroupEntry { binding: binding as u32, resource: resource.clone() }).collect();
-    gpu.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("rain bindings"), layout, entries: &entries })
-}
+/// The engine's blend 4, a double multiply: what `0x140BA9E60` sets for drops
+/// whose rain has no `alpha blend` (blend table `0x140B3FCA0`; the main menu's
+/// `rain_title` and `rain_theater`, and `m70_bonus_heavy_rain`). The kit's pixel
+/// stage divides such a drop by 32, for a target of the Xbox that multiplied by
+/// 32. MCC's target has no scale (`0x140B82960`) and its compiled shader still
+/// divides, so there a drop darkens what is behind it to a 32nd, as here.
+const DOUBLE_MULTIPLY: wgpu::BlendState = wgpu::BlendState {
+    color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Dst, dst_factor: wgpu::BlendFactor::Src, operation: wgpu::BlendOperation::Add },
+    alpha: wgpu::BlendComponent::REPLACE,
+};
 
-fn image_sampler(gpu: &Gpu) -> wgpu::Sampler {
-    gpu.device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() })
-}
+/// Filter mode 6, clamped.
+const DROP_SAMPLER: SamplerState = SamplerState { filter: Filter::Anisotropic, anisotropy: 4, ..SamplerState::point_clamp() };
+/// Filter mode 0, clamped.
+const SPLASH_SAMPLER: SamplerState = SamplerState { filter: Filter::Trilinear, ..SamplerState::point_clamp() };
 
-fn color_attachment(view: &wgpu::TextureView) -> wgpu::RenderPassColorAttachment<'_> {
-    wgpu::RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } }
-}
-
-fn readonly_depth(view: &wgpu::TextureView) -> wgpu::RenderPassDepthStencilAttachment<'_> {
-    wgpu::RenderPassDepthStencilAttachment { view, depth_ops: None, stencil_ops: None }
-}
-
-impl FrameHook for ShelterPass {
-    fn record(&self, cx: &mut HookContext<'_>) -> Result<(), String> {
-        let target = cx.texture(SHELTER_TARGET).view.clone();
+impl RainPass {
+    fn update(&self, cx: &mut HookContext<'_>) -> Result<(), String> {
+        let (Some(simulation), Some(noise)) = (&self.shaders.simulation, &self.noise) else { return Ok(()) };
+        let shelter = cx.texture(SHELTER_TARGET).view.clone();
+        let normal = cx.texture(NORMAL_TARGET).view.clone();
+        let depth = depth_view(cx.texture(TargetRef::Depth));
         let gpu = cx.gpu;
+        let (world, app_frame, time) = (cx.frame.world, cx.frame.app_frame, self.frame.time);
+        let constants = RainConstants::new(&self.frame, &cx.frame.view);
+        let uniforms = constants.values();
+
         let cache = cx.cached(|_| RainGpu::default());
-        let blit = cache.shelter_blit.get_or_insert_with(|| pipeline(gpu, &RainPipeline {
-            label: "rain shelter blit",
-            shader: SHELTER_BLIT_WGSL,
-            vertex: "triangle",
-            buffers: &[],
-            fragment: Some(("blit", &[])),
-            depth: Some((SHELTER_FORMAT, true, wgpu::CompareFunction::Always)),
-            topology: wgpu::PrimitiveTopology::TriangleList,
-        })).clone();
-        let bounds = self.box_row.map(f32::to_bits);
-        let refresh = cache.covered.as_ref().is_none_or(|covered| covered.bounds != bounds || !Arc::ptr_eq(&covered.mesh, &self.blockers));
-        let (map, rebuild) = if refresh {
-            let map = cache.covered.as_ref().map_or_else(|| {
-                gpu.device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("rain shelter of this view"),
-                    size: wgpu::Extent3d { width: SHELTER_SIDE, height: SHELTER_SIDE, depth_or_array_layers: 1 },
-                    mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: SHELTER_FORMAT,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                }).create_view(&Default::default())
-            }, |covered| covered.depth.clone());
-            cache.covered = Some(CachedShelter { bounds, mesh: self.blockers.clone(), depth: map.clone() });
-            (map, true)
-        } else {
-            let Some(covered) = &cache.covered else { return Ok(()) };
-            (covered.depth.clone(), false)
-        };
-        let rebuild_draw = if rebuild {
-            let pass = cache.shelter.get_or_insert_with(|| pipeline(gpu, &RainPipeline {
-                label: "rain shelter",
-                shader: SHELTER_WGSL,
-                vertex: "shelter",
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: 12,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x3],
-                })],
-                fragment: None,
-                depth: Some((SHELTER_FORMAT, true, wgpu::CompareFunction::LessEqual)),
-                topology: wgpu::PrimitiveTopology::TriangleList,
-            })).clone();
-            let vertices = if self.blockers.is_empty() {
-                None
-            } else {
-                if cache.blockers.as_ref().is_none_or(|(vertices, _)| !Arc::ptr_eq(vertices, &self.blockers)) {
-                    let vertices = gpu.buffer_with_contents("rain blockers", bytemuck::cast_slice(&self.blockers), wgpu::BufferUsages::VERTEX);
-                    cache.blockers = Some((self.blockers.clone(), vertices));
-                }
-                cache.blockers.as_ref().map(|(_, vertices)| vertices.clone())
-            };
-            let row = gpu.buffer_with_contents("rain shelter box", bytemuck::bytes_of(&self.box_row), wgpu::BufferUsages::UNIFORM);
-            let group = bind(gpu, &pass.get_bind_group_layout(0), &[row.as_entire_binding()]);
-            Some((pass, vertices, group))
-        } else {
-            None
-        };
-        // The frame graph can lease a different texture to later readers;
-        // only rebuild the view's actual top-down depth when the box moves.
-        if let Some((pass, vertices, group)) = rebuild_draw {
-            let mut draw = cx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("rain shelter"),
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &map, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }), stencil_ops: None,
-                }),
-                ..Default::default()
-            });
-            if let Some(vertices) = vertices {
-                draw.set_pipeline(&pass);
-                draw.set_bind_group(0, &group, &[]);
-                draw.set_vertex_buffer(0, vertices.slice(..));
-                draw.draw(0..self.blockers.len() as u32, 0..1);
-            }
+        let noise = noise.uploaded(gpu, &mut cache.images)?;
+        let point = cache.samplers.get(gpu, SamplerState::point_clamp());
+        let linear = cache.samplers.get(gpu, SamplerState::LINEAR_CLAMP);
+        let goes_on = cache.particles.as_ref().is_some_and(|known| {
+            known.world == world && known.time <= time && app_frame.checked_sub(known.app_frame).is_some_and(|frames| frames <= 1)
+        });
+        let particles = cache.particles.get_or_insert_with(|| RainParticles::new(gpu, world));
+        if goes_on && particles.app_frame == app_frame {
+            return Ok(());
         }
-        let group = bind(gpu, &blit.get_bind_group_layout(0), &[wgpu::BindingResource::TextureView(&map)]);
-        let mut draw = cx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("publish rain shelter"),
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &target, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }), stencil_ops: None,
-            }),
+        let before = particles.drops[particles.current].clone();
+        particles.current = 1 - particles.current;
+        let after = particles.drops[particles.current].clone();
+        particles.world = world;
+        particles.app_frame = app_frame;
+        particles.time = time;
+        let splashes = particles.splashes.clone();
+        let buffers = [(SPLASHES, &splashes)];
+
+        if !goes_on {
+            let textures = [("drop_texture", &noise.view, &*point)];
+            fill_drops(gpu, cx.encoder, &simulation.initialize_drops, &before, HookValues { uniforms: &uniforms, textures: &textures, buffers: &[] })?;
+        }
+        let shader = if self.frame.rain.disable_collision { &simulation.update_open_drops } else { &simulation.update_drops };
+        let textures = [
+            ("drop_texture", &before, &*point),
+            ("shadow_texture", &shelter, &*point),
+            ("screen_normal_texture", &normal, &*linear),
+            ("depth_buffer", &depth, &*point),
+        ];
+        let values = HookValues { uniforms: &uniforms, textures: &textures, buffers: &buffers };
+        if !goes_on {
+            simulation.initialize_splashes.dispatch(gpu, cx.encoder, SPLASH_GROUPS, values)?;
+        }
+        fill_drops(gpu, cx.encoder, shader, &after, values)?;
+        simulation.update_splashes.dispatch(gpu, cx.encoder, SPLASH_GROUPS, values)
+    }
+
+    /// What a step draws over the picture; `None` without its shader or its
+    /// bitmap.
+    fn quads(&self, step: RainStep) -> Option<Quads<'_>> {
+        let blend = |alpha_blend| if alpha_blend { wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING } else { DOUBLE_MULTIPLY };
+        Some(match step {
+            RainStep::Update => return None,
+            RainStep::Rings => Quads {
+                shader: self.shaders.rings.as_ref()?,
+                image: ("splash_texture", self.rings.as_ref()?, SPLASH_SAMPLER),
+                target: NORMAL_TARGET,
+                blend: wgpu::BlendState::ALPHA_BLENDING,
+                write_mask: wgpu::ColorWrites::GREEN.union(wgpu::ColorWrites::BLUE),
+                count: SPLASH_COUNT,
+            },
+            RainStep::Drops => Quads {
+                shader: self.shaders.drops.as_ref()?,
+                image: ("raindrop_texture", self.drop.as_ref()?, DROP_SAMPLER),
+                target: TargetRef::Hdr,
+                blend: blend(self.frame.rain.alpha_blend),
+                write_mask: wgpu::ColorWrites::COLOR,
+                count: DROP_COUNT,
+            },
+            RainStep::Splashes => Quads {
+                shader: self.shaders.splashes.as_ref()?,
+                image: ("splash_texture", self.splash.as_ref()?, SPLASH_SAMPLER),
+                target: TargetRef::Hdr,
+                blend: blend(false),
+                write_mask: wgpu::ColorWrites::COLOR,
+                count: SPLASH_COUNT,
+            },
+        })
+    }
+
+    fn over(&self, cx: &mut HookContext<'_>, quads: &Quads<'_>) -> Result<(), String> {
+        let color = cx.texture(quads.target).clone();
+        let depth = cx.texture(TargetRef::Depth).clone();
+        let scene = depth_view(&depth);
+        let gpu = cx.gpu;
+        let constants = RainConstants::new(&self.frame, &cx.frame.view);
+        let cache = cx.cached(|_| RainGpu::default());
+        let (name, image, sampler) = quads.image;
+        let image = image.uploaded(gpu, &mut cache.images)?;
+        let sampler = cache.samplers.get(gpu, sampler);
+        let point = cache.samplers.get(gpu, SamplerState::point_clamp());
+        let Some(particles) = &cache.particles else { return Ok(()) };
+        let drops = particles.drops[particles.current].clone();
+        let splashes = particles.splashes.clone();
+        let values = HookValues {
+            uniforms: &constants.values(),
+            textures: &[(name, &image.view, &*sampler), ("drop_texture", &drops, &*point), ("depth_texture", &scene, &*point)],
+            buffers: &[(SPLASHES, &splashes)],
+        };
+        let draw = quads.shader.draw(gpu, &quads.state(color.format, depth.format), values)?;
+        let mut pass = cx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("rain over the picture"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &color.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &depth.view, depth_ops: None, stencil_ops: None }),
             ..Default::default()
         });
-        draw.set_pipeline(&blit);
-        draw.set_bind_group(0, &group, &[]);
-        draw.draw(0..3, 0..1);
+        draw.set(&mut pass);
+        pass.draw(0..4, 0..quads.count);
         Ok(())
     }
 }
 
-impl FrameHook for DropPass {
-    fn record(&self, cx: &mut HookContext<'_>) -> Result<(), String> {
-        let color = cx.texture(TargetRef::Hdr).clone();
-        let depth = cx.texture(TargetRef::Depth).clone();
-        let surface = depth.texture.create_view(&wgpu::TextureViewDescriptor { aspect: wgpu::TextureAspect::DepthOnly, ..Default::default() });
-        let shelter = cx.texture(SHELTER_TARGET).view.clone();
-        let gpu = cx.gpu;
-        let matrix = cx.frame.view.view_projection();
-        let depth_to_distance = cx.frame.view.depth_to_distance();
-        let world = cx.frame.world;
-        let app_frame = cx.frame.app_frame;
-        let time = self.constants[7][0];
-        let cache = cx.cached(|_| RainGpu::default());
-        let image = cache.image(gpu, &self.image)?;
-        let noise = cache.image(gpu, &self.noise)?;
-        let pass = cache.drops.entry((color.format, depth.format, self.alpha_blend)).or_insert_with(|| {
-            // 0x14087F410: blend 5 for alpha blend; blend 4 on the HQ target otherwise.
-            let (entry, blend) = if self.alpha_blend {
-                ("drop_alpha", wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING)
-            } else {
-                ("drop_multiply", wgpu::BlendState {
-                    color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Dst, dst_factor: wgpu::BlendFactor::Src, operation: wgpu::BlendOperation::Add },
-                    alpha: wgpu::BlendComponent::REPLACE,
-                })
-            };
-            pipeline(gpu, &RainPipeline {
-                label: "rain drops",
-                shader: &[DROP_ROWS_WGSL, DROPS_WGSL].concat(),
-                vertex: "drop",
-                buffers: &[],
-                fragment: Some((entry, &[Some(wgpu::ColorTargetState {
-                    format: color.format, blend: Some(blend), write_mask: wgpu::ColorWrites::COLOR,
-                })])),
-                depth: Some((depth.format, false, crate::rasterizer::DEPTH_COMPARE)),
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-            })
-        }).clone();
-        let mut rows = [[0.0; 4]; 13];
-        rows[..4].copy_from_slice(&matrix);
-        rows[4..12].copy_from_slice(&self.constants);
-        rows[12] = depth_to_distance;
-        let uniform = gpu.buffer_with_contents("rain drop rows", bytemuck::bytes_of(&rows), wgpu::BufferUsages::UNIFORM);
-        if cache.drop_life.as_ref().is_none_or(|life| life.world != world || time < life.time || app_frame.saturating_sub(life.app_frame) > 1) {
-            cache.drop_life = Some(DropLife {
-                world, app_frame, time,
-                buffer: gpu.buffer_with_contents("rain drop life", bytemuck::cast_slice(&vec![0u32; self.count as usize]), wgpu::BufferUsages::STORAGE),
-            });
-        }
-        let Some(life) = &mut cache.drop_life else { return Ok(()) };
-        life.app_frame = app_frame;
-        life.time = time;
-        let live = life.buffer.clone();
-        let update = cache.update_drops.get_or_insert_with(|| {
-            let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("rain drop life"), source: wgpu::ShaderSource::Wgsl(Cow::Owned([DROP_ROWS_WGSL, UPDATE_DROPS_WGSL].concat())),
-            });
-            gpu.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("rain drop life"), layout: None, module: &module, entry_point: Some("update_drops"),
-                compilation_options: Default::default(), cache: None,
-            })
-        }).clone();
-        let update_group = bind(gpu, &update.get_bind_group_layout(0), &[
-            uniform.as_entire_binding(), wgpu::BindingResource::TextureView(&noise.view),
-            wgpu::BindingResource::TextureView(&shelter), live.as_entire_binding(),
-            wgpu::BindingResource::TextureView(&surface),
-        ]);
-        {
-            let mut compute = cx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("rain drop life"), timestamp_writes: None });
-            compute.set_pipeline(&update);
-            compute.set_bind_group(0, &update_group, &[]);
-            compute.dispatch_workgroups(self.count.div_ceil(64), 1, 1);
-        }
-        let sampler = image_sampler(gpu);
-        let group = bind(gpu, &pass.get_bind_group_layout(0), &[
-            uniform.as_entire_binding(), wgpu::BindingResource::TextureView(&noise.view), wgpu::BindingResource::TextureView(&shelter),
-            wgpu::BindingResource::TextureView(&image.view), wgpu::BindingResource::Sampler(&sampler), live.as_entire_binding(),
-        ]);
-        let mut draw = cx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("rain drops"), color_attachments: &[Some(color_attachment(&color.view))],
-            depth_stencil_attachment: Some(readonly_depth(&depth.view)), ..Default::default()
-        });
-        draw.set_pipeline(&pass);
-        draw.set_bind_group(0, &group, &[]);
-        draw.draw(0..4, 0..self.count);
-        Ok(())
-    }
+/// A quad for each particle.
+struct Quads<'a> {
+    shader: &'a HookShader,
+    image: (&'static str, &'a RainImage, SamplerState),
+    target: TargetRef,
+    blend: wgpu::BlendState,
+    write_mask: wgpu::ColorWrites,
+    count: u32,
 }
 
-const SHELTER_WGSL: &str = r"
-@group(0) @binding(0) var<uniform> box: vec4f;
-@vertex fn shelter(@location(0) point: vec3f) -> @builtin(position) vec4f {
-    return vec4f((point.xy - box.xy) * (2.0 / box.w), (box.z - point.z) / 180.0, 1.0);
-}
-";
-
-const SHELTER_BLIT_WGSL: &str = r"
-@group(0) @binding(0) var shelter: texture_depth_2d;
-
-@vertex fn triangle(@builtin(vertex_index) vertex: u32) -> @builtin(position) vec4f {
-    return vec4f(f32(vertex & 1u) * 4.0 - 1.0, f32(vertex >> 1u) * 4.0 - 1.0, 0.0, 1.0);
-}
-
-@fragment fn blit(@builtin(position) position: vec4f) -> @builtin(frag_depth) f32 {
-    return textureLoad(shelter, vec2i(position.xy), 0);
-}
-";
-
-const DROP_ROWS_WGSL: &str = r"
-struct Rain {
-    clip: mat4x4f,
-    center: vec4f,
-    offset: vec4f,
-    motion: vec4f,
-    tint: vec4f,
-    eye: vec4f,
-    fades: vec4f,
-    shelter: vec4f,
-    clock: vec4f,
-    depth_to_distance: vec4f,
-}
-@group(0) @binding(0) var<uniform> rain: Rain;
-@group(0) @binding(1) var noise: texture_2d<f32>;
-@group(0) @binding(2) var shelter: texture_depth_2d;
-
-fn roof(point: vec2f) -> f32 {
-    let xy = (point - rain.shelter.xy) / rain.shelter.w;
-    let uv = xy * vec2f(1.0, -1.0) + 0.5;
-    let size = vec2f(textureDimensions(shelter));
-    let depth = textureLoad(shelter, vec2i(clamp(uv * size, vec2f(0.0), size - 1.0)), 0);
-    return rain.shelter.z - depth * 180.0;
-}
-
-fn cube_place(instance: u32) -> vec3f {
-    let texel = vec2u(instance % 128u, instance / 128u);
-    let height = textureLoad(noise, vec2i(min(texel, textureDimensions(noise) - 1u)), 0).r;
-    return fract(vec3f(vec2f(texel) / 128.0, height) + rain.offset.xyz);
-}
-";
-
-const UPDATE_DROPS_WGSL: &str = r"
-@group(0) @binding(3) var<storage, read_write> live: array<u32>;
-@group(0) @binding(4) var surface: texture_depth_2d;
-
-fn view_distance(depth: f32) -> f32 {
-    let row = rain.depth_to_distance;
-    return (row.x + row.y * depth) / (row.z + row.w * depth);
-}
-
-fn touched(point: vec3f) -> bool {
-    let clip = rain.clip * vec4f(point, 1.0);
-    if clip.w <= 0.0 {
-        return false;
-    }
-    let ndc = clip.xyz / clip.w;
-    if any(abs(ndc.xy) >= vec2f(1.0)) || ndc.z <= 0.0 || ndc.z >= 1.0 {
-        return false;
-    }
-    let uv = ndc.xy * vec2f(0.5, -0.5) + 0.5;
-    let pixel = vec2i(uv * vec2f(textureDimensions(surface)));
-    let z = textureLoad(surface, pixel, 0);
-    return z > 0.0 && abs(view_distance(z) - view_distance(ndc.z)) < rain.fades.z * 0.5;
-}
-
-@compute @workgroup_size(64)
-fn update_drops(@builtin(global_invocation_id) id: vec3u) {
-    if id.x >= arrayLength(&live) {
-        return;
-    }
-    let cube = cube_place(id.x);
-    let center = rain.center.xyz + rain.center.w * (cube - 0.5);
-    let blocked = rain.fades.w != 0.0 && (center.z < roof(center.xy) || touched(center));
-    // update_rain_particles: a dead drop is born again in the upper band.
-    let born = live[id.x] != 2u || cube.z > 0.8;
-    live[id.x] = select(2u, 1u, !blocked && born);
-}
-";
-
-const DROPS_WGSL: &str = r"
-@group(0) @binding(3) var image: texture_2d<f32>;
-@group(0) @binding(4) var linear_sampler: sampler;
-@group(0) @binding(5) var<storage, read> live: array<u32>;
-
-struct Drop {
-    @builtin(position) position: vec4f,
-    @location(0) uv: vec2f,
-    @location(1) alpha: f32,
-}
-
-@vertex fn drop(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> Drop {
-    let cube = cube_place(instance);
-    let center = rain.center.xyz + rain.center.w * (cube - 0.5);
-    let q = vec2f(f32(vertex & 1u), f32(vertex >> 1u));
-    let to_eye = center - rain.eye.xyz;
-    let speed = length(rain.motion.xyz);
-    let direction = rain.motion.xyz / max(speed, 0.00001);
-    let right = cross(direction, to_eye);
-    let facing = right / max(length(right), 0.00001);
-    let aspect = min(max(speed / rain.motion.w, 1.0), rain.fades.x);
-    let distance = length(to_eye);
-    var alpha = 0.5 * rain.tint.w * clamp(distance / rain.eye.w - 1.0, 0.0, 1.0) / max(max(rain.fades.y, aspect), 0.00001);
-    if live[instance] != 1u || (rain.fades.w != 0.0 && center.z < roof(center.xy) + 0.5 * rain.fades.z) {
-        alpha = 0.0;
-    }
-    let point = center + rain.motion.w * ((q.x - 0.5) * aspect * direction + (q.y - 0.5) * facing);
-    let clip = select(vec4f(2.0, 2.0, 2.0, 1.0), rain.clip * vec4f(point, 1.0), alpha > 0.0);
-    return Drop(clip, q.yx, alpha);
-}
-
-@fragment fn drop_alpha(input: Drop) -> @location(0) vec4f {
-    let sample = textureSample(image, linear_sampler, input.uv);
-    let alpha = sample.a * input.alpha;
-    return vec4f(sample.rgb * rain.tint.rgb * alpha, alpha);
-}
-
-@fragment fn drop_multiply(input: Drop) -> @location(0) vec4f {
-    let sample = textureSample(image, linear_sampler, input.uv);
-    return vec4f(mix(vec3f(0.5), sample.rgb * rain.tint.rgb, sample.a * input.alpha), 1.0);
-}
-";
-
-#[derive(Debug, Clone)]
-struct SplashPass {
-    /// Eye and elapsed time, splash dimensions and rates, tint and alpha,
-    /// and ring radius, growth, inverse relative life and strength.
-    rows: [[f32; 4]; 4],
-    shelter: [f32; 4],
-    image: RainImage,
-    ring: bool,
-}
-
-#[derive(Default)]
-struct SplashGpu {
-    hits: Option<wgpu::Buffer>,
-    previous: Option<(wgpu::Texture, View)>,
-    update: Option<wgpu::ComputePipeline>,
-    capture: Option<wgpu::RenderPipeline>,
-    draws: HashMap<(wgpu::TextureFormat, wgpu::TextureFormat, bool), wgpu::RenderPipeline>,
-    last: Option<(crate::render::render_world::WorldId, u64)>,
-}
-
-impl SplashPass {
-    fn new(constants: [[f32; 4]; 8], rain: &RainParameters, image: RainImage, stops: f32) -> Self {
-        let [x, y, z, _] = constants[4];
-        let exposure = ExposureStops { stops, ..Default::default() }.exposure()[0];
-        let tint = rain.splash_tint.map(|channel| channel * exposure);
-        Self {
-            rows: [
-                [x, y, z, constants[7][1]],
-                [rain.splash_size, rain.splash_height, rain.splash_lifetime, rain.splash_near_fade],
-                [tint[0], tint[1], tint[2], rain.splash_alpha],
-                [rain.ripple_initial_size, rain.ripple_max_size, rain.ripple_lifetime, rain.ripple_intensity],
-            ],
-            shelter: constants[6],
-            image,
-            ring: false,
-        }
-    }
-
-    fn stage(&self) -> StageDesc {
-        StageDesc {
-            targets: TargetSet { color: vec![TargetRef::Hdr], depth: Some(TargetRef::Depth), inputs: vec![] },
-            reads: vec![(SHELTER_TARGET, Read::Sample), (TargetRef::Depth, Read::Sample)],
-            depth_read_only: true,
-            ..StageDesc::hook(StageId::Splashes, Arc::new(self.clone()))
-        }
-    }
-
-    fn rings(&self, image: RainImage) -> StageDesc {
-        let mut pass = self.clone();
-        pass.image = image;
-        pass.ring = true;
-        StageDesc {
-            targets: TargetSet { color: vec![TargetRef::Frame(TargetId::Normal)], depth: Some(TargetRef::Depth), inputs: vec![] },
-            depth_read_only: true,
-            ..StageDesc::hook(StageId::Splashes, Arc::new(pass))
+impl Quads<'_> {
+    /// Tested against the picture's depth, which stays.
+    fn state(&self, format: wgpu::TextureFormat, depth: wgpu::TextureFormat) -> HookState {
+        HookState {
+            color: Some(wgpu::ColorTargetState { format, blend: Some(self.blend), write_mask: self.write_mask }),
+            depth: Some(wgpu::DepthStencilState {
+                format: depth,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(DEPTH_COMPARE),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            topology: wgpu::PrimitiveTopology::TriangleStrip,
         }
     }
 }
 
-impl FrameHook for SplashPass {
-    fn record(&self, cx: &mut HookContext<'_>) -> Result<(), String> {
-        let color = cx.texture(if self.ring { TargetRef::Frame(TargetId::Normal) } else { TargetRef::Hdr }).clone();
-        let depth = cx.texture(TargetRef::Depth).clone();
-        let shelter = (!self.ring).then(|| cx.texture(SHELTER_TARGET).view.clone());
-        let gpu = cx.gpu;
-        let view = cx.frame.view;
-        let world = cx.frame.world;
-        let app_frame = cx.frame.app_frame;
-        let cache = cx.cached(|_| RainGpu::default());
-        let image = cache.image(gpu, &self.image)?;
-        let state = &mut cache.splash;
-        if state.last.is_some_and(|(old, frame)| old != world || frame > app_frame || app_frame - frame > 1) {
-            state.previous = None;
-            state.hits = None;
-        }
-        let hits = state.hits.get_or_insert_with(|| gpu.buffer_with_contents(
-            "rain surface hits", bytemuck::cast_slice(&[[0.0f32; 8]; SPLASH_COUNT as usize]), wgpu::BufferUsages::STORAGE,
-        )).clone();
-        let previous = state.previous.clone();
-        let update = shelter.as_ref().zip(previous.as_ref()).filter(|_| state.last != Some((world, app_frame))).map(|(shelter, (previous, camera))| {
-            let pipeline = state.update.get_or_insert_with(|| {
-                let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("update rain surface hits"), source: wgpu::ShaderSource::Wgsl(Cow::Owned([HIT_WGSL, UPDATE_HITS_WGSL].concat())),
-                });
-                gpu.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some("update rain surface hits"), layout: None, module: &module, entry_point: Some("update"),
-                    compilation_options: Default::default(), cache: None,
-                })
-            }).clone();
-            let eye = [camera.position[0], camera.position[1], camera.position[2], 0.0];
-            let mut update_rows = Vec::from(camera.relative_world());
-            update_rows.extend([eye, self.rows[0], self.rows[1], self.rows[3], self.shelter]);
-            let uniform = gpu.buffer_with_contents("rain hit rows", bytemuck::cast_slice(&update_rows), wgpu::BufferUsages::UNIFORM);
-            let last_depth = previous.create_view(&Default::default());
-            let group = bind(gpu, &pipeline.get_bind_group_layout(0), &[
-                uniform.as_entire_binding(), hits.as_entire_binding(), wgpu::BindingResource::TextureView(&last_depth),
-                wgpu::BindingResource::TextureView(shelter),
-            ]);
-            (pipeline, group)
-        });
-        let (shader, entry, fragment) = if self.ring {
-            (SPLASH_RIPPLES_WGSL, "ring", "ring_pixel")
-        } else {
-            (SPLASH_WGSL, "splash", "splash_pixel")
-        };
-        let pass = state.draws.entry((color.format, depth.format, self.ring)).or_insert_with(|| {
-            let blend = if self.ring { wgpu::BlendState::ALPHA_BLENDING } else {
-                wgpu::BlendState { color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add }, alpha: wgpu::BlendComponent::REPLACE }
-            };
-            pipeline(gpu, &RainPipeline {
-                label: "rain on surfaces",
-                shader: &[HIT_WGSL, SPLASH_ROWS_WGSL, shader].concat(),
-                vertex: entry,
-                buffers: &[],
-                fragment: Some((fragment, &[Some(wgpu::ColorTargetState {
-                    format: color.format, blend: Some(blend), write_mask: wgpu::ColorWrites::COLOR,
-                })])),
-                depth: Some((depth.format, false, crate::rasterizer::DEPTH_COMPARE)),
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-            })
-        }).clone();
-        let capture = (!self.ring).then(|| {
-            let pipeline = state.capture.get_or_insert_with(|| pipeline(gpu, &RainPipeline {
-                label: "rain previous depth",
-                shader: CAPTURE_DEPTH_WGSL,
-                vertex: "fullscreen",
-                buffers: &[],
-                fragment: Some(("depth_pixel", &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::R32Float, blend: None, write_mask: wgpu::ColorWrites::RED,
-                })])),
-                depth: None,
-                topology: wgpu::PrimitiveTopology::TriangleList,
-            })).clone();
-            let size = wgpu::Extent3d { width: depth.size[0], height: depth.size[1], depth_or_array_layers: 1 };
-            let target = state.previous.as_ref().filter(|(texture, _)| texture.size() == size).map_or_else(|| {
-                gpu.device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("rain previous depth"), size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::R32Float, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT, view_formats: &[],
-                })
-            }, |(texture, _)| texture.clone());
-            state.previous = Some((target.clone(), view));
-            state.last = Some((world, app_frame));
-            let depth_view = depth.texture.create_view(&wgpu::TextureViewDescriptor { aspect: wgpu::TextureAspect::DepthOnly, ..Default::default() });
-            let group = bind(gpu, &pipeline.get_bind_group_layout(0), &[wgpu::BindingResource::TextureView(&depth_view)]);
-            (pipeline, target.create_view(&Default::default()), group)
-        });
-
-        if let Some((pipeline, group)) = update {
-            let mut compute = cx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("update rain surface hits"), timestamp_writes: None });
-            compute.set_pipeline(&pipeline);
-            compute.set_bind_group(0, &group, &[]);
-            compute.dispatch_workgroups(SPLASH_COUNT / 64, 1, 1);
-        }
-        let right = view_frame_of(&view).right;
-        let matrix = view.view_projection();
-        let mut rows = Vec::from(matrix);
-        rows.extend(self.rows);
-        rows.push([right[0], right[1], right[2], 0.0]);
-        let uniform = gpu.buffer_with_contents("rain surface rows", bytemuck::cast_slice(&rows), wgpu::BufferUsages::UNIFORM);
-        let sampler = image_sampler(gpu);
-        let layout = pass.get_bind_group_layout(0);
-        let group = bind(gpu, &layout, &[
-            uniform.as_entire_binding(), hits.as_entire_binding(),
-            wgpu::BindingResource::TextureView(&image.view), wgpu::BindingResource::Sampler(&sampler),
-        ]);
-        {
-            let mut draw = cx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("rain on surfaces"), color_attachments: &[Some(color_attachment(&color.view))],
-                depth_stencil_attachment: Some(readonly_depth(&depth.view)), ..Default::default()
-            });
-            draw.set_pipeline(&pass);
-            draw.set_bind_group(0, &group, &[]);
-            draw.draw(0..4, 0..SPLASH_COUNT);
-        }
-        if let Some((pipeline, target, group)) = capture {
-            let mut draw = cx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("rain previous depth"), color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target, depth_slice: None, resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-                })], ..Default::default()
-            });
-            draw.set_pipeline(&pipeline);
-            draw.set_bind_group(0, &group, &[]);
-            draw.draw(0..3, 0..1);
-        }
-        Ok(())
-    }
+/// Draws the state of every drop into `target`.
+fn fill_drops(
+    gpu: &Gpu,
+    encoder: &mut wgpu::CommandEncoder,
+    shader: &HookShader,
+    target: &wgpu::TextureView,
+    values: HookValues<'_>,
+) -> Result<(), String> {
+    let draw = shader.draw(gpu, &drop_state(), values)?;
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("rain drops' state"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: target,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+        })],
+        ..Default::default()
+    });
+    draw.set(&mut pass);
+    pass.draw(0..4, 0..1);
+    Ok(())
 }
 
-const HIT_WGSL: &str = r"
-struct Hit {
-    place: vec3f,
-    age: f32,
-    normal: vec3f,
-    seed: u32,
-}
-";
-
-const UPDATE_HITS_WGSL: &str = r"
-struct History {
-    relative_world: mat4x4f,
-    eye: vec4f,
-    camera: vec4f,
-    splash: vec4f,
-    ring: vec4f,
-    shelter: vec4f,
-}
-@group(0) @binding(0) var<uniform> history: History;
-@group(0) @binding(1) var<storage, read_write> history_hits: array<Hit>;
-@group(0) @binding(2) var previous_depth: texture_2d<f32>;
-@group(0) @binding(3) var blocker_depth: texture_depth_2d;
-
-fn random(seed: u32) -> f32 {
-    var bits = (seed ^ 61u) ^ (seed >> 16u);
-    bits = bits * 9u;
-    bits = (bits ^ (bits >> 4u)) * 0x27d4eb2du;
-    return f32((bits ^ (bits >> 15u)) & 0x00ffffffu) / 16777216.0;
-}
-
-fn point(pixel: vec2i, encoded: f32) -> vec3f {
-    let sample = vec3f(f32(pixel.x) + 0.5, f32(textureDimensions(previous_depth).y) - f32(pixel.y) - 0.5, encoded);
-    let relative = history.relative_world * vec4f(sample, 1.0);
-    return history.eye.xyz + relative.xyz / relative.w;
-}
-
-@compute @workgroup_size(64)
-fn update(@builtin(global_invocation_id) id: vec3u) {
-    var hit = history_hits[id.x];
-    let age = hit.age + history.camera.w * history.splash.z;
-    let life = max(1.0, 1.0 / max(history.ring.z, 0.0001));
-    if length(hit.normal) > 0.0 && age < life {
-        hit.age = age;
-        history_hits[id.x] = hit;
-        return;
-    }
-    if history.camera.w <= 0.0 {
-        return;
-    }
-    hit.seed += 1u;
-    hit.normal = vec3f(0.0);
-    let seed = id.x * 0x9e3779b9u + hit.seed * 2u;
-    let size = textureDimensions(previous_depth);
-    if all(size > vec2u(2u)) {
-        let pixel = vec2i(vec2f(random(seed), random(seed + 1u)) * vec2f(size - 2u));
-        let z = textureLoad(previous_depth, pixel, 0).r;
-        let dx = textureLoad(previous_depth, pixel + vec2i(1, 0), 0).r;
-        let dy = textureLoad(previous_depth, pixel + vec2i(0, 1), 0).r;
-        if min(min(z, dx), dy) > 0.0 {
-            let center = point(pixel, z);
-            let cross_normal = cross(point(pixel + vec2i(0, 1), dy) - center, point(pixel + vec2i(1, 0), dx) - center);
-            let normal = normalize(cross_normal);
-            let uv = (center.xy - history.shelter.xy) * vec2f(1.0, -1.0) / history.shelter.w + 0.5;
-            let blocked = textureLoad(blocker_depth, vec2i(clamp(uv * 512.0, vec2f(0.0), vec2f(511.0))), 0);
-            let roof = history.shelter.z - 180.0 * blocked;
-            if normal.z > 0.15 && center.z >= roof && length(center - history.camera.xyz) < history.shelter.w {
-                hit = Hit(center, random(seed ^ 0xe35u) * 0.5, normal, hit.seed);
+impl FrameHook for RainHook {
+    fn warm(&self, gpu: &Gpu, caps: &GraphCaps) {
+        let shaders = &self.pass.shaders;
+        match self.step {
+            RainStep::Update => {
+                if let Some(simulation) = &shaders.simulation {
+                    simulation.initialize_drops.warm(gpu, &drop_state());
+                    let open = self.pass.frame.rain.disable_collision;
+                    let update = if open { &simulation.update_open_drops } else { &simulation.update_drops };
+                    update.warm(gpu, &drop_state());
+                    simulation.initialize_splashes.warm(gpu);
+                    simulation.update_splashes.warm(gpu);
+                }
+            }
+            RainStep::Rings | RainStep::Drops | RainStep::Splashes => {
+                if let Some(quads) = self.pass.quads(self.step) {
+                    let color = if quads.target == NORMAL_TARGET { NORMAL_FORMAT } else { caps.hdr };
+                    quads.shader.warm(gpu, &quads.state(color, caps.depth));
+                }
             }
         }
     }
-    history_hits[id.x] = hit;
-}
-";
 
-const CAPTURE_DEPTH_WGSL: &str = r"
-@group(0) @binding(0) var current_depth: texture_depth_2d;
-
-@vertex fn fullscreen(@builtin(vertex_index) vertex: u32) -> @builtin(position) vec4f {
-    return vec4f(f32(vertex & 1u) * 4.0 - 1.0, f32(vertex >> 1u) * 4.0 - 1.0, 0.0, 1.0);
+    fn record(&self, cx: &mut HookContext<'_>) -> Result<(), String> {
+        match self.step {
+            RainStep::Update => self.pass.update(cx),
+            RainStep::Rings | RainStep::Drops | RainStep::Splashes => match self.pass.quads(self.step) {
+                Some(quads) => self.pass.over(cx, &quads),
+                None => Ok(()),
+            },
+        }
+    }
 }
-
-@fragment fn depth_pixel(@builtin(position) pixel: vec4f) -> @location(0) f32 {
-    return textureLoad(current_depth, vec2i(pixel.xy), 0);
-}
-";
-
-const SPLASH_ROWS_WGSL: &str = r"
-struct Splash {
-    clip: mat4x4f,
-    camera: vec4f,
-    shape: vec4f,
-    tint: vec4f,
-    ring_shape: vec4f,
-    right: vec4f,
-}
-@group(0) @binding(0) var<uniform> rows: Splash;
-@group(0) @binding(1) var<storage, read> hits: array<Hit>;
-@group(0) @binding(3) var linear_sampler: sampler;
-
-struct Sprite {
-    @builtin(position) position: vec4f,
-    @location(0) uv: vec2f,
-    @location(1) alpha: f32,
-}
-fn corner(vertex: u32) -> vec2f {
-    return vec2f(f32(vertex & 1u), f32(vertex >> 1u));
-}
-";
-
-const SPLASH_WGSL: &str = r"
-@group(0) @binding(2) var image: texture_2d<f32>;
-
-@vertex fn splash(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> Sprite {
-    let hit = hits[instance];
-    let uv = corner(vertex);
-    let point = hit.place + (uv.x - 0.5) * rows.shape.x * rows.right.xyz + uv.y * rows.shape.y * hit.normal;
-    let fade = clamp(length(point - rows.camera.xyz) / max(rows.shape.w, 0.0001) - 1.0, 0.0, 1.0);
-    let alpha = select(0.0, (1.0 - hit.age) * fade * rows.tint.w, length(hit.normal) > 0.0 && hit.age < 1.0);
-    return Sprite(rows.clip * vec4f(point, 1.0), vec2f(uv.x, 1.0 - uv.y), alpha);
-}
-@fragment fn splash_pixel(sprite: Sprite) -> @location(0) vec4f {
-    let sample = textureSample(image, linear_sampler, sprite.uv);
-    return vec4f(rows.tint.rgb * sample.rgb * sample.a * sprite.alpha, 0.0);
-}
-";
-
-const SPLASH_RIPPLES_WGSL: &str = r"
-@group(0) @binding(2) var image: texture_2d_array<f32>;
-
-struct Ripple {
-    @builtin(position) position: vec4f,
-    @location(0) uv: vec2f,
-    @location(1) alpha: f32,
-    @location(2) phase: f32,
-}
-
-@vertex fn ring(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> Ripple {
-    let hit = hits[instance];
-    let uv = corner(vertex);
-    let right = normalize(cross(vec3f(0.0, 1.0, 0.0), hit.normal));
-    let forward = cross(hit.normal, right);
-    let phase = hit.age * rows.ring_shape.z;
-    let radius = rows.ring_shape.x + rows.ring_shape.y * min(phase, 1.0);
-    let point = hit.place + (uv.x - 0.5) * radius * right + (uv.y - 0.5) * radius * forward + hit.normal * 0.002;
-    let alpha = select(0.0, (1.0 - phase) * rows.ring_shape.w, length(hit.normal) > 0.0 && phase < 1.0);
-    return Ripple(select(vec4f(2.0, 2.0, 2.0, 1.0), rows.clip * vec4f(point, 1.0), alpha > 0.0), uv, alpha, phase);
-}
-@fragment fn ring_pixel(ripple: Ripple) -> @location(0) vec4f {
-    let offset = ripple.uv * 2.0 - 1.0;
-    let radius = length(offset);
-    // render_splash_ripples samples slice zero, with radius and age as UV.
-    let sample = textureSample(image, linear_sampler, vec2f(radius, ripple.phase), 0);
-    let slope = sample.g - 127.0 / 255.0;
-    return vec4f(vec2f(0.5) + offset * slope, 1.0, ripple.alpha * sample.a);
-}
-";
 
 impl RainParameters {
     /// The rain definitions at this camera share one drop box. Missing palette entries
@@ -1488,21 +1438,110 @@ impl RainParameters {
 
 #[cfg(test)]
 mod tests {
+    use blam_shade::interface::{BlockLifetime, texture_binding_name};
+    use blam_shade::shader_library::{PassRequest, ShaderLibrary, ShaderLibraryConfig};
+    use blam_sim::render::render_view::{mat_vec, reversed_projection};
+    use blam_sim::render_methods::shader_files::TagShaderFiles;
+    use blam_sim::tag_files::test_kits;
+
     use super::*;
 
+    /// What the kit's shaders bind is what the passes give them.
     #[test]
-    fn splash_ripples_use_an_array_view_instead_of_the_splash_sprite_view() {
-        for (shader, arrayed) in [(SPLASH_WGSL, false), (SPLASH_RIPPLES_WGSL, true)] {
-            let text = [HIT_WGSL, SPLASH_ROWS_WGSL, shader].concat();
-            let module = naga::front::wgsl::parse_str(&text).unwrap_or_else(|error| panic!("{}", error.emit_to_string(&text)));
-            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
-                .validate(&module).unwrap();
-            let (_, image) = module.global_variables.iter().find(|(_, var)| {
-                var.binding.as_ref().is_some_and(|binding| binding.group == 0 && binding.binding == 2)
-            }).unwrap();
-            assert!(matches!(&module.types[image.ty].inner,
-                naga::TypeInner::Image { dim: naga::ImageDimension::D2, arrayed: actual, .. } if *actual == arrayed));
+    fn the_kits_rain_shaders_take_the_values_of_the_passes() {
+        let Some(kit) = test_kits::kit(GameId::HaloReach) else { return };
+        let tags = kit.tags();
+        let session = ShaderLibrary::new(ShaderLibraryConfig::default()).session(TagShaderFiles::new(&tags));
+        let constants = RainConstants::new(&RainFrame::default(), &View::default());
+        let given = constants.values().map(|(name, _)| name);
+        let shaders: [(EngineShaderId, &[&str]); 6] = [
+            (REACH_INITIALIZE_RAIN_PARTICLES, &["drop_texture"]),
+            (REACH_UPDATE_RAIN_PARTICLES, &["depth_buffer", "drop_texture", "screen_normal_texture", "shadow_texture"]),
+            (REACH_UPDATE_RAIN_PARTICLES_ALBEDO, &["drop_texture"]),
+            (REACH_RENDER_RAIN_PARTICLES, &["drop_texture", "raindrop_texture"]),
+            (REACH_RENDER_SPLASH_PARTICLES, &["splash_texture"]),
+            (REACH_RENDER_SPLASH_RIPPLES, &["depth_texture", "splash_texture"]),
+        ];
+        for (shader, textures) in shaders {
+            let file = shader.row().file;
+            let pass = session.pass(&PassRequest::Engine { shader, case: 0 }).unwrap_or_else(|fault| panic!("{file}: {fault:?}"));
+            for (_, member) in pass.interface.members().filter(|(lifetime, _)| *lifetime != BlockLifetime::View) {
+                assert!(given.contains(&member.name.as_str()), "{file}: nothing gives {}", member.name);
+            }
+            let mut bound: Vec<&str> = pass.interface.textures.iter().map(|texture| texture_binding_name(&texture.name).1).collect();
+            bound.sort_unstable();
+            assert_eq!(bound, textures, "{file}");
+            assert_eq!(pass.interface.written.len(), usize::from(shader == REACH_UPDATE_RAIN_PARTICLES), "{file}: the splashes");
         }
+        for shader in [REACH_INITIALIZE_SPLASH_PARTICLES, REACH_UPDATE_SPLASH_PARTICLES] {
+            let program = session.compute(&shader).unwrap_or_else(|fault| panic!("{}: {fault:?}", shader.file));
+            assert_eq!(program.interface.written.len(), 1, "{}", shader.file);
+            assert_eq!(program.interface.buffers[0].name, SPLASHES);
+            for (_, member) in program.interface.members() {
+                assert!(given.contains(&member.name.as_str()), "{}: nothing gives {}", shader.file, member.name);
+            }
+        }
+    }
+
+    /// `mul(v, transpose(m))` as the shaders read `m`.
+    fn through(m: &[f32; 16], v: [f32; 4]) -> [f32; 4] {
+        std::array::from_fn(|row| (0..4).map(|column| m[4 * row + column] * v[column]).sum())
+    }
+
+    fn near(a: f32, b: f32, within: f32) {
+        assert!((a - b).abs() < within, "{a} is not {b}");
+    }
+
+    /// A place in the picture leads back to the point drawn there, and the
+    /// targets' first row is the bottom one.
+    #[test]
+    fn a_point_is_found_again_by_its_place_in_the_picture() {
+        let position = [3.0, -2.0, 1.5];
+        let forward = [1.0, 0.0, 0.0];
+        let view = View {
+            position,
+            forward,
+            view: look_along(position, forward, [0.0, 0.0, 1.0]),
+            projection: reversed_projection(1.0, 1.6, 0.1, Some(500.0)),
+            size: [800, 500],
+            ..View::default()
+        };
+        let constants = RainConstants::new(&RainFrame::default(), &view);
+        let point = [13.0, -1.0, 3.5];
+        let [x, y, z, w] = through(&constants.clip, [point[0], point[1], point[2], 1.0]);
+        let [u, v] = [0.5 * x / w + 0.5, -0.5 * y / w + 0.5];
+        assert!(v > 0.5, "above the middle is past the middle row");
+        let back = through(&constants.to_world, [u, v, z / w, 1.0]);
+        for axis in 0..3 {
+            near(back[axis] / back[3], point[axis], 0.01);
+        }
+        let distance = (constants.depth[0] + (1.0 - z / w) * constants.depth[1]).recip();
+        near(distance, 10.0, 0.01);
+    }
+
+    /// The shelter map is drawn where the drops look it up.
+    #[test]
+    fn the_shelter_map_and_its_look_up_agree() {
+        let view = View { position: [10.0, 20.0, 5.0], ..View::default() };
+        let rain = RainParameters { occlusion_size: 40.0, ..RainParameters::default() };
+        let frame = RainFrame { rain, shelter_top: 165.0, ..RainFrame::default() };
+        let constants = RainConstants::new(&frame, &view);
+        let [px, py, pz] = [15.0, 32.0, 50.0];
+        let [x, y, depth, w] = mat_vec(&shelter_view(&frame, view.position).view_projection(), [px, py, pz, 1.0]);
+        assert_eq!(w, 1.0);
+        // The first row of a target is the lowest one.
+        let drawn = [0.5 + 0.5 * x, 0.5 + 0.5 * y];
+        let [sx, sy, ox, oy] = constants.shadow_proj;
+        near(drawn[0], px * sx + ox, 1.0e-5);
+        near(drawn[1], py * sy + oy, 1.0e-5);
+        near(depth * constants.shadow_depth[0] + constants.shadow_depth[1], pz, 1.0e-3);
+    }
+
+    #[test]
+    fn a_throttled_level_has_no_drops() {
+        let rain = RainParameters { amount: 1.0, density: 1.0, size: 1.0, ..RainParameters::default() };
+        assert!(drops_fall(&rain, &ThrottleFlags::default()));
+        assert!(!drops_fall(&rain, &ThrottleFlags { disable_rain: true, ..ThrottleFlags::default() }));
     }
 
     #[test]
@@ -1522,15 +1561,32 @@ mod tests {
         let view = View::default();
         let mut motion = RainMotion::default();
         let velocity = [2.0, 0.0, -10.0];
-        let (_, first, _) = motion.advance(&view, 4.0, 20.0, velocity);
-        let (_, next, _) = motion.advance(&view, 4.1, 20.0, velocity);
+        let (_, first, _) = motion.advance(&view, 4.0, 20.0, velocity, 0.0);
+        let (_, next, _) = motion.advance(&view, 4.1, 20.0, velocity, 0.0);
         for axis in 0..3 {
             let expected = wrap(first[axis] + velocity[axis] * 0.1 / 20.0);
             assert!((next[axis] - expected).abs() < 1.0e-6);
         }
-        let (_, held, delta) = motion.advance(&view, 4.1, 20.0, velocity);
+        let (_, held, delta) = motion.advance(&view, 4.1, 20.0, velocity, 0.0);
         assert_eq!(held, next);
         assert_eq!(delta, 0.0);
-        assert!((motion.stretch_dt - 0.1).abs() < 1.0e-6);
+        for axis in 0..3 {
+            assert!((motion.streak[axis] - velocity[axis] * 0.1).abs() < 1.0e-5, "the streaks stay");
+        }
+    }
+
+    /// Past the tag's most the rain keeps up with a camera that falls.
+    #[test]
+    fn a_falling_camera_takes_the_rain_along() {
+        let at = |height: f32| View { position: [0.0, 0.0, height], ..View::default() };
+        let fall = |most: f32| {
+            let mut motion = RainMotion::default();
+            motion.advance(&at(100.0), 1.0, 20.0, [0.0; 3], most);
+            motion.advance(&at(95.0), 1.1, 20.0, [0.0; 3], most);
+            motion.streak[2]
+        };
+        near(fall(0.0), -5.0, 1.0e-5);
+        near(fall(0.5), -5.0 + 0.5 * 10.0_f32.atan(), 1.0e-5);
+        near(fall(1000.0), 0.0, 1.0e-3);
     }
 }

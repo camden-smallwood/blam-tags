@@ -15,7 +15,8 @@
 //!
 //! - **Names and folders:** a resource's are joined to the equal ones and the
 //!   others appended; a child scenario's are all appended.
-//! - **Structure BSPs** of a resource go through its `structure references`.
+//! - **Structure BSPs** of a resource go through its `structure references`; a
+//!   child's own are appended, and one without any counts the scenario's.
 //! - **A name that is taken:** the second placement with it is not created
 //!   (Halo 3 0x1409506E0); [`ObjectName::placement`] is the first.
 //! - **Decorator sets** come from the primary; a layer of one BSP can only add
@@ -49,6 +50,7 @@ use blam_tags_definitions::runtime::TagReference;
 
 use crate::ai::ai_flocks::FlockInstance;
 use crate::decorators::decorators_halo2::Halo2Decorators;
+use crate::devices::devices::MachineLock;
 use crate::game::game_rules::GameRules;
 use crate::geometry::derived_geometry::structure_bsp_geometry;
 use crate::models::models::{LoadedObject, LoadedRenderModel, RenderModelBatch};
@@ -110,8 +112,9 @@ pub struct ScenarioLayer {
     /// the identity.
     pub names: Arc<[Option<u16>]>,
     pub folders: Arc<[Option<u16>]>,
-    /// `None`: the layer has no `structure references` of its own, its BSP
-    /// numbers are the scenario's (Reach writes that block empty).
+    /// `None`: the layer lists no BSPs of its own, neither a resource's
+    /// `structure references` (Reach writes that block empty) nor a child's
+    /// `structure bsps`: its BSP numbers are the scenario's.
     pub bsps: Option<Arc<[Option<BspIndex>]>>,
     pub(crate) prints: Arc<BlockPrints>,
 }
@@ -741,6 +744,8 @@ pub struct DeviceData {
     pub not_usable_from_any_side: bool,
     /// Halo 3 on.
     pub closes_without_power: bool,
+    /// Of a machine's own flags.
+    pub machine_lock: MachineLock,
 }
 
 /// A placement's multiplayer properties.
@@ -1336,6 +1341,7 @@ placement_fields! {
     PowerGroupSinglePlayer: "device data/power group (Single Player)",
     PositionGroupSinglePlayer: "device data/position group (Single Player)",
     DeviceFlags: "device data/flags",
+    MachineFlags: "machine data/flags",
     LightmapPolicy: "scenery data/Lightmapping policy",
     ValidGames: "scenery data/valid multiplayer games",
     Multiplayer: "multiplayer data",
@@ -1574,6 +1580,7 @@ struct RowReader<'a> {
     dead: Bits<1>,
     unit_flags: Bits<3>,
     device_flags: Bits<6>,
+    machine_flags: Bits<5>,
     active_colors: Bits<4>,
     engines: Bits<14>,
     valid_games: Bits<11>,
@@ -1621,6 +1628,13 @@ impl<'a> RowReader<'a> {
                 "position reversed",
                 "not usable from any side",
                 "closes without power",
+            ]),
+            machine_flags: Bits::new([
+                "never appears locked",
+                "does not operate automatically",
+                "one-sided",
+                "one-sided for player",
+                "ignores player",
             ]),
             active_colors: Bits::new(["primary", "secondary", "tertiary", "quaternary"]),
             engines: Bits::new(engine_names(&ENGINES)),
@@ -1811,7 +1825,23 @@ impl<'a> RowReader<'a> {
         let (power_group, position_group) = (merged(power), merged(position));
         let [initially_open, initially_off, can_change_only_once, position_reversed, not_usable_from_any_side, closes_without_power] =
             self.device_flags.read(row.first(&[Place::DeviceFlags, Place::OwnFlags]));
-        Some(DeviceData { power_group, position_group, initially_open, initially_off, can_change_only_once, position_reversed, not_usable_from_any_side, closes_without_power })
+        let [never_locked, own_locks @ ..] = self.machine_flags.read(row.field(Place::MachineFlags));
+        let machine_lock = match own_locks.contains(&true) {
+            _ if never_locked => MachineLock::Never,
+            true => MachineLock::Always,
+            false => MachineLock::ByPower,
+        };
+        Some(DeviceData {
+            power_group,
+            position_group,
+            initially_open,
+            initially_off,
+            can_change_only_once,
+            position_reversed,
+            not_usable_from_any_side,
+            closes_without_power,
+            machine_lock,
+        })
     }
 
     fn multiplayer(&mut self, row: Row<'_, '_>) -> Option<MultiplayerData> {
@@ -1931,6 +1961,7 @@ impl SharedLists {
     fn read(layers: &ScenarioLayers, bsps: &[ScenarioBsp]) -> Self {
         let mut out = Self { names: Vec::new(), folders: Vec::new(), device_groups: Vec::new(), maps: Vec::new() };
         let (mut known_names, mut known_folders) = (HashMap::new(), HashMap::new());
+        let mut bsps_before = 0;
         for layer in layers.all() {
             let names = object_names(layer, layers.game());
             let own_names = join(&mut known_names, layer, names_block(layer), out.names.len(), names.iter().cloned());
@@ -1953,7 +1984,9 @@ impl SharedLists {
                     can_change_only_once: group.has_flag("flags", "can change only once"),
                 }));
             }
-            out.maps.push(LayerMaps { names: own_names.into(), folders: own_folders.into(), bsps: bsp_map(layer, layers.game(), bsps), device_groups });
+            let own_bsps = bsp_map(layer, layers.game(), bsps, bsps_before);
+            bsps_before += bsps_of(layer, bsps_before).len();
+            out.maps.push(LayerMaps { names: own_names.into(), folders: own_folders.into(), bsps: own_bsps, device_groups });
         }
         out
     }
@@ -2014,10 +2047,25 @@ fn names_block(layer: &OpenLayer) -> &'static str {
     if layer.tag.root().field(own).is_some() { own } else { scenario }
 }
 
-/// A resource counts the BSPs by its `structure references`.
-fn bsp_map(layer: &OpenLayer, game: GameId, bsps: &[ScenarioBsp]) -> Option<Arc<[Option<BspIndex>]>> {
-    if spelled(layer.kind, true, false) {
-        return None;
+/// The `structure bsps` a scenario or a child brings, behind the `taken` ones
+/// before it.
+fn bsps_of(layer: &OpenLayer, taken: usize) -> Vec<TagStruct<'_>> {
+    if spelled(layer.kind, true, false) { elements(layer, BSP_BLOCK, taken) } else { Vec::new() }
+}
+
+/// A resource counts the BSPs by its `structure references`. A child's own
+/// `structure bsps` are appended behind the `taken` ones, a BSP listed twice
+/// too, and its numbers go with them; one that lists none keeps its numbers,
+/// for the merge has no row to map them by (Halo 4 Sapien 0x1408E2740,
+/// 0x1408E3760).
+fn bsp_map(layer: &OpenLayer, game: GameId, bsps: &[ScenarioBsp], taken: usize) -> Option<Arc<[Option<BspIndex>]>> {
+    match layer.kind {
+        LayerKind::Scenario => return None,
+        LayerKind::Child => {
+            let own = bsps_of(layer, taken).len();
+            return (own > 0).then(|| (taken..taken + own).map(|merged| BspIndex::try_from(merged).ok()).collect());
+        }
+        LayerKind::Resource | LayerKind::BspLayer(_) => {}
     }
     let references = layer.tag.root().field(BlockNames::RESOURCE.structure_bsps?)?.as_block()?;
     // Reach MCC 0x14010AE80 (360 0x832E8B78) skips the type-4 fixup only in
@@ -2077,7 +2125,9 @@ fn left_out(layers: &ScenarioLayers) -> Vec<String> {
 // ---------------------------------------------------------------------------
 // The other lists
 
-fn read_bsps(root: TagStruct<'_>, game: GameId) -> Vec<ScenarioBsp> {
+/// The BSPs of the scenario, then those its children bring.
+fn read_bsps(layers: &ScenarioLayers) -> Vec<ScenarioBsp> {
+    let game = layers.game();
     let read = |row: TagStruct<'_>| {
         let own = |name: &str| reference(row, name);
         let flags = row.field("flags");
@@ -2116,7 +2166,20 @@ fn read_bsps(root: TagStruct<'_>, game: GameId) -> Vec<ScenarioBsp> {
             structure_metadata: own("structure metadata"),
         }
     };
-    root.elements(BSP_BLOCK).into_iter().map(read).collect()
+    let (mut bsps, mut skies) = (Vec::new(), 0_usize);
+    for layer in layers.all() {
+        let taken = bsps.len();
+        bsps.extend(bsps_of(layer, taken).into_iter().map(read).map(|bsp| ScenarioBsp {
+            // What a row says of BSPs and skies counts those of its own tag.
+            cloned: BspMask(bsp.cloned.0.checked_shl(taken as u32).unwrap_or(0)),
+            default_sky: bsp.default_sky.and_then(|sky| sky.checked_add(u16::try_from(skies).ok()?)),
+            ..bsp
+        }));
+        if spelled(layer.kind, true, false) {
+            skies += elements(layer, "skies", skies).len();
+        }
+    }
+    bsps
 }
 
 const BSP_BLOCK: &str = "structure bsps";
@@ -2196,7 +2259,13 @@ fn read_palette(layer: &OpenLayer, block: &str, name: &str) -> Vec<Option<TagRef
 fn read_sky_list(layers: &ScenarioLayers, maps: &[LayerMaps]) -> Vec<ScenarioSky> {
     let mut skies = Vec::new();
     for (layer, maps) in layers.all().iter().zip(maps).filter(|(layer, _)| layer.categories.contains(&Category::Skies)) {
+        let before = skies.len();
         read_skies(layer.tag.root(), layers.game(), &mut skies, &|own| maps.name(own));
+        if layer.kind == LayerKind::Child {
+            for sky in &mut skies[before..] {
+                sky.active_on_bsps = maps.mask(Some(i128::from(sky.active_on_bsps.0)));
+            }
+        }
     }
     skies
 }
@@ -2520,7 +2589,7 @@ impl ScenarioModel {
             prints.push(Arc::new(BlockPrints::read(tags.raw(layer.tag.key())?.root(), None)));
         }
 
-        let bsps = read_bsps(root, game);
+        let bsps = read_bsps(&layers);
         let lists = SharedLists::read(&layers, &bsps);
         let mut notes = left_out(&layers);
         let (placements, palettes) = read_placements(&layers, &lists.maps, &bsps, &mut notes);
@@ -2870,7 +2939,7 @@ impl ScenarioModel {
         let mut parts = ScenarioParts::NONE;
         let root = layers.scenario().tag.root();
         if edits.any(&[BSP_BLOCK]) {
-            let bsps = read_bsps(root, self.game);
+            let bsps = read_bsps(&layers);
             if bsps.len() != self.bsps.len() || bsps.iter().zip(self.bsps.iter()).any(|(new, old)| {
                 new.references().into_iter().zip(old.references()).any(|(new, old)| !same_reference(new.as_ref(), old.as_ref()))
             }) {
@@ -3946,8 +4015,8 @@ mod tests {
             ("an exposure with its flag clear", GEN3, |t| add_row(t, "camera fx palette"), |t| {
                 set_value(t, "camera fx palette[0]/forced exposure", TagFieldData::Real(3.0));
             }),
-            ("a bloom override ODST never reads", &[GameId::Halo3Odst], |t| add_row(t, "camera fx palette"), |t| {
-                set_flag(t, "camera fx palette[0]/flags", "override inherent bloom", true);
+            ("a bloom override no game reads", GEN3, |t| add_row(t, "camera fx palette"), |t| {
+                set_flag(t, "camera fx palette[0]/flags", "override bloom intensity", true);
             }),
             ("a mountain no zone set picks", HALO3, |t| {
                 add_row(t, "zone sets");

@@ -3,7 +3,7 @@
 
 use crate::effects::classic_effects::{ActiveClusters, CeSprite, Screen, StreamKey, Streams};
 use crate::effects::effect_rules::EffectRules;
-use crate::effects::effect_world::{DecalRequest, PartKey, WorldStep};
+use crate::effects::effect_world::{DecalRequest, PartKey, PartLocation, WorldStep};
 use crate::effects::effects::definition::{EffectDefinition, EffectEvent, EffectPart, EffectPartKind, PartFacing, PartRun, PartScales};
 use crate::effects::effects::placement::{PlaceAt, vector_axes};
 use crate::effects::effects::rolls::RolledPass;
@@ -39,8 +39,9 @@ pub const MOST_PARTICLES: usize = 1024;
 pub const MOST_UNDRAWN_FRAMES: u32 = 15;
 
 /// The most effects that particles made and that run at once. The game's array
-/// of 256 is shared with every other effect.
-const MOST_MADE: usize = 128;
+/// holds 256 effects of every kind; this only stops effects that make each other
+/// without end.
+const MOST_MADE: usize = 1024;
 
 /// Idle allocation slots retained for the per-event particle counts.
 const MOST_SPARE_COUNTS: usize = 32;
@@ -175,6 +176,13 @@ struct EffectRun {
     /// By location.
     places: Vec<Vec<Standing>>,
     shown: bool,
+    /// Where `effect_update` (0x4D4D30) looks for an active cluster: at the
+    /// root of the object it stands on, else where it was made.
+    location: PartLocation,
+    /// An object's attachment made it (0x4D2D20 alone sets flag 2). Out of the
+    /// active clusters it pauses, and every other effect is deleted.
+    attached: bool,
+    deleted: bool,
     /// Attached effects ask `scenario_location_underwater` at their object;
     /// a free effect asks at each location (0x8719D0).
     creation_origin: Option<[f32; 3]>,
@@ -261,6 +269,9 @@ impl EffectRun {
             ended: effect.ended,
             places: vec![Vec::new(); effect.definition.locations.len()],
             shown: true,
+            location: PartLocation::Unknown,
+            attached: cx.started.is_attached(effect.id),
+            deleted: false,
             creation_origin: None,
             scales: [1.0; 2],
             color: [1.0; 3],
@@ -272,6 +283,10 @@ impl EffectRun {
             entered: Vec::new(),
         };
         run.refresh(effect, cx);
+        if let EffectHost::World { cluster, .. } = &effect.host {
+            let place = run.places.iter().flatten().next().map(|standing| place_of(&standing.frame));
+            run.location = PartLocation::found(cluster.or_else(|| cx.around.cluster(place?)));
+        }
         run
     }
 
@@ -295,6 +310,14 @@ impl EffectRun {
             EffectHost::Object(at) => Some(place_of(&cx.states.row(at.object).transform)),
             EffectHost::World { .. } | EffectHost::Flight { .. } => None,
         };
+        match &effect.host {
+            EffectHost::Object(at) => self.location = cx.states.effect_location(at.object),
+            EffectHost::Flight { .. } => {
+                let place = self.places.iter().flatten().next().map(|standing| place_of(&standing.frame));
+                self.location = place.map_or(PartLocation::Unknown, |place| PartLocation::found(cx.around.cluster(place)));
+            }
+            EffectHost::World { .. } => {}
+        }
         let ([primary, secondary], color) = cx.started.inputs_of(effect, cx.states);
         // The value as it is, off or on (`object_get_function_value`).
         self.scales = [primary.value, secondary.value];
@@ -312,7 +335,17 @@ impl EffectRun {
     fn tick(&mut self, tick: &mut Tick<'_, '_>) {
         let until = self.ended.map_or(tick.now, |ended| ended.min(tick.now)) - self.began;
         let before = tick.now - TICK - self.began;
-        if until < 0.0 {
+        if until < 0.0 || self.deleted {
+            return;
+        }
+        // Its time and its events go on while it pauses (0x4D4D30), and it
+        // makes nothing: `effect_generate_parts` and `_particles` are left out.
+        // What its event owes by then comes at once when it wakes, because only
+        // the latter writes how far the event was.
+        let awake = tick.active_clusters.admits_location(self.location);
+        if !awake && !self.attached {
+            self.deleted = true;
+            self.recycle_counts(self.entered.len(), tick);
             return;
         }
         let seen = std::mem::replace(&mut self.seen, Seen::Before);
@@ -336,7 +369,7 @@ impl EffectRun {
             let missed_start = (seen == Seen::Late || tick.resumed) && pass.begins() < before;
             let mut entered = match entered {
                 Some(entered) => Entered { counts: std::mem::take(&mut entered.counts), ..*entered },
-                None => self.enter(event, &pass, !missed_start && self.shown, tick),
+                None => self.enter(event, &pass, !missed_start && self.shown && awake, tick),
             };
             // What it would have let go in time that nothing ran in is not made
             // up for.
@@ -344,10 +377,12 @@ impl EffectRun {
                 entered.share = share(before);
             }
             let reached = share(pass.cut.map_or(until, |cut| cut.min(until)));
-            if self.shown {
-                self.let_go(event, &entered, reached, tick);
+            if awake {
+                if self.shown {
+                    self.let_go(event, &entered, reached, tick);
+                }
+                entered.share = reached;
             }
-            entered.share = reached;
             self.entered.push(entered);
         }
         self.recycle_counts(known, tick);
@@ -415,9 +450,8 @@ impl EffectRun {
                     color: [1.0, red, green, blue],
                     scale: times(1.0, by, PartScales::TYPE_SPECIFIC, self.scales),
                 };
-                if tick.active_clusters.admits_point(tick.cx.around, point) {
-                    tick.systems.start(system, start, tick.cx, tick.now, tick.random, tick.active_clusters);
-                }
+                // Not where its own point is active or not (0x4D6A90).
+                tick.systems.start(system, start, tick.cx, tick.now, tick.random, tick.active_clusters);
             }
             if let Some(decal) = decal {
                 // Not with the effect's own velocity.
@@ -431,6 +465,8 @@ impl EffectRun {
                     bsp: tick.cx.around.cluster(point).map(|cluster| cluster.bsp),
                     time: tick.now,
                     owner: self.stream.object,
+                    priority: part.priority,
+                    object_ahead: None,
                 });
             }
         }
@@ -579,7 +615,7 @@ impl EffectRun {
 
     /// Whether it still lets something go.
     fn goes_on(&self, now: f64) -> bool {
-        self.shown && self.ended.is_none() && !self.times.is_over(now - self.began)
+        self.shown && !self.deleted && self.ended.is_none() && !self.times.is_over(now - self.began)
     }
 }
 
@@ -695,7 +731,7 @@ impl EffectParticles {
                 active_clusters,
             });
         }
-        runs.retain(|run| run.source != Source::Particle || !run.times.is_over(now - run.began));
+        runs.retain(|run| run.source != Source::Particle || !(run.deleted || run.times.is_over(now - run.began)));
         let mut making = Making { cx, now, runs, made, number };
         pool.0.retain_mut(|particle| {
             if particle.undrawn > MOST_UNDRAWN_FRAMES {
@@ -715,8 +751,9 @@ impl EffectParticles {
     }
 
     /// After the ticks of a frame that stands `share` of the way into the next
-    /// one: counts the frames in which no eye saw a particle.
-    pub fn show(&mut self, cx: &WorldStep<'_>, share: f32, active_clusters: &ActiveClusters) {
+    /// one: counts the frames in which no eye saw a particle. `drawn`: the
+    /// clusters the views draw (0x673AF0), not those that are active.
+    pub fn show(&mut self, cx: &WorldStep<'_>, share: f32, drawn: &ActiveClusters) {
         self.share = share;
         if self.counted.replace(cx.moment.time) == Some(cx.moment.time) {
             return;
@@ -724,7 +761,7 @@ impl EffectParticles {
         self.eyes.clear();
         self.eyes.extend(cx.moment.eyes.iter().map(Screen::of));
         for particle in &mut self.pool.0 {
-            let seen = active_clusters.admits(particle.cluster) && (self.eyes.is_empty() || self.eyes.iter().any(|eye| is_seen(particle, eye)));
+            let seen = drawn.admits(particle.cluster) && (self.eyes.is_empty() || self.eyes.iter().any(|eye| is_seen(particle, eye)));
             particle.undrawn = if seen { 0 } else { particle.undrawn.saturating_add(1) };
         }
     }
@@ -793,6 +830,9 @@ impl Making<'_, '_> {
             ended: None,
             places: places.collect(),
             shown: true,
+            location: PartLocation::found(cluster),
+            attached: false,
+            deleted: false,
             creation_origin: None,
             scales: [scale, 0.0],
             color: [1.0; 3],
@@ -803,5 +843,172 @@ impl Making<'_, '_> {
         };
         run.look_from(self.cx);
         self.runs.push(run);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::animations::clip_poses::ObjectClips;
+    use crate::effects::effects::definition::{EffectFlags, PartConditions};
+    use crate::effects::effects::started::StartedEffects;
+    use crate::effects::effects_halo1::events::Distribution;
+    use crate::effects::effects_halo1::tests::definition;
+    use crate::effects::particles::collision_heap::ParticleHeap;
+    use crate::effects::surroundings::{GridSurroundings, SurfaceHit, SurfaceTest, WindUse};
+    use crate::game::world_clock::WorldClock;
+    use crate::objects::light_locations::{LightListing, LightSearch};
+    use crate::objects::object_placement::LevelObjects;
+    use crate::objects::object_states::{ObjectMoment, ObjectStates};
+    use crate::render::rasterizer_performance_throttles::LevelThrottles;
+    use crate::tag_files::test_kits::documents;
+    use blam_tags::math::color_math::RgbInterpolation;
+    use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
+
+    const HERE: ClusterReference = ClusterReference { bsp: 0, cluster: 0 };
+
+    /// Open air, all of it in one cluster.
+    #[derive(Debug)]
+    struct OneCluster(GridSurroundings);
+
+    impl Surroundings for OneCluster {
+        fn first_hit(&self, from: [f32; 3], step: [f32; 3], test: &SurfaceTest) -> Option<SurfaceHit> {
+            self.0.first_hit(from, step, test)
+        }
+
+        fn medium(&self, at: [f32; 3]) -> Medium {
+            self.0.medium(at)
+        }
+
+        fn current(&self, at: [f32; 3]) -> [f32; 3] {
+            self.0.current(at)
+        }
+
+        fn wind(&self, at: [f32; 3], time: f64, use_: WindUse) -> [f32; 3] {
+            self.0.wind(at, time, use_)
+        }
+
+        fn cluster(&self, _: [f32; 3]) -> Option<ClusterReference> {
+            Some(HERE)
+        }
+
+        fn light(&self, at: [f32; 3]) -> SurroundingLight {
+            self.0.light(at)
+        }
+
+        fn sheltered(&self, at: [f32; 3], top: f32) -> bool {
+            self.0.sheltered(at, top)
+        }
+
+        fn light_listing(&self, search: &LightSearch) -> Option<LightListing> {
+            self.0.light_listing(search)
+        }
+    }
+
+    /// An event of a second that lets 30 particles go, evenly.
+    fn effect() -> Arc<EffectDefinition> {
+        let part = CeParticlePart {
+            index: 0,
+            location: 0,
+            conditions: PartConditions::default(),
+            direction: [1.0, 0.0, 0.0],
+            offset: [0.0; 3],
+            particle: definition(),
+            stay_attached: false,
+            random_initial_angle: false,
+            tint_from_object: false,
+            tint_interpolation: RgbInterpolation::default(),
+            distribution: Distribution::Constant,
+            count: [30.0; 2],
+            distribution_radius: [0.0; 2],
+            velocity: [0.0; 2],
+            cone: 0.0,
+            angular_velocity: [0.0; 2],
+            radius: [1.0; 2],
+            tint: [[1.0; 4]; 2],
+            scales_a: PartScales(0),
+            scales_b: PartScales(0),
+        };
+        Arc::new(EffectDefinition {
+            tag: TagReference { group: None, path: String::new() },
+            game: GameId::HaloCe,
+            flags: EffectFlags::default(),
+            death_delay: [0.0; 2],
+            loop_start: None,
+            always_visible_distance: 0.0,
+            size_scale: 1.0,
+            locations: Vec::new(),
+            events: vec![EffectEvent { delay: [0.0; 2], duration: [1.0; 2], skip_fraction: 0.0, parts: Vec::new(), ce_particles: vec![part] }],
+        })
+    }
+
+    /// `effect_update` (0x4D4D30) asks for the cluster of the whole effect. Out
+    /// of the active ones an attached effect pauses while its event goes on,
+    /// and lets what it owes go at once when it wakes; any other is deleted and
+    /// does not come back.
+    #[test]
+    fn an_effect_out_of_the_active_clusters_pauses_or_is_deleted() {
+        let kit = documents(GameId::HaloCe, Vec::new());
+        let objects = LevelObjects { game: GameId::HaloCe, ..LevelObjects::default() };
+        let states = ObjectStates::new(Arc::new(objects), &ObjectClips::new(&kit.tags()));
+        let (started, around) = (StartedEffects::default(), OneCluster(GridSurroundings { floor: -1.0e6 }));
+        let (throttles, heap) = (LevelThrottles::default(), ParticleHeap::default());
+        let moment = ObjectMoment { time: 0.0, dt: 0.0, step: WorldClock::new(30.0).advance_ticks(0), eyes: &[] };
+        let cx = WorldStep { states: &states, started: &started, around: &around, moment, throttles: &throttles, heap: &heap };
+        let definition = effect();
+        // Asleep up to tick `wakes`: what there is after each of 20 ticks, and
+        // whether it still goes on.
+        let run = |attached: bool, wakes: usize| {
+            let mut run = EffectRun {
+                source: Source::Particle,
+                key: MADE,
+                definition: Arc::clone(&definition),
+                stream: StreamKey { object: None, deterministic: false },
+                depth: 0,
+                times: EffectTimes::of(&definition, 1),
+                began: 0.0,
+                ended: None,
+                places: vec![vec![Standing { frame: IDENTITY_TRANSFORM, ride: Ride::Still }]],
+                shown: true,
+                location: PartLocation::Cluster(HERE),
+                attached,
+                deleted: false,
+                creation_origin: None,
+                scales: [1.0; 2],
+                color: [1.0; 3],
+                velocity: [0.0; 3],
+                distance: 0.0,
+                seen: Seen::Not,
+                entered: Vec::new(),
+            };
+            let (mut pool, mut random, mut systems) = (ParticlePool::default(), CeRandom(1), ParticleSystems::default());
+            let (mut passes, mut spare_counts, mut decals) = (Vec::new(), Vec::new(), Vec::new());
+            let mut active_clusters = ActiveClusters::default();
+            let counts: Vec<usize> = (1..=20)
+                .map(|number| {
+                    active_clusters.set(if number < wakes { &[] } else { &[HERE] });
+                    run.tick(&mut Tick {
+                        cx: &cx,
+                        now: number as f64 * TICK,
+                        resumed: false,
+                        random: &mut random,
+                        pool: &mut pool,
+                        passes: &mut passes,
+                        spare_counts: &mut spare_counts,
+                        systems: &mut systems,
+                        decals: &mut decals,
+                        active_clusters: &active_clusters,
+                    });
+                    pool.count()
+                })
+                .collect();
+            (counts, run.goes_on(20.0 * TICK))
+        };
+        let (awake, goes_on) = run(false, 0);
+        assert!(goes_on && awake[9] > 0 && awake[19] > awake[9], "control: {awake:?}");
+        let (paused, goes_on) = run(true, 15);
+        assert!(goes_on && paused[..14] == [0; 14]);
+        assert_eq!(paused[14..], awake[14..], "all it owes at once");
+        assert_eq!(run(false, 15), (vec![0; 20], false), "deleted");
     }
 }
