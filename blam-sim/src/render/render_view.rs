@@ -378,7 +378,7 @@ impl View {
     /// `None` without one, where depth is no such function of the distance.
     pub fn inverse_distance(&self) -> Option<[f32; 2]> {
         let [numerator, _, constant, slope] = self.depth_to_distance();
-        (slope != 0.0 && numerator.abs() > 1e-12).then(|| [constant / numerator, slope / numerator])
+        (slope != 0.0 && numerator.abs() > 1e-12).then_some([constant / numerator, slope / numerator])
     }
 
     /// The matrix that takes `(pixel x, pixel y, depth, 1)` to the world less

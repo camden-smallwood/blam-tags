@@ -222,7 +222,7 @@ pub fn point_in_triangle(p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> 
     let area = |e: [f32; 2], f: [f32; 2]| e[0] * f[1] - e[1] * f[0];
     let (s, t, whole) = (area(ap, ac), area(ab, ap), area(ab, ac));
     let inside = s > -TOLERANCE && t > -TOLERANCE && whole.abs() > TOLERANCE && s + t <= whole + TOLERANCE;
-    inside.then(|| (s / whole, t / whole))
+    inside.then_some((s / whole, t / whole))
 }
 
 /// `structure_hit_find_render_triangle` (M `0x52A910`) for one BSP hit:

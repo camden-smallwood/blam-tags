@@ -5,6 +5,8 @@ from blam_tags import RgbInterpolation
 
 def clamp_unit_to_u8(value: float) -> int:
     """Clamp a linear float channel to `[0, 1]` and scale to 8 bits, NaN to 0."""
+def rgb_color_to_pixel32_halo2(color: list[float]) -> bytes:
+    """Halo 2's `real_rgb_color_to_pixel32` (MCC Sapien `0x5C7E40`, tag_test `0x4B7E50`), as its red, green and blue bytes: each channel times 255 on the x87 stack (exact there, so in an `f64`), stored by `fistp` in the default rounding (to nearest, ties to even), and its low byte kept (`and 0FFh`). A channel past 0 to 1 (which the function's `assert_valid_real_rgb_color` complains of) wraps round rather than holding at the end. A product past what an `i32` holds is stored as the integer indefinite, 0x80000000, whose low byte is 0."""
 def rgb_to_hsv(arg0: list[float]) -> list[float]:
     """`real_rgb_color_to_real_hsv_color`, the same in Halo CE (tag_test `0x4E6B80`, Sapien `sub_578280`) and Halo 2 (`0x4B7F40`): hue in 0..1, 0 when the saturation is 0; a tiny negative hue can round to exactly 1 after its `+ 1`, as in the games."""
 def hsv_to_rgb_halo1(hsv: list[float]) -> list[float] | None:

@@ -2369,6 +2369,21 @@ pub fn animation_jma_version(game: PyGame) -> u16 { blam_tags::animation::jma::j
 #[pyfunction(name = "clamp_unit_to_u8")]
 pub fn math_color_math_clamp_unit_to_u8(value: f32) -> u8 { blam_tags::math::color_math::clamp_unit_to_u8(value) }
 
+/// Halo 2's `real_rgb_color_to_pixel32` (MCC Sapien `0x5C7E40`, tag_test
+/// `0x4B7E50`), as its red, green and blue bytes: each channel times 255 on
+/// the x87 stack (exact there, so in an `f64`), stored by `fistp` in the
+/// default rounding (to nearest, ties to even), and its low byte kept
+/// (`and 0FFh`). A channel past 0 to 1 (which the function's
+/// `assert_valid_real_rgb_color` complains of) wraps round rather than holding
+/// at the end. A product past what an `i32` holds is stored as the integer
+/// indefinite, 0x80000000, whose low byte is 0.
+#[pyfunction(name = "rgb_color_to_pixel32_halo2")]
+pub fn math_color_math_rgb_color_to_pixel32_halo2(color: Vec<f32>) -> PyResult<Vec<u8>> { Ok(blam_tags::math::color_math::rgb_color_to_pixel32_halo2(__seq_to_array::<_, 3>(color)?).to_vec()) }
+
+/// What the shader reads back from an RGBE colour.
+#[pyfunction(name = "decode_rgbe")]
+pub fn math_floating_point_tools_decode_rgbe(b: std::borrow::Cow<'_, [u8]>) -> PyResult<Vec<f32>> { Ok(blam_tags::math::floating_point_tools::decode_rgbe(__seq_to_array::<_, 4>(b.into_owned())?).to_vec()) }
+
 /// The game's RGBE packing of a lit colour (`0x14092B010`'s tail): `m` the
 /// largest channel; zeros when `m ≤ 1e-32` (compared as a double);
 /// else from `frexp(m) = f·2^e`, `t = 2^e` and `E = 4e`, then `t ×=
@@ -2828,10 +2843,6 @@ pub fn math_floating_point_tools_half_to_f32(h: u16) -> f32 { blam_tags::math::f
 #[pyfunction(name = "encode_rgbe_halo3")]
 pub fn math_floating_point_tools_encode_rgbe_halo3(c: Vec<f32>) -> PyResult<Vec<u8>> { Ok(blam_tags::math::floating_point_tools::encode_rgbe_halo3(__seq_to_array::<_, 3>(c)?).to_vec()) }
 
-/// What the shader reads back from an RGBE colour.
-#[pyfunction(name = "decode_rgbe")]
-pub fn math_floating_point_tools_decode_rgbe(b: std::borrow::Cow<'_, [u8]>) -> PyResult<Vec<f32>> { Ok(blam_tags::math::floating_point_tools::decode_rgbe(__seq_to_array::<_, 4>(b.into_owned())?).to_vec()) }
-
 const _: fn() = || { let _ = std::mem::size_of::<PyTagBlock>(); };
 const _: fn() = || { let _ = std::mem::size_of::<PyTagField>(); };
 const _: fn() = || { let _ = std::mem::size_of::<PyTagFile>(); };
@@ -2917,6 +2928,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         {
             let m2 = PyModule::new(m.py(), "blam_tags.math.color_math")?;
             m2.add_function(pyo3::wrap_pyfunction!(math_color_math_clamp_unit_to_u8, &m2)?)?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_color_math_rgb_color_to_pixel32_halo2, &m2)?)?;
             m2.add_function(pyo3::wrap_pyfunction!(math_color_math_rgb_to_hsv, &m2)?)?;
             m2.add_function(pyo3::wrap_pyfunction!(math_color_math_hsv_to_rgb_halo1, &m2)?)?;
             m2.add_function(pyo3::wrap_pyfunction!(math_color_math_hsv_to_rgb_halo2, &m2)?)?;
@@ -2936,6 +2948,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         }
         {
             let m2 = PyModule::new(m.py(), "blam_tags.math.floating_point_tools")?;
+            m2.add_function(pyo3::wrap_pyfunction!(math_floating_point_tools_decode_rgbe, &m2)?)?;
             m2.add_function(pyo3::wrap_pyfunction!(math_floating_point_tools_encode_rgbe_odst, &m2)?)?;
             m2.add_function(pyo3::wrap_pyfunction!(math_floating_point_tools_encode_rgbk_halo4, &m2)?)?;
             m2.add_function(pyo3::wrap_pyfunction!(math_floating_point_tools_encode_rgbe_signed_pc, &m2)?)?;
@@ -2943,7 +2956,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
             m2.add_function(pyo3::wrap_pyfunction!(math_floating_point_tools_f32_to_half, &m2)?)?;
             m2.add_function(pyo3::wrap_pyfunction!(math_floating_point_tools_half_to_f32, &m2)?)?;
             m2.add_function(pyo3::wrap_pyfunction!(math_floating_point_tools_encode_rgbe_halo3, &m2)?)?;
-            m2.add_function(pyo3::wrap_pyfunction!(math_floating_point_tools_decode_rgbe, &m2)?)?;
             m1.add("floating_point_tools", &m2)?;
             m.py().import("sys")?.getattr("modules")?.set_item("blam_tags.math.floating_point_tools", &m2)?;
         }
