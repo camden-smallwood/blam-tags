@@ -195,7 +195,8 @@ impl ClusterParts {
             | GameId::Halo4
             | GameId::Halo2Amp
             | GameId::CampaignEvolved
-            | GameId::Halo5 => return None,
+            | GameId::Halo5
+            | GameId::HaloCeSpeartest => return None,
         }
         let level = cx.level?;
         let lightmaps = level.scenario.settings.lightmap.as_ref().and_then(|tag| cx.tags.noted(cx.tags.tag(tag)));

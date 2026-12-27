@@ -655,6 +655,9 @@ fn pass_and_state(passes: &dyn MaterialPasses, question: &Question, kind: Vertex
     if question.back_faces && question.state_override.is_none() && state.cull == CullKey::BACK && passes.culls_by_frame(asked) {
         state.cull = CullKey::NONE;
     }
+    if passes.two_sided() {
+        state.cull = CullKey::NONE;
+    }
     let (entry, pass) = match question.variant {
         Variant::Own => (asked, pass),
         Variant::Pattern(mode) => {
@@ -2055,7 +2058,8 @@ fn sort_node(game: Option<GameId>, nodes: &[u16]) -> Option<u16> {
         | GameId::HaloReach
         | GameId::Halo4
         | GameId::CampaignEvolved
-        | GameId::Halo5 => first,
+        | GameId::Halo5
+        | GameId::HaloCeSpeartest => first,
     }
 }
 

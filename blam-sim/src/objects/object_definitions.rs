@@ -35,6 +35,7 @@ use crate::models::imposter_models_reach::ImposterGeometry;
 use crate::models::model_definitions::read_region_sort;
 use crate::models::model_definitions_halo2::{OverlayShader, read_overlay_shaders};
 use crate::models::models::{ModelVariant, VariantChoice, VariantRegion, VariantRoll, read_model_variants, read_variant_instances};
+use crate::effects::lens_flares_speartest::{AttachedLight, Rhythm};
 use crate::models::render_model_markers::RenderModelPreviewNode;
 use crate::models::render_models::{node_world_transforms, skeleton_nodes};
 use crate::objects::antennas::AntennaDefinition;
@@ -54,7 +55,7 @@ use crate::objects::object_rules::VariantRule;
 use crate::objects::object_types::object_type_from_group_tag;
 use crate::objects::placed_state::Life;
 use crate::objects::widgets_halo1::WidgetDefinition;
-use crate::objects::{object_definitions_halo1, object_definitions_reach};
+use crate::objects::{object_definitions_halo1, object_definitions_reach, object_definitions_speartest};
 use crate::physics::havok_broadphase_halo3::{PhysicsModel, VariantPermutation, read_first_variant_region, read_physics_model};
 use crate::render::render_lightmap_shadows::ShadowCasterRules;
 use crate::tag_files::{LoadedTag, Tags};
@@ -210,6 +211,20 @@ pub struct ObjectAttachment {
     /// or not.
     pub force_on: bool,
     pub policy: AttachmentPolicy,
+    /// The 1999 Halo CE: what it makes of `tag`.
+    pub speartest: Option<SpeartestAttachment>,
+}
+
+/// What an attachment of the 1999 Halo CE names, and how it plays it. One can
+/// name both, and is two here.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SpeartestAttachment {
+    Light(AttachedLight),
+    /// An effect, over and over.
+    Effect(Rhythm),
+    /// A contrail or a particle system, with its density at a magnitude of 0
+    /// and of 1.
+    Scaled { rhythm: Rhythm, scale: [f32; 2] },
 }
 
 /// When an attachment is there at all. No game's `attachments` say it: a
@@ -236,15 +251,18 @@ pub struct CamoRules {
 impl CamoRules {
     /// `None`: it has no camouflage of its own. Halo 2 gives one to bipeds and
     /// vehicles, and to any object whose model is always camouflaged (MCC
-    /// Sapien 0x81D150).
+    /// Sapien 0x81D150). The 1999 Halo CE has none.
     fn read(game: GameId, kind: ObjectType, model: Option<&TagStruct<'_>>) -> Option<Self> {
+        if game == GameId::HaloCeSpeartest {
+            return None;
+        }
         let always = game == GameId::Halo2 && model.is_some_and(|model| model.has_flag("flags", "active camo always on"));
         if game == GameId::Halo2 && !always && !matches!(kind, ObjectType::Biped | ObjectType::Vehicle) {
             return None;
         }
         let in_globals = match game {
             GameId::HaloCe | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp => true,
-            GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::CampaignEvolved | GameId::Halo5 => false,
+            GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => false,
         };
         let globals = || TagReference { group: Some(u32::from_be_bytes(*b"matg")), path: r"globals\globals".to_owned() };
         Some(Self { tag: in_globals.then(globals), amount: FunctionName::of("active_camouflage"), always: always.then_some(0.99) })
@@ -267,7 +285,7 @@ impl ObjectDefinition {
             GameId::HaloCe => true,
             GameId::Halo2 => !self.is_multiplayer_objective(),
             GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::CampaignEvolved
-            | GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 => false,
+            | GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 | GameId::HaloCeSpeartest => false,
         }
     }
 
@@ -330,6 +348,12 @@ impl ObjectDefinition {
     }
 }
 
+/// Whether the objects of `game` name their render model themselves, with no
+/// `.model` between.
+fn names_render_model(game: GameId) -> bool {
+    matches!(game, GameId::HaloCe | GameId::HaloCeSpeartest)
+}
+
 /// Why an opened object or `.model` (`tag`) has nothing of its own to draw,
 /// where it names no render model: an object that names no model, or a
 /// `.model` without a render model. `None` where one is named (one that did not
@@ -346,8 +370,8 @@ pub fn no_model_reason(tags: &Tags, tag: &TagReference, game: GameId) -> Option<
     }
     let object = object_struct(root, 0)?;
     let Some(model) = object.reference("model") else { return Some("This object references no model.") };
-    // Halo CE's object names its gbxmodel itself.
-    if game == GameId::HaloCe {
+    // Halo CE's object names its render model itself.
+    if names_render_model(game) {
         return None;
     }
     let model = tags.tag(model).ok()?;
@@ -359,7 +383,8 @@ const NO_RENDER_MODEL: &str = "This model tag has no render model reference.";
 /// The struct in a definition's tag that holds what every object has: the root
 /// itself, or the first struct in it, and so on.
 pub fn object_struct(s: TagStruct<'_>, depth: u32) -> Option<TagStruct<'_>> {
-    if s.field("model").is_some() && s.field("bounding radius").is_some() {
+    // The 1999 Halo CE's has no sphere, and is a tag of its own.
+    if s.field("model").is_some() && (s.field("bounding radius").is_some() || s.field("animation graph").is_some() && s.field("type").is_some()) {
         return Some(s);
     }
     if depth >= 4 {
@@ -393,7 +418,7 @@ struct ModelTag(Option<LoadedTag>);
 
 impl ModelTag {
     fn read(cx: &BuildContext<'_>, object: &TagStruct<'_>, game: GameId) -> Self {
-        if game == GameId::HaloCe {
+        if names_render_model(game) {
             return Self(None);
         }
         Self(object.reference("model").and_then(|at| cx.noted(cx.tag(at))))
@@ -425,13 +450,14 @@ impl RuntimeTag for ObjectDefinition {
             let kind = object_type_from_group_tag(game, cx.key().group.to_be_bytes())
                 .ok_or_else(|| unusable(cx, "the game has no objects of this group"))?;
             let object = object_struct(root, 0).ok_or_else(|| unusable(cx, "it holds no object"))?;
+            let kind = if game == GameId::HaloCeSpeartest { object_definitions_speartest::kind(cx, &object)? } else { kind };
             (kind, object, ModelTag::read(cx, &object, game))
         };
         let model_root = model_tag.root();
         let model_root = model_root.as_ref();
 
         let render_model = match game {
-            GameId::HaloCe => object.reference("model"),
+            GameId::HaloCe | GameId::HaloCeSpeartest => object.reference("model"),
             GameId::Halo2
             | GameId::Halo2Amp
             | GameId::Halo3
@@ -489,8 +515,13 @@ impl RuntimeTag for ObjectDefinition {
             shield_regions = object_definitions_halo1::shield_regions(&tag.root(), model);
         }
 
-        let hung = Hung::read(cx, &object, game);
-        let attachments = read_attachments(&object, game);
+        // The rest of what hangs on an object of the 1999 build is not read.
+        let (hung, attachments) = if game == GameId::HaloCeSpeartest {
+            object_definitions_speartest::note_unread(cx, &object);
+            (Hung::read(cx, &object, game), object_definitions_speartest::read_attachments(&object))
+        } else {
+            (Hung::read(cx, &object, game), read_attachments(&object, game))
+        };
         let change_colors = ChangeColors::read(&root, game);
         let camo = shown.and_then(|_| CamoRules::read(game, kind, model_root));
         let function_names = function_names(cx, &attachments, &change_colors, camo.as_ref());
@@ -513,7 +544,7 @@ impl RuntimeTag for ObjectDefinition {
             default_variant: object.string_id("default model variant").to_owned(),
             variants: model_tag.0.as_ref().map_or_else(Vec::new, |tag| read_model_variants(tag)),
             unknown_variant_takes_default: match game {
-                GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => true,
+                GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => true,
                 GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst => false,
             },
             region_sort: model_root.map_or_else(Arc::default, read_region_sort),
@@ -541,7 +572,8 @@ impl RuntimeTag for ObjectDefinition {
             shield_impact: ShieldImpactRule::read(kind, model_root),
             shield_regions,
             camo,
-            role: read_role(cx, &own, &object, model_root, kind, game),
+            // Its unit or item is a tag of its own, of a format nobody reads.
+            role: if game == GameId::HaloCeSpeartest { ObjectRole::Plain } else { read_role(cx, &own, &object, model_root, kind, game) },
             effects: AttachedEffects::of(tag.clone(), root),
             function_names,
             tag,
@@ -575,7 +607,7 @@ fn read_far_model(cx: &BuildContext<'_>, model_root: Option<&TagStruct<'_>>, mod
             Some(FarModel { model, kind: FarModelKind::LodRenderModel })
         }
         GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp => object_definitions_reach::read_far_imposter(cx, model_root, model),
-        GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => None,
+        GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => None,
     }
 }
 
@@ -611,7 +643,8 @@ pub(crate) fn read_attachments(object: &TagStruct<'_>, game: GameId) -> Vec<Obje
             | GameId::HaloReach
             | GameId::Halo4
             | GameId::CampaignEvolved
-            | GameId::Halo5 => FunctionName::of(element.string_id(field)),
+            | GameId::Halo5
+            | GameId::HaloCeSpeartest => FunctionName::of(element.string_id(field)),
         };
         let marker = element.string_id("marker");
         Some(ObjectAttachment {
@@ -623,6 +656,7 @@ pub(crate) fn read_attachments(object: &TagStruct<'_>, game: GameId) -> Vec<Obje
             change_color: change_color_of(&element.option("change color")),
             force_on: element.has_flag("flags", "force always on"),
             policy: AttachmentPolicy::default(),
+            speartest: None,
         })
     };
     (0u16..).zip(object.elements("attachments")).filter_map(read).collect()
@@ -654,7 +688,7 @@ impl Hung {
     /// Halo 3 `lswd`) or run in no game.
     fn read(cx: &BuildContext<'_>, object: &TagStruct<'_>, game: GameId) -> Self {
         let mut hung = Self::default();
-        let field = if game == GameId::HaloCe { "reference" } else { "type" };
+        let field = if matches!(game, GameId::HaloCe | GameId::HaloCeSpeartest) { "reference" } else { "type" };
         for at in object.elements("widgets").iter().filter_map(|widget| widget.reference(field)) {
             match &at.group.to_be_bytes() {
                 b"clwd" | b"flag" => hung.cloths.extend(cx.noted(cx.runtime::<ClothDefinition>(at, &()))),
@@ -733,7 +767,8 @@ fn read_crate_physics(cx: &BuildContext<'_>, object: &TagStruct<'_>, model: Opti
         | GameId::HaloReach
         | GameId::Halo4
         | GameId::CampaignEvolved
-        | GameId::Halo5 => false,
+        | GameId::Halo5
+        | GameId::HaloCeSpeartest => false,
     };
     let model = model.filter(|_| asks)?;
     let tag = cx.noted(cx.tag(model.reference("physics_model")?))?;
@@ -762,7 +797,7 @@ fn function_names(cx: &BuildContext<'_>, attachments: &[ObjectAttachment], color
         names.extend([attachment.primary_scale, attachment.secondary_scale]);
         let tag = &attachment.tag;
         match tag.group.map(u32::to_be_bytes).as_ref() {
-            Some(b"ligh") => {
+            Some(b"ligh") if attachment.speartest.is_none() => {
                 if let Ok(light) = cx.runtime::<LightDefinition>(tag, &()) {
                     names.extend(light.function_names().iter().copied());
                 }
@@ -857,7 +892,7 @@ impl ObjectShadow {
             GameId::HaloCe => return object_definitions_halo1::shadow(object, kind),
             GameId::HaloReach => ShadowCasterRules::reach(kind, root, model),
             GameId::Halo4 | GameId::Halo2Amp => ShadowCasterRules::halo4(kind, root),
-            GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::CampaignEvolved | GameId::Halo5 => None,
+            GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => None,
         };
         Self { mode: LightmapShadowMode::read(object), does_not_cast: object.has_flag("flags", "does not cast shadow"), caster }
     }
@@ -884,6 +919,7 @@ impl ObjectShadow {
                 | GameId::Halo4
                 | GameId::CampaignEvolved
                 | GameId::Halo5
+                | GameId::HaloCeSpeartest
                     if matches!(object, ObjectType::Equipment | ObjectType::Projectile | ObjectType::SoundScenery) =>
                 {
                     ShadowKind::None
@@ -897,7 +933,8 @@ impl ObjectShadow {
                 | GameId::HaloReach
                 | GameId::Halo4
                 | GameId::CampaignEvolved
-                | GameId::Halo5 => ShadowKind::Lightmap,
+                | GameId::Halo5
+                | GameId::HaloCeSpeartest => ShadowKind::Lightmap,
             },
         }
     }
@@ -910,9 +947,9 @@ fn shadow_by_type(object: ObjectType, game: GameId) -> ShadowKind {
         GameId::HaloCe | GameId::Halo2 if moves => ShadowKind::Map,
         GameId::Halo3 | GameId::Halo3Odst if moves || object == ObjectType::Weapon => ShadowKind::Lightmap,
         GameId::HaloReach | GameId::CampaignEvolved if moves => ShadowKind::Lightmap,
-        GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 if moves => ShadowKind::Lightmap,
-        GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 if matches!(object, ObjectType::Weapon | ObjectType::Crate) => ShadowKind::Blob,
-        GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 if object == ObjectType::Machine => ShadowKind::Map,
+        GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 | GameId::HaloCeSpeartest if moves => ShadowKind::Lightmap,
+        GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 | GameId::HaloCeSpeartest if matches!(object, ObjectType::Weapon | ObjectType::Crate) => ShadowKind::Blob,
+        GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 | GameId::HaloCeSpeartest if object == ObjectType::Machine => ShadowKind::Map,
         GameId::HaloCe
         | GameId::Halo2
         | GameId::Halo2Amp
@@ -921,7 +958,8 @@ fn shadow_by_type(object: ObjectType, game: GameId) -> ShadowKind {
         | GameId::HaloReach
         | GameId::Halo4
         | GameId::CampaignEvolved
-        | GameId::Halo5 => ShadowKind::None,
+        | GameId::Halo5
+        | GameId::HaloCeSpeartest => ShadowKind::None,
     }
 }
 
@@ -997,7 +1035,7 @@ pub struct ModelMarker {
 /// The fields of a permutation that say what it draws.
 fn section_fields(game: Option<GameId>) -> &'static [&'static str] {
     match game {
-        Some(GameId::HaloCe) => &["super low", "low", "medium", "high", "super high"],
+        Some(GameId::HaloCe | GameId::HaloCeSpeartest) => &["super low", "low", "medium", "high", "super high"],
         Some(GameId::Halo2) => {
             &["L1 section index", "L2 section index", "L3 section index", "L4 section index", "L5 section index", "L6 section index"]
         }
@@ -1038,6 +1076,7 @@ impl RuntimeTag for ObjectModel {
             let [y1, z0, z1] = info.read_point3d("position bounds 1").to_array();
             Aabb { min: [x0, y0, z0], max: [x1, y1, z1] }
         });
+        let bounds = if game == Some(GameId::HaloCeSpeartest) { object_definitions_speartest::geometry_bounds(cx)? } else { bounds };
         let in_halo1 = game == Some(GameId::HaloCe);
         let (mut markers, mut marker_scales) = read_markers(&read);
         if in_halo1 {

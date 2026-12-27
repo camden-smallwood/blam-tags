@@ -39,6 +39,7 @@ pub(crate) fn read_reflections(root: &TagStruct<'_>, bitmap: Option<TagReference
                 pass: FlarePass::Upright,
                 bitmap: None,
                 image: image.map(|(image, _)| image),
+                frame: None,
                 aspect: [1.0; 2],
                 position: reflection.real("position"),
                 offset_bounds: [0.0; 2],

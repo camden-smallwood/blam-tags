@@ -1021,7 +1021,7 @@ impl VertexRepair {
             GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp => {
                 Some(Self { normal: [0.0, 0.0, 1.0], binormal: [0.0, 1.0, 0.0], tangent: [-1.0, 0.0, 0.0] })
             }
-            GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => None,
+            GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => None,
         }
     }
 
@@ -1543,7 +1543,7 @@ impl Gen3Rules {
                 texcoord: TexcoordPacking::World,
                 subpart_lights: false,
             }),
-            GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => None,
+            GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => None,
         }
     }
 

@@ -22,6 +22,8 @@
 //!   name table `0x1428BC518`, matching X360 `0x86F0ABC0`, 16 entries
 //!   (`ida_q_halo4.md` §1).
 //!
+//! - **The 1999 Halo CE**: one group for all, `obje`.
+//!
 //! Campaign Evolved reads Reach's (its tags are Reach's format); Halo 5 has
 //! no table read and reads Halo 4's.
 
@@ -67,6 +69,9 @@ const DISPENSER: ObjectTypeDefinition = entry(Dispenser, "device_dispenser", *b"
 const SPAWNER: ObjectTypeDefinition = entry(Spawner, "spawner", *b"spnr");
 
 const HALO1: &[ObjectTypeDefinition] = &[BIPED, VEHICLE, WEAPON, EQUIPMENT, GARBAGE, PROJECTILE, SCENERY, MACHINE, CONTROL, LIGHT_FIXTURE, PLACEHOLDER, SOUND_SCENERY];
+/// The 1999 build's objects are all of one group, and their type is what they
+/// refer to (`object_definitions_speartest`).
+const HALO1_1999: &[ObjectTypeDefinition] = &[entry(Placeholder, "objects", *b"obje")];
 const HALO2: &[ObjectTypeDefinition] = &[BIPED, VEHICLE, WEAPON, EQUIPMENT, GARBAGE, PROJECTILE, SCENERY, MACHINE, CONTROL, LIGHT_FIXTURE, SOUND_SCENERY, CRATE, CREATURE];
 const HALO3: &[ObjectTypeDefinition] =
     &[BIPED, VEHICLE, WEAPON, EQUIPMENT, TERMINAL, PROJECTILE, SCENERY, MACHINE, CONTROL, SOUND_SCENERY, CRATE, CREATURE, GIANT, EFFECT_SCENERY];
@@ -87,6 +92,7 @@ pub fn object_type_definitions(game: GameId) -> &'static [ObjectTypeDefinition] 
         GameId::Halo3Odst => HALO3_ODST,
         GameId::HaloReach | GameId::CampaignEvolved => REACH,
         GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 => HALO4,
+        GameId::HaloCeSpeartest => HALO1_1999,
     }
 }
 

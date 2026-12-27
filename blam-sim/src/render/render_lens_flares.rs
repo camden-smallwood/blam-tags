@@ -46,7 +46,7 @@ pub fn level_flares(level: &LoadedLevel, tags: &Tags, notes: &mut Vec<String>) -
     match level.scenario.game {
         GameId::Halo2 => crate::render::render_lens_flares_halo2::level_flares(level, tags, notes),
         GameId::HaloCe => Vec::new(),
-        GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => {
+        GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => {
             LaterLevelFlares::load(level, tags).flares
         }
     }

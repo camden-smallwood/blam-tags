@@ -216,7 +216,8 @@ fn has_materials(game: Option<GameId>) -> bool {
             | GameId::Halo3Odst
             | GameId::HaloReach
             | GameId::CampaignEvolved
-            | GameId::Halo5,
+            | GameId::Halo5
+            | GameId::HaloCeSpeartest,
         )
         | None => false,
     }
@@ -240,7 +241,8 @@ fn shader_tag(tags: &Tags, key: &TagKey, reading: Reading) -> Result<SurfaceShad
             | GameId::Halo4
             | GameId::Halo2Amp
             | GameId::CampaignEvolved
-            | GameId::Halo5,
+            | GameId::Halo5
+            | GameId::HaloCeSpeartest,
         )
         | None => match reading {
             Reading::Whole => tags.runtime::<FinishedRenderMethod>(key, &MethodPlace::Tag).map(SurfaceShader::Method),

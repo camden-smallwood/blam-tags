@@ -93,7 +93,8 @@ impl RuntimeTag for ChocolateMountain {
                 | GameId::Halo4
                 | GameId::Halo2Amp
                 | GameId::CampaignEvolved
-                | GameId::Halo5,
+                | GameId::Halo5
+                | GameId::HaloCeSpeartest,
             )
             | None => |stored: MountainData| stored,
         };

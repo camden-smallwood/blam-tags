@@ -158,7 +158,7 @@ impl LevelThrottles {
             Some(GameId::Halo3 | GameId::Halo3Odst) => (5, 0.7, 0, 2, 6, 0),
             Some(GameId::HaloReach) => (5, 1.0, 32, 2, 6, 0),
             Some(GameId::Halo4 | GameId::Halo2Amp) => (4, 1.0, 20, 0, 0, 20),
-            Some(GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5) | None => (0, 1.0, 0, 0, 0, 0),
+            Some(GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest) | None => (0, 1.0, 0, 0, 0, 0),
         };
         Self {
             shadow_casters: usize::from(set.max_shadow_casters.unwrap_or(shadows)),

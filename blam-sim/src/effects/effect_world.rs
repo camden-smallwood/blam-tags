@@ -27,7 +27,6 @@ use crate::objects::object_attachments::{Carried, CarriedThings};
 use crate::objects::object_functions::names::{FunctionValue, FunctionsAt};
 use crate::objects::object_placement::{LevelObject, LevelObjects, ObjectIndex, ObjectOrigin};
 use crate::objects::object_states::{ObjectMoment, ObjectStates};
-use crate::objects::widgets_halo1::WidgetDefinition;
 use crate::render::rasterizer_performance_throttles::LevelThrottles;
 use crate::scenario::scenario_constants::BspIndex;
 use crate::structures::structure_bsp_constants::ClusterReference;
@@ -571,15 +570,7 @@ fn runnable(carried: &CarriedThings, started: &StartedEffects, global_screen: Op
     for system in &carried.particle_systems {
         ce_system(&mut out, &system.definition);
     }
-    let widget_look = |widget: &WidgetDefinition| {
-        let look = match widget {
-            WidgetDefinition::Glow(glow) => &glow.look,
-            WidgetDefinition::LightVolume(volume) => &volume.look,
-            WidgetDefinition::Lightning(lightning) => &lightning.look,
-        };
-        Arc::clone(look)
-    };
-    out.ce_widgets.extend(carried.widgets.iter().map(|widget| widget_look(&widget.definition)));
+    out.ce_widgets.extend(carried.widgets.iter().flat_map(|widget| widget.definition.looks()).cloned());
     // What hangs on a marker that the permutations drawn now lack can hang
     // once another is picked.
     let hangable = carried.hung.hangable();
@@ -597,7 +588,7 @@ fn runnable(carried: &CarriedThings, started: &StartedEffects, global_screen: Op
     for system in &hangable.particle_systems {
         ce_system(&mut out, system);
     }
-    out.ce_widgets.extend(hangable.widgets.iter().map(|widget| widget_look(widget)));
+    out.ce_widgets.extend(hangable.widgets.iter().flat_map(|widget| widget.looks()).cloned());
     for effect in started.opened() {
         for event in &effect.events {
             out.ce_looks.extend(event.ce_particles.iter().map(|part| Arc::clone(&part.particle.look)));
@@ -709,7 +700,7 @@ mod tests {
             image: 0,
         };
         let worn = Carried {
-            definition: Arc::new(WidgetDefinition::Lightning(bolt)),
+            definition: Arc::new(crate::objects::widgets_halo1::WidgetDefinition::Lightning(bolt)),
             at: MarkerAt { object: ObjectIndex(0), marker: None, node: 0, local: blam_tags::math::matrix_math::IDENTITY_TRANSFORM, follow: Follow::Node },
             scales: Scales { primary: FunctionName::NONE, secondary: FunctionName::NONE },
             change_color: None,

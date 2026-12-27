@@ -116,6 +116,10 @@ pub struct RenderModelMaterial {
     /// Decides which extension the path resolves with, and which resolver
     /// understands the tag behind it.
     pub shader_group: u32,
+    /// The 1999 Halo CE tools': the material is this one of the model that
+    /// `shader_path` and `shader_group` name, not a tag of its own
+    /// ([`crate::render_methods::material_speartest`]).
+    pub in_model: Option<u16>,
     /// Halo 2's: which shield shader it is.
     pub h2: crate::render_methods::render_method_definitions_halo2::H2MaterialLook,
     /// Which object owns it, for its function outputs and change colors: 0

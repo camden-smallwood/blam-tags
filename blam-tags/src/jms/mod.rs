@@ -49,6 +49,7 @@ mod nodes;
 pub mod parse;
 mod physics;
 mod render;
+mod speartest;
 pub mod split;
 mod ue;
 mod write;

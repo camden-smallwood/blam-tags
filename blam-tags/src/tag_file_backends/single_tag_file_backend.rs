@@ -662,8 +662,8 @@ pub fn folder_holds_halo5_tags(root: &Path, definitions_root: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// The file of the tag `name` (a `\`-separated tag path) of `extension` under
-/// `tags`: the path the name spells, or, where that file is not there, the one
+/// The file of the tag `name` (a `\`-separated tag path) of `extension` (empty
+/// for a file without one) under `tags`: the path the name spells, or, where that file is not there, the one
 /// whose folders and name match it in any letter case. Tag paths ignore case,
 /// and a kit's folders are not always spelled as the references spell them;
 /// Windows and macOS find either spelling, other hosts need the search.
@@ -678,8 +678,8 @@ pub fn find_tag_file(tags: &Path, name: &str, extension: &str) -> Option<PathBuf
         let name = listed_name(&at, folder.as_ref())?;
         at.push(name);
     }
-    let filename = format!("{leaf}.{extension}");
-    let name = listed_name(&at, filename.as_ref())?;
+    let filename = crate::paths::resolve_tag_path(Path::new(""), leaf, extension);
+    let name = listed_name(&at, filename.as_os_str())?;
     at.push(name);
     Some(at)
 }

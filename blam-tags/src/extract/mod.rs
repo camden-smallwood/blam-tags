@@ -59,7 +59,7 @@ pub fn write_file(
 /// only dots and spaces, which as a path component is a hidden file with
 /// no stem, the folder itself, or its parent -- so the caller can fall back
 /// to a generated name.
-pub(crate) fn sanitize_file_stem(name: &str) -> Option<String> {
+pub fn sanitize_file_stem(name: &str) -> Option<String> {
     let cleaned: String = name
         .chars()
         .map(|c| match c {

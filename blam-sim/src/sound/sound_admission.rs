@@ -165,7 +165,7 @@ impl ChannelPools {
                 vec![(E(Mono), 44), (E(Stereo), 44), (E(Quad), 21), (E(FivePointOne), 14)],
             ),
             GameId::HaloReach => pools(vec![(E(Mono), 36), (E(Stereo), 36), (E(Quad), 18), (E(FivePointOne), 12)], Vec::new()),
-            GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => None,
+            GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => None,
         }
     }
 
@@ -355,7 +355,7 @@ impl StopReason {
                 StopReason::NoChannel => Some(0),
                 StopReason::UnsupportedFormat => None,
             },
-            GameId::HaloCe | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => None,
+            GameId::HaloCe | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => None,
         }
     }
 }
@@ -454,7 +454,7 @@ impl AdmissionState {
             GameId::Halo2 => self.admit_halo2(candidate, now_ms),
             GameId::HaloReach => self.admit_reach(candidate, now_ms),
             // The last four have no channels and were answered above.
-            GameId::Halo3 | GameId::Halo3Odst | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => self.admit_halo3(candidate, now_ms),
+            GameId::Halo3 | GameId::Halo3Odst | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => self.admit_halo3(candidate, now_ms),
         };
         if let Admission::Admitted { channel, .. } = &decision
             && let Some(slot) = self.channels.as_mut().and_then(|c| c.get_mut(usize::from(*channel)))
@@ -817,7 +817,7 @@ pub fn discard_window_ms(game: GameId, mode: CacheMissMode, update_ms: f32) -> f
     }
     match game {
         GameId::HaloCe | GameId::Halo2 => update_ms.max(0.0),
-        GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => DISCARD_WINDOW_MS,
+        GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => DISCARD_WINDOW_MS,
     }
 }
 

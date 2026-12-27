@@ -248,7 +248,7 @@ impl CastRules {
             Some(GameId::HaloCe | GameId::Halo2) => Self { flags: CollisionTestFlags::FRONT_FACING, fog_water: true, jetwash: JetwashCast::StructureFirst },
             // `0x4809` (`collision_test_flags_build`): front faces, invisible
             // surfaces skipped; `water_physics_test_vector` after it.
-            Some(GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::CampaignEvolved | GameId::Halo5) | None => Self::LATER,
+            Some(GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest) | None => Self::LATER,
             Some(GameId::Halo4 | GameId::Halo2Amp) => Self { jetwash: JetwashCast::Nearest, ..Self::LATER },
         }
     }

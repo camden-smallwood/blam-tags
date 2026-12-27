@@ -186,7 +186,7 @@ fn collision_planes<'a>(root: &TagStruct<'a>, game: GameId) -> Option<TagBlock<'
                 .filter(|b| b.len() == 1)
                 .or_else(|| block("resource interface/raw_resources[0]/raw_items/large collision bsp"))?
         }
-        GameId::CampaignEvolved | GameId::Halo5 => return None,
+        GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => return None,
     };
     collision.element(0)?.field("planes")?.as_block()
 }

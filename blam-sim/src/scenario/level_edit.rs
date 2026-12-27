@@ -206,7 +206,8 @@ impl LoadedLevel {
                 | GameId::Halo4
                 | GameId::Halo2Amp
                 | GameId::CampaignEvolved
-                | GameId::Halo5 => created_after(&before.objects, &objects_create_from_scenario(&scenario, before.active, &before.creation, &*before.collision)),
+                | GameId::Halo5
+                | GameId::HaloCeSpeartest => created_after(&before.objects, &objects_create_from_scenario(&scenario, before.active, &before.creation, &*before.collision)),
             };
             if objects.as_slice() != before.objects.as_slice() {
                 level.objects = Arc::new(objects);
@@ -474,7 +475,7 @@ fn needs_load(before: &ScenarioModel, after: &ScenarioModel, parts: ScenarioPart
                 before.decorators.len() != after.decorators.len() || !before.decorators.iter().zip(after.decorators.iter()).all(same)
             }
             // Nothing is planted.
-            GameId::HaloCe | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => false,
+            GameId::HaloCe | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => false,
         };
         if others {
             return Some("the decorator sets changed".to_owned());
@@ -769,7 +770,7 @@ fn placed_kinds(
 fn colors_follow_place(game: GameId) -> bool {
     match game {
         GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp => true,
-        GameId::CampaignEvolved | GameId::Halo5 => false,
+        GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => false,
     }
 }
 

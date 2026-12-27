@@ -7,6 +7,7 @@ use crate::objects::cloth::ClothDefinition;
 use crate::tag_files::runtime_tag::BuildContext;
 use crate::tag_files::tag_options_halo1::CeOption;
 use blam_tags::TagStruct;
+use blam_tags::game::GameId;
 
 pub(crate) fn read_flag(cx: &BuildContext<'_>, root: TagStruct<'_>) -> Option<ClothDefinition> {
     let width = usize::try_from(root.read_int_any("width")?).ok()?;
@@ -14,10 +15,15 @@ pub(crate) fn read_flag(cx: &BuildContext<'_>, root: TagStruct<'_>) -> Option<Cl
     if !(2..40).contains(&width) || height < 2 || width.checked_mul(height)? >= 225 {
         return None;
     }
-    let blue = reference(root, "blue flag shader")?;
-    let red = reference(root, "red flag shader");
-    let shader = red.clone().unwrap_or_else(|| blue.clone());
-    let physics = cx.noted(cx.runtime::<PointPhysicsDefinition>(root.reference("physics")?, &()))?;
+    let (shaders, physics) = if cx.game() == Some(GameId::HaloCeSpeartest) {
+        // Its material is in the flag itself.
+        ([None, Some(own_reference(cx))], FlagPhysics::Speartest { air_friction: root.read_real("air friction coefficient").unwrap_or(0.0) })
+    } else {
+        let blue = reference(root, "blue flag shader")?;
+        let physics = cx.noted(cx.runtime::<PointPhysicsDefinition>(root.reference("physics")?, &()))?;
+        ([reference(root, "red flag shader"), Some(blue)], FlagPhysics::Points(physics))
+    };
+    let shader = shaders.iter().flatten().next().cloned();
     let attachments: Vec<_> = root.elements("attachment points").iter().map(|point| (
         point.read_int_any("height_to_next_attachment").unwrap_or(0) as i32,
         point.read_string("marker name").unwrap_or_default(),
@@ -53,12 +59,12 @@ pub(crate) fn read_flag(cx: &BuildContext<'_>, root: TagStruct<'_>) -> Option<Cl
         tag: own_reference(cx), rules: cx.rules().cloth, places, uvs, indices, grid: [width, height],
         links: Vec::new(), attach_marker, secondary_marker: String::new(), spheres: Vec::new(),
         iterations: 0, gravity: 0.0, drag: 0.0, wind_scale: 0.0, flappiness: 0.0,
-        shader: Some(shader), top: false,
+        shader, top: false,
         flag: Some(CeFlagShape {
             width, height, cell, physics, wind_noise: real("wind noise"), attachments,
             attached_edge: AttachedEdge::read(root, "attached edge shape").unwrap_or_default(),
             trailing_edge: TrailingEdge::read(root, "trailing edge shape").unwrap_or_default(),
-            shaders: [red, Some(blue)],
+            shaders,
         }),
     })
 }

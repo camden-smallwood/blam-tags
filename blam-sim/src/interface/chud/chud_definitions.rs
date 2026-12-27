@@ -885,7 +885,7 @@ fn animation_postprocess(
         GameId::Halo3Odst => TrackRule::Odst,
         GameId::HaloReach => TrackRule::Reach,
         GameId::HaloCe | GameId::Halo2 | GameId::Halo2Amp | GameId::Halo4
-        | GameId::CampaignEvolved | GameId::Halo5 => return None,
+        | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => return None,
     };
     let mut end = [
         position.as_mut().map_or(0.0, |keys| repair_track(keys, rule, RealVector2d::ZERO)),
@@ -1180,7 +1180,7 @@ impl RuntimeTag for HudDefinition {
             GameId::HaloCe => super::hud_interfaces_halo1::read_ce_hud_definition(cx, &tag, *mode),
             GameId::Halo2 => super::new_hud_definitions_halo2::read_h2_hud_definition(&tag, *mode),
             GameId::Halo2Amp | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4
-            | GameId::CampaignEvolved | GameId::Halo5 => read_gen3_hud(cx, &tag, game),
+            | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => read_gen3_hud(cx, &tag, game),
         })
     }
 

@@ -64,14 +64,20 @@ pub enum GameId {
     /// created. It has no editing kit, no MCC tools and no installed game
     /// to mount, so it is not in [`GameId::ALL`].
     Halo5,
+    /// Halo: Combat Evolved as its 1999 tools wrote it (`haloce_speartest`,
+    /// "Speartest"): classic tags in the
+    /// [`HaloCeSpeartest`](ClassicEngine::HaloCeSpeartest) form, in a folder
+    /// per group and named without an extension. No kit of MCC's reads them,
+    /// so it is not in [`GameId::ALL`].
+    HaloCeSpeartest,
 }
 
 impl GameId {
     /// Every game that has an editing kit or an installed game to load, in
-    /// release order (Campaign Evolved last). [`GameId::Halo5`] is not here:
-    /// its tags are only ever opened as extracted files, so lists of kits,
-    /// tools, emblems or installs leave it out. [`GameId::from_id`] still
-    /// reads its id.
+    /// release order (Campaign Evolved last). [`GameId::Halo5`] and
+    /// [`GameId::HaloCeSpeartest`] are not here: their tags are only ever
+    /// opened as extracted files, so lists of kits, tools, emblems or installs
+    /// leave them out. [`GameId::from_id`] still reads their ids.
     pub const ALL: [GameId; 8] = [
         GameId::HaloCe,
         GameId::Halo2,
@@ -86,7 +92,7 @@ impl GameId {
     /// Parse a game id (`"halo4_mcc"`, `"haloce_evolved"`). Exact and
     /// case-sensitive, as ids are written; `None` for anything else.
     pub fn from_id(id: &str) -> Option<GameId> {
-        GameId::ALL.into_iter().chain([GameId::Halo5]).find(|game| game.as_str() == id)
+        GameId::ALL.into_iter().chain([GameId::Halo5, GameId::HaloCeSpeartest]).find(|game| game.as_str() == id)
     }
 
     /// The game id, as [`GameId::from_id`] reads it.
@@ -101,6 +107,7 @@ impl GameId {
             GameId::Halo4 => "halo4_mcc",
             GameId::CampaignEvolved => "haloce_evolved",
             GameId::Halo5 => "halo5_guardians",
+            GameId::HaloCeSpeartest => crate::tag_files::tag_files_dx9::SPEARTEST_DEFINITIONS,
         }
     }
 
@@ -108,16 +115,16 @@ impl GameId {
     /// [`Game::Halo3`], as [`Game::of`] classifies its tags: not classic.
     pub fn generation(self) -> Game {
         match self {
-            GameId::HaloCe => Game::Halo1,
+            GameId::HaloCe | GameId::HaloCeSpeartest => Game::Halo1,
             GameId::Halo2 => Game::Halo2,
             _ => Game::Halo3,
         }
     }
 
-    /// Whether this game's tags are classic (Halo CE or Halo 2 in MCC):
+    /// Whether this game's tags are classic (Halo CE, 1999 or MCC, or Halo 2):
     /// headers and layouts that predate the self-describing MCC format.
     pub fn is_classic(self) -> bool {
-        matches!(self, GameId::HaloCe | GameId::Halo2)
+        matches!(self, GameId::HaloCe | GameId::Halo2 | GameId::HaloCeSpeartest)
     }
 
     /// Which `blay` payload version this game's layout writer emits: 4 for
@@ -140,6 +147,7 @@ impl GameId {
         match self {
             GameId::HaloCe => Some(crate::tag_files::tag_files_dx9::ClassicEngine::HaloCe),
             GameId::Halo2 => Some(crate::tag_files::tag_files_dx9::ClassicEngine::Halo2V4),
+            GameId::HaloCeSpeartest => Some(crate::tag_files::tag_files_dx9::ClassicEngine::HaloCeSpeartest),
             _ => None,
         }
     }
@@ -150,7 +158,8 @@ impl GameId {
     }
 
     /// The engine family whose code this game's runs; `None` for a game with
-    /// no MCC engine of its own to follow (Campaign Evolved, Halo 5).
+    /// no MCC engine of its own to follow (Campaign Evolved, Halo 5, the 1999
+    /// Halo CE).
     pub fn family(self) -> Option<GameFamily> {
         match self {
             GameId::HaloCe => Some(GameFamily::Halo1),
@@ -158,7 +167,7 @@ impl GameId {
             GameId::Halo3 | GameId::Halo3Odst => Some(GameFamily::Halo3),
             GameId::HaloReach => Some(GameFamily::Reach),
             GameId::Halo4 | GameId::Halo2Amp => Some(GameFamily::Halo4),
-            GameId::CampaignEvolved | GameId::Halo5 => None,
+            GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => None,
         }
     }
 }
@@ -292,12 +301,13 @@ impl std::fmt::Display for UnknownGameId {
 impl std::error::Error for UnknownGameId {}
 
 impl Game {
-    /// Classify a tag by its container engine: classic Halo CE → Halo1,
+    /// Classify a tag by its container engine: classic Halo CE (and its 1999
+    /// Speartest form) → Halo1,
     /// classic Halo 2 (any sub-version) → Halo2, MCC self-describing →
     /// Halo3.
     pub fn of(tag: &TagFile) -> Game {
         match tag.classic_engine() {
-            Some(ClassicEngine::HaloCe) => Game::Halo1,
+            Some(ClassicEngine::HaloCe | ClassicEngine::HaloCeSpeartest) => Game::Halo1,
             Some(_) => Game::Halo2,
             None => Game::Halo3,
         }
@@ -329,7 +339,7 @@ mod tests {
 
     #[test]
     fn every_game_id_reads_back_as_itself() {
-        let every: Vec<GameId> = GameId::ALL.into_iter().chain([GameId::Halo5]).collect();
+        let every: Vec<GameId> = GameId::ALL.into_iter().chain([GameId::Halo5, GameId::HaloCeSpeartest]).collect();
         for &game in &every {
             assert_eq!(GameId::from_id(game.as_str()), Some(game));
             assert_eq!(game.to_string().parse::<GameId>(), Ok(game));

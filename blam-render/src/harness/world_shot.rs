@@ -122,6 +122,15 @@ impl WorldShot {
         })
     }
 
+    /// [`Self::object`] with `documents`, as [`Self::level_with`].
+    pub fn object_edited(game: GameId, tag: (&[u8; 4], &str), documents: impl FnOnce(&Tags) -> Vec<(TagKey, TagFile)>) -> Option<Self> {
+        Self::loaded_with(game, tag, documents, |load, tag| {
+            load.object(ObjectRequest {
+                tag, settings: ObjectLoadSettings::default(), decorators: Layout::default(), options: LoadOptions::default(), foreign: None,
+            })
+        })
+    }
+
     /// [`Self::object`] of a unit that holds `weapon` in its right hand.
     pub fn armed_unit(game: GameId, unit: (&[u8; 4], &str), weapon: (&[u8; 4], &str)) -> Option<Self> {
         let primary = TagReference { group: Some(u32::from_be_bytes(*weapon.0)), path: weapon.1.to_owned() };

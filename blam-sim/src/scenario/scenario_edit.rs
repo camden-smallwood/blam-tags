@@ -585,7 +585,7 @@ pub fn editor_unique_id(game: GameId, salt: i32, type_index: u32, ctx: &UniqueId
         GameId::Halo3 | GameId::Halo3Odst => (0x3FFF, (salt as u32) | ((time << 9) & 0xFFF8_0000)),
         GameId::Halo2 | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp => (0x3FFFF, (salt as u32) | ((time << 8) & 0xFFFC_0000)),
         GameId::HaloCe => return Err(EditError::Value("Halo CE placements have no unique id".into())),
-        GameId::CampaignEvolved | GameId::Halo5 => return Err(EditError::Value(format!("{} has no editor id rule", game.as_str()))),
+        GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => return Err(EditError::Value(format!("{} has no editor id rule", game.as_str()))),
     };
     if !(0..=max).contains(&salt) {
         return Err(EditError::Value(format!("object salt {salt} is past the maximum {max}")));
@@ -1934,7 +1934,7 @@ mod tests {
                 add(&mut child, "scenery");
                 tags.push((b"scnr", "a_child", child));
             }
-            GameId::CampaignEvolved | GameId::Halo5 => panic!("no levels"),
+            GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => panic!("no levels"),
         }
         tags.push((b"scnr", "a", scenario));
         ScenarioModel::load(&documents(game, tags).tags(), "a").unwrap_or_else(|e| panic!("{}: {e:?}", game.as_str()))

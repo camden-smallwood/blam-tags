@@ -39,7 +39,8 @@ pub(in crate::render) fn sky_tags(game: GameId) -> DrawableTags {
         | GameId::Halo4
         | GameId::Halo2Amp
         | GameId::CampaignEvolved
-        | GameId::Halo5 => DrawableTags::SKY,
+        | GameId::Halo5
+        | GameId::HaloCeSpeartest => DrawableTags::SKY,
     }
 }
 

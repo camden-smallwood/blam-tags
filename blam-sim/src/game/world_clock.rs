@@ -157,7 +157,7 @@ impl FrameCap {
             GameId::Halo2 => Self::Ticks(3),
             GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp => Self::Ticks(2),
             // Not read: what the later games do.
-            GameId::CampaignEvolved | GameId::Halo5 => Self::Ticks(2),
+            GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => Self::Ticks(2),
         }
     }
 }

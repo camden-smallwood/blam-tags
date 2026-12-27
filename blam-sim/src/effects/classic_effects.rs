@@ -183,6 +183,8 @@ pub struct CeSprite {
     pub corners: [[f32; 5]; 4],
     /// Red, green, blue, alpha.
     pub color: [f32; 4],
+    /// Of the two right corners, where that is another.
+    pub right_color: Option<[f32; 4]>,
     pub normal: [f32; 3],
     /// What it is sorted from: a widget's point, else its own place until
     /// [`settle_groups`] gives it its group's.
@@ -427,8 +429,16 @@ impl ClassicEffectWorld {
 
     pub(crate) fn step(&mut self, cx: &WorldStep<'_>) {
         let time = cx.moment.time;
-        if cx.states.objects().game != GameId::HaloCe || !time.is_finite() {
+        if !time.is_finite() {
             return;
+        }
+        match cx.states.objects().game {
+            GameId::HaloCe => {}
+            GameId::HaloCeSpeartest => {
+                self.widgets.step(cx);
+                return;
+            }
+            _ => return,
         }
         let Self { effects, systems, widgets, streams, decals, active_clusters, drawn_clusters, ticks, frames } = self;
         let policy = &EffectRules::HALO1.step;
@@ -644,6 +654,7 @@ mod tests {
         let sprite = |half: f32| CeSprite {
             corners: [[2.0, half, -half, 0.0, 1.0], [2.0, -half, -half, 1.0, 1.0], [2.0, half, half, 0.0, 0.0], [2.0, -half, half, 1.0, 0.0]],
             color: [1.0; 4],
+            right_color: None,
             normal: [-1.0, 0.0, 0.0],
             center: [2.0, 0.0, 0.0],
             image: 0,
@@ -718,6 +729,7 @@ mod tests {
         CeSprite {
             corners: [[x, -1.0, 0.0, 0.0, 0.0], [x, 1.0, 0.0, 1.0, 0.0], [x, -1.0, 2.0, 0.0, 1.0], [x, 1.0, 2.0, 1.0, 1.0]],
             color: [1.0; 4],
+            right_color: None,
             normal: [-1.0, 0.0, 0.0],
             center: [0.0; 3],
             image: 0,

@@ -367,6 +367,10 @@ impl ObjectRules {
 
     pub const H2A: Self = Self { lighting: H2A_LIGHTING, ..Self::HALO4 };
 
+    /// The 1999 Halo CE: its lights hang where Halo CE's do (`blambeta.exe`
+    /// 0x467040); no other rule of its objects was read.
+    pub const SPEARTEST: Self = Self { markers: HALO1_MARKERS, ..Self::PLAIN };
+
     /// A game whose objects were not read: names and weights as Halo 3 has
     /// them, and nothing that only one game does.
     pub const PLAIN: Self = Self {

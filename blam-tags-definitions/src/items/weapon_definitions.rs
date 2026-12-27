@@ -85,7 +85,7 @@ impl WeaponDefinition {
         match game {
             GameId::HaloCe => self.postprocess_halo1(),
             GameId::Halo3 | GameId::Halo3Odst => self.postprocess_halo3(),
-            GameId::Halo2 | GameId::Halo2Amp | GameId::HaloReach | GameId::Halo4 | GameId::Halo5 | GameId::CampaignEvolved => return false,
+            GameId::Halo2 | GameId::Halo2Amp | GameId::HaloReach | GameId::Halo4 | GameId::Halo5 | GameId::HaloCeSpeartest | GameId::CampaignEvolved => return false,
         }
         true
     }

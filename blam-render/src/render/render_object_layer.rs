@@ -166,7 +166,8 @@ fn levels_of(game: GameId) -> u8 {
         | GameId::Halo4
         | GameId::Halo2Amp
         | GameId::CampaignEvolved
-        | GameId::Halo5 => 1,
+        | GameId::Halo5
+        | GameId::HaloCeSpeartest => 1,
     }
 }
 

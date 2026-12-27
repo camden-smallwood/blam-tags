@@ -239,7 +239,8 @@ fn dead_biped(definition: &ObjectDefinition, chain: &AnimationGraphChain) -> Res
         | GameId::HaloReach
         | GameId::Halo4
         | GameId::CampaignEvolved
-        | GameId::Halo5 => {
+        | GameId::Halo5
+        | GameId::HaloCeSpeartest => {
             idle(chain, definition.kind).map_or(RestBase::Default, |clip| RestBase::Held { clip, frame: HeldFrame::First })
         }
     }
@@ -263,7 +264,8 @@ fn death_clip(game: GameId, chain: &AnimationGraphChain) -> Option<RestBase> {
         | GameId::HaloReach
         | GameId::Halo4
         | GameId::CampaignEvolved
-        | GameId::Halo5 => None,
+        | GameId::Halo5
+        | GameId::HaloCeSpeartest => None,
     }?;
     Some(RestBase::Held { clip, frame: HeldFrame::FromEnd(4) })
 }
@@ -314,7 +316,7 @@ fn device(definition: &ObjectDefinition, chain: &AnimationGraphChain) -> RestBas
         GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::CampaignEvolved => {
             (chain.find("device:position"), chain.find("device:power"))
         }
-        GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 => {
+        GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 | GameId::HaloCeSpeartest => {
             let position = chain
                 .find("position")
                 .or_else(|| chain.find_action(ANY, ANY, ANY, "position"))
@@ -341,7 +343,7 @@ fn rest_overlays(definition: &ObjectDefinition, chain: &AnimationGraphChain, bas
     let vehicle = definition.kind == ObjectType::Vehicle;
     let mut overlays = Vec::new();
     match definition.game {
-        GameId::HaloCe => {}
+        GameId::HaloCe | GameId::HaloCeSpeartest => {}
         GameId::Halo2 => {
             object_overlays(chain, &mut overlays);
             if vehicle {
@@ -406,7 +408,7 @@ fn function_overlays(game: GameId, chain: &AnimationGraphChain, base: ClipRef, o
     let Some(group) = graph.overlay_groups.get(usize::from(group)) else { return };
     let speed_goes_first = match game {
         GameId::HaloReach | GameId::CampaignEvolved => false,
-        GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 => true,
+        GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 | GameId::HaloCeSpeartest => true,
         GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst => return,
     };
     let mut found: Vec<(u8, RestOverlay)> = Vec::with_capacity(group.functions.len());
@@ -491,7 +493,7 @@ pub(crate) fn stored_poses(
     warnings: &mut Vec<String>,
 ) {
     match m.game {
-        GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => return,
+        GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => return,
         GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp => {}
     }
     let clips = ObjectClips::new(tags);

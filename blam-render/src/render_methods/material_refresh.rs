@@ -148,7 +148,7 @@ pub fn refresh_materials(cx: &MaterialBuild<'_>, world: &LevelAssets, read: &Tag
 fn wants_scope_camera(game: GameId, shader: &SurfaceShader) -> bool {
     let has_scope_stage = match game {
         GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach => true,
-        GameId::HaloCe | GameId::Halo2 | GameId::Halo2Amp | GameId::Halo4 | GameId::CampaignEvolved | GameId::Halo5 => false,
+        GameId::HaloCe | GameId::Halo2 | GameId::Halo2Amp | GameId::Halo4 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => false,
     };
     match shader {
         SurfaceShader::Method(form) => has_scope_stage && form.method.flags.contains(GlobalRenderMethodFlags::CalculateZCamera),

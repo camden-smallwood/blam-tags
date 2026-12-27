@@ -121,7 +121,7 @@ impl FlockInstance {
         let of_layer: fn(&ScenarioLayers, &OpenLayer) -> Vec<FlockInstance> = match layers.game() {
             GameId::HaloCe => return Vec::new(),
             GameId::Halo2 => |_, layer| halo2_flocks(layer),
-            GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => palette_flocks,
+            GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => palette_flocks,
         };
         let mut flocks: Vec<FlockInstance> = layers.sources(Category::Ai).flat_map(|layer| of_layer(layers, layer)).collect();
         let mut known: HashMap<TagReference, bool> = HashMap::new();

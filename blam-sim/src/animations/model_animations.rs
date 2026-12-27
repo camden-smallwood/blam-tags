@@ -169,7 +169,7 @@ fn unusable(cx: &BuildContext<'_>, why: impl Into<Arc<str>>) -> TagLoadError {
 
 fn merges(game: GameId) -> bool {
     match game {
-        GameId::HaloCe | GameId::Halo2 => false,
+        GameId::HaloCe | GameId::HaloCeSpeartest | GameId::Halo2 => false,
         GameId::Halo2Amp | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach
         | GameId::Halo4 | GameId::CampaignEvolved | GameId::Halo5 => true,
     }
@@ -285,6 +285,8 @@ impl AnimationGraphChain {
     pub fn idle(&self, kind: ObjectType, roll: &mut Random) -> Option<ClipRef> {
         let head = if self.game == GameId::HaloCe {
             animation_data_halo1::idle(self, kind)
+        } else if self.game == GameId::HaloCeSpeartest {
+            animation_data_halo1::speartest_idle(self, kind)
         } else {
             let named = || self.find("idle").or_else(|| self.find_action(ANY, ANY, ANY, "idle"));
             match kind {
@@ -325,7 +327,7 @@ impl AnimationGraphChain {
                 name: if entry.name.is_empty() { format!("animation {}", clip.clip) } else { entry.name.clone() },
                 frame_count: entry.frame_count,
                 kind: JmaKind::from_kinds(entry.kind, entry.movement, entry.world_relative).extension(),
-                playable: entry.frame_count > 0 && (self.game == GameId::HaloCe || entry.data.at.is_some()),
+                playable: entry.frame_count > 0 && (matches!(self.game, GameId::HaloCe | GameId::HaloCeSpeartest) || entry.data.at.is_some()),
             })
         }).collect()
     }
@@ -414,6 +416,7 @@ impl AnimationGraphChain {
         use blam_tags::animation::name::base_state_candidates;
         let entry = self.get(clip)?;
         if self.game == GameId::HaloCe { return animation_data_halo1::idle_beneath(self, &entry.name); }
+        if self.game == GameId::HaloCeSpeartest { return animation_data_halo1::speartest_beneath(self, clip); }
         let name = AnimationName::parse(&entry.name);
         let is_base = |id| id != clip && self.get(id).is_some_and(|base| {
             base.kind == AnimationType::Base && base.frame_count > 0

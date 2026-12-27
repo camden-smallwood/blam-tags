@@ -350,7 +350,8 @@ fn asks_the_type(game: Option<GameId>) -> bool {
             | GameId::HaloReach
             | GameId::Halo4
             | GameId::CampaignEvolved
-            | GameId::Halo5,
+            | GameId::Halo5
+            | GameId::HaloCeSpeartest,
         )
         | None => false,
     }
@@ -389,7 +390,8 @@ fn alpha_reads_black(game: Option<GameId>) -> bool {
             | GameId::HaloReach
             | GameId::Halo4
             | GameId::CampaignEvolved
-            | GameId::Halo5,
+            | GameId::Halo5
+            | GameId::HaloCeSpeartest,
         )
         | None => true,
     }
@@ -487,13 +489,13 @@ impl TextureSource for StoredBitmap {
         let decoded = usize::from(image.width).saturating_mul(usize::from(image.height)).saturating_mul(faces).saturating_mul(16) / 3;
         let input = match &pixels.encoding {
             PixelEncoding::Tiled(tiling) => pixels.at.len().saturating_add(tiling.secondary.as_ref().map_or(0, TagDataAt::len)),
-            PixelEncoding::Plain | PixelEncoding::Plate { .. } => pixels.at.len(),
+            PixelEncoding::Plain | PixelEncoding::BigEndian(_) | PixelEncoding::Plate { .. } => pixels.at.len(),
         };
         let written = match (&pixels.encoding, self.upload(&pixels.encoding, format, image.curve.get())) {
             (PixelEncoding::Plain, UploadAs::Stored(_)) => 0,
             (PixelEncoding::Tiled(_), UploadAs::Stored(_)) => input,
             (PixelEncoding::Tiled(_), UploadAs::Decoded(_)) => input.saturating_add(decoded),
-            (PixelEncoding::Plate { .. }, _) | (_, UploadAs::Decoded(_)) => decoded,
+            (PixelEncoding::BigEndian(_) | PixelEncoding::Plate { .. }, _) | (_, UploadAs::Decoded(_)) => decoded,
         };
         input.saturating_add(written)
     }
@@ -513,8 +515,9 @@ impl StoredBitmap {
         let texels = if self.view.signed { ImageTexels::Signed } else { rules.texels(format, curve) };
         match encoding {
             PixelEncoding::Plain | PixelEncoding::Tiled(_) => upload_format(format, texels, rules),
-            // The plate holds other pixels than the format says.
-            PixelEncoding::Plate { .. } => UploadAs::Decoded(rgba8_format(texels)),
+            // The plate holds other pixels than the format says, and no card
+            // reads big-endian texels.
+            PixelEncoding::BigEndian(_) | PixelEncoding::Plate { .. } => UploadAs::Decoded(rgba8_format(texels)),
         }
     }
 
@@ -558,6 +561,15 @@ impl StoredBitmap {
                 self.converted(self.data(&pixels.at.part(range))?, &levels, wanted, upload)?
             }
             PixelEncoding::Tiled(tiling) => self.untiled(tiling, &levels, &layers, upload)?,
+            // Halo CE's 1999 tools make flat pictures only: one layer.
+            PixelEncoding::BigEndian(_) => {
+                let (UploadAs::Stored(format) | UploadAs::Decoded(format)) = upload;
+                let mut out = Packed::new(levels.len(), levels.iter().map(rgba_bytes))?;
+                for (index, level) in levels.iter().enumerate() {
+                    out.put(index, pack_rgba8(decode_level(level, &self.data(&level.at)?).map_err(decode_fault)?.rgba, format));
+                }
+                (format, TextureBytes::Owned(out.bytes), out.parts)
+            }
             PixelEncoding::Plate { .. } => {
                 let sheet = self.data(&pixels.at)?;
                 let (UploadAs::Stored(format) | UploadAs::Decoded(format)) = upload;

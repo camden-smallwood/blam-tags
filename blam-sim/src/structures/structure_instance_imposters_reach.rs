@@ -178,7 +178,7 @@ impl ImposterRule {
             // Halo 2 Anniversary multiplayer runs Halo 4's imposter build and
             // renderer (`c_imposter_renderer::render` A 0x14089F800 is Halo 4's).
             GameId::Halo4 | GameId::Halo2Amp => Some(Self::Halo4),
-            GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::CampaignEvolved | GameId::Halo5 => None,
+            GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => None,
         }
     }
 

@@ -411,7 +411,31 @@ impl TagFile {
     /// written as it is held.
     pub fn write<P: AsRef<Path>>(&self, path: P) -> std::io::Result<()> {
         let bytes = self.write_to_bytes()?;
-        replace_file_with_bytes(path.as_ref(), &bytes, Commit::Rename)
+        replace_file_with_bytes(path.as_ref(), &self.named_for(path.as_ref(), &bytes)?, Commit::Rename)
+    }
+
+    /// The name a Speartest tag's file header gives it, by which other tags
+    /// refer to it; `None` for every other tag, which goes by its path.
+    pub fn speartest_name(&self) -> Option<String> {
+        match &self.container {
+            TagContainer::Classic { engine: ClassicEngine::HaloCeSpeartest, header } => {
+                crate::tag_files::tag_files_dx9::header_name(header)
+            }
+            _ => None,
+        }
+    }
+
+    /// This tag's encoded `bytes` as the file at `path` holds them. A Speartest
+    /// tag's header names the tag, so a tag saved under a new name takes it;
+    /// every other tag's bytes are the same anywhere.
+    fn named_for<'b>(&self, path: &Path, bytes: &'b [u8]) -> std::io::Result<std::borrow::Cow<'b, [u8]>> {
+        if self.classic_engine() != Some(ClassicEngine::HaloCeSpeartest) {
+            return Ok(bytes.into());
+        }
+        let name = crate::tag_files::tag_files_dx9::speartest_name(path)?;
+        let mut bytes = bytes.to_vec();
+        crate::tag_files::tag_files_dx9::set_header_name(&mut bytes, &name);
+        Ok(bytes.into())
     }
 
     /// Write to a temporary file, verify it can be parsed again, then rename
@@ -448,6 +472,7 @@ impl TagFile {
     /// read back out of it. A file another program puts at `path` right after
     /// therefore does not match it, and is noticed.
     pub fn save(&self, path: &Path, bytes: &[u8]) -> std::io::Result<TagFileStamp> {
+        let bytes = &*self.named_for(path, bytes)?;
         create_parent_dir(path)?;
         // The freshly written temp file must parse before it replaces the
         // original: a bad encode must never clobber the user's tag on disk.
@@ -604,19 +629,27 @@ impl TagFile {
     /// The refusals are the encoder's own: a big-endian MCC tag (the MCC
     /// writer emits little-endian chunks only), and a Halo 5 tag edited in a
     /// way its native file cannot take (a block or data field resized, a
-    /// reference, string id or resource changed). Classic tags always encode.
+    /// reference, string id or resource changed). Other classic tags always encode.
     /// This is about the bytes, not about saving: a tag from a monolithic build
     /// encodes but is never saved, which [`TagFile::unsaveable_reason`]
-    /// answers.
+    /// answers. A Speartest tag is refused for a reference whose name does not
+    /// fit its 32 bytes, or a block of more elements than 16 bits count.
     pub fn check_writable(&self) -> std::io::Result<()> {
         #[cfg(feature = "halo5")]
         if let TagContainer::Halo5(native) = &self.container {
             return native.check(self);
         }
-        if matches!(self.container, TagContainer::Classic { .. }) {
-            return Ok(());
+        if let TagContainer::Classic { engine, .. } = &self.container {
+            return self.check_classic(*engine);
         }
         self.refuse_big_endian()
+    }
+
+    fn check_classic(&self, engine: ClassicEngine) -> std::io::Result<()> {
+        if engine != ClassicEngine::HaloCeSpeartest {
+            return Ok(());
+        }
+        crate::tag_files::tag_files_dx9::check_speartest(&self.main_stream.layout, &self.main_stream.data)
     }
 
     /// Serialize this tag to a `Vec<u8>`. Mirrors [`TagFile::write`];
@@ -630,6 +663,7 @@ impl TagFile {
         // Classic (Halo CE / H2) tags serialize as flat bytes with a
         // reconstructed 64-byte header — no MCC chunking.
         if let TagContainer::Classic { engine, header } = &self.container {
+            self.check_classic(*engine)?;
             return Ok(crate::tag_files::tag_files_dx9::write_classic_tag(self, *engine, header));
         }
         self.refuse_big_endian()?;

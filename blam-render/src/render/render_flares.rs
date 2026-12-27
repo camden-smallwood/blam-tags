@@ -114,7 +114,7 @@ impl FlareVisibilityRule {
             GameId::Halo4 | GameId::Halo2Amp => (ExpectedSamples::Halo4, 0.05),
             GameId::HaloCe => (ExpectedSamples::Halo1, 0.0),
             GameId::Halo2 => (ExpectedSamples::Halo2, 0.0),
-            GameId::CampaignEvolved | GameId::Halo5 => (ExpectedSamples::Area, 0.0),
+            GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => (ExpectedSamples::Area, 0.0),
         };
         let test = if lens.flags.no_occlusion_test {
             FlareTest::None
@@ -198,7 +198,7 @@ impl FlareVisibilityRule {
     fn fewest(game: GameId) -> f32 {
         match game {
             GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp => 10.0,
-            GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::CampaignEvolved | GameId::Halo5 => 1.0,
+            GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => 1.0,
         }
     }
 
@@ -363,7 +363,7 @@ impl FlareFeature {
         let level = cx.level.map(|level| match game {
             GameId::HaloCe => LevelFlares::Ce(CeLevelFlares::load(level, cx.tags, &mut notes)),
             GameId::Halo2 => LevelFlares::H2(Halo2LevelFlares::load(level, cx.tags, &mut notes)),
-            GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => {
+            GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => {
                 LevelFlares::Later(LaterLevelFlares::load(level, cx.tags))
             }
         });
@@ -383,7 +383,8 @@ impl FlareFeature {
                     let tag = reflection.bitmap.as_ref().or(definition.bitmap.as_ref())?;
                     let tag = cx.tags.noted(cx.tags.key(tag))?;
                     let image = textures.get(cx.tags, &BitmapUse::Tag(tag), u32::from(image), TextureKind::D2, SamplerState::LINEAR_CLAMP)?;
-                    let depth_tested = definition.rules.math == FlareMath::Halo2 && reflection.flags.occluded_by_solid_objects;
+                    let hidden = matches!(definition.rules.math, FlareMath::Halo2 | FlareMath::Speartest);
+                    let depth_tested = hidden && reflection.flags.occluded_by_solid_objects;
                     let source = shaders.source(QuadLook::Flare { depth_tested }, image, None)?;
                     let key = program.key(sink, &source);
                     if !slots.iter().any(|&(known, _)| known == key) {
@@ -415,7 +416,7 @@ impl FlareFeature {
 
     /// `lights`: Halo 3 and ODST submit a light's flare from the lights the view
     /// collected and from no other.
-    fn view_of(&self, cx: &ViewContext<'_>, sky: Option<u16>, sky_fade: f32, lights: Option<&CollectedLights>) -> FlaresView {
+    pub(crate) fn view_of(&self, cx: &ViewContext<'_>, sky: Option<u16>, sky_fade: f32, lights: Option<&CollectedLights>) -> FlaresView {
         let view = &cx.input.view;
         let mut draws = Vec::new();
         let mut quads = QuadList::default();
@@ -716,6 +717,18 @@ impl FlareFeature {
         count.reads.push((TargetRef::Depth, Read::Sample));
         out.push(slot, count);
 
+        let color = match self.game {
+            GameId::HaloCe | GameId::Halo2 | GameId::HaloCeSpeartest => TargetRef::Ldr,
+            GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => TargetRef::Hdr,
+        };
+        if let Some(stage) = self.draw_stage(flares, view, color, warm) {
+            out.push(slot, StageDesc { reads: vec![(COUNTS, Read::Material)], ..stage });
+        }
+    }
+
+    /// The stage that draws the quads of `flares` into `color`; `None` where
+    /// there are none. `warm`: every look, whether it has a quad or not.
+    pub(crate) fn draw_stage(&self, flares: &FlaresView, view: &View, color: TargetRef, warm: bool) -> Option<StageDesc> {
         let mut indices = ViewIndices::default();
         let mut instances = Vec::new();
         for &(key, slot) in &self.slots {
@@ -734,7 +747,7 @@ impl FlareFeature {
             }
         }
         if instances.is_empty() {
-            return;
+            return None;
         }
         // Runs are searched by (instance, part), not by material order.
         indices.runs.sort_unstable_by_key(|&(slot, part, _)| (slot, part));
@@ -745,17 +758,12 @@ impl FlareFeature {
             indices: Some(Arc::new(indices)),
             ..DrawStage::default()
         };
-        let color = match self.game {
-            GameId::HaloCe | GameId::Halo2 => TargetRef::Ldr,
-            GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => TargetRef::Hdr,
-        };
-        out.push(slot, StageDesc {
+        Some(StageDesc {
             targets: TargetSet { color: vec![color], depth: Some(TargetRef::Depth), ..TargetSet::default() },
-            reads: vec![(COUNTS, Read::Material)],
             depth_read_only: true,
             view: Some(Arc::new(StageView { view: *view, visible: Some(VisibleSet::new(instances, Vec::new())), viewport: None })),
             ..StageDesc::draw(StageId::Flares, draw)
-        });
+        })
     }
 }
 

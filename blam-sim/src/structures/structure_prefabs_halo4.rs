@@ -433,7 +433,8 @@ pub(crate) fn structure_prefab_merge_halo4_with_dependencies(
         | GameId::Halo3Odst
         | GameId::HaloReach
         | GameId::CampaignEvolved
-        | GameId::Halo5 => return None,
+        | GameId::Halo5
+        | GameId::HaloCeSpeartest => return None,
     }
     let inputs = &model.merge_inputs;
     let mut merge = StructurePrefabMerge {

@@ -550,7 +550,8 @@ fn lights_once(effect: &EffectDefinition, event: usize, every_pass: bool) -> boo
         | GameId::Halo4
         | GameId::Halo2Amp
         | GameId::CampaignEvolved
-        | GameId::Halo5 => {}
+        | GameId::Halo5
+        | GameId::HaloCeSpeartest => {}
     }
     let start = usize::from(effect.loop_start.unwrap_or(0));
     let same_event_again = effect.flags.parallel_events || effect.events.len().saturating_sub(start) <= 1 || event < start;
@@ -595,7 +596,8 @@ fn given_scales(game: GameId, source: &Source, scales: [FunctionValue; 2], type_
             | GameId::Halo4
             | GameId::Halo2Amp
             | GameId::CampaignEvolved
-            | GameId::Halo5,
+            | GameId::Halo5
+            | GameId::HaloCeSpeartest,
             _,
         ) => scales,
     }

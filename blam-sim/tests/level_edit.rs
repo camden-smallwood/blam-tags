@@ -168,7 +168,7 @@ struct Rolled {
 fn rolls_by_unique_id(game: GameId) -> bool {
     match game {
         GameId::HaloCe | GameId::Halo2 => false,
-        GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => true,
+        GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => true,
     }
 }
 

@@ -164,7 +164,7 @@ fn read_levels(root: &TagStruct<'_>, game: Option<GameId>, loads: [bool; 4]) -> 
             let first = postprocess(loads, ranges()).into_iter().next();
             (first.map(|level| DecoratorLevel { lod: DecoratorLod::WHOLE, ..level }).into_iter().collect(), 0.0)
         }
-        Some(GameId::Halo3 | GameId::Halo3Odst | GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5)
+        Some(GameId::Halo3 | GameId::Halo3Odst | GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest)
         | None => {
             let lod = DecoratorLod::over(root.real("start fade"), root.real("end fade"));
             (vec![DecoratorLevel { model: Some(0), lod }], 0.0)
@@ -255,7 +255,7 @@ fn translucency(t: f32) -> [f32; 4] {
 fn lobe_light(game: Option<GameId>) -> bool {
     match game {
         Some(GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp) => true,
-        Some(GameId::Halo3 | GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5) | None => false,
+        Some(GameId::Halo3 | GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest) | None => false,
     }
 }
 
@@ -278,7 +278,7 @@ fn read_decimation(root: &TagStruct<'_>, game: Option<GameId>) -> Option<Decimat
         Some(GameId::Halo4) => {
             (speed != 0.0 && asked()).then(|| Decimation::Halo4 { speed, start_distance, floor: root.real("decimate to") / 100.0 })
         }
-        Some(GameId::Halo2Amp | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5)
+        Some(GameId::Halo2Amp | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest)
         | None => None,
     }
 }

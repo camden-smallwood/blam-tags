@@ -316,7 +316,8 @@ impl ObjectLocationRetry {
             | GameId::Halo4
             | GameId::Halo2Amp
             | GameId::CampaignEvolved
-            | GameId::Halo5 => ObjectLocationRetry::SoftSurfaceSink,
+            | GameId::Halo5
+            | GameId::HaloCeSpeartest => ObjectLocationRetry::SoftSurfaceSink,
         }
     }
 

@@ -14,6 +14,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::game::Game;
+use crate::jms::generation::Halo1Permutation;
 use crate::paths::tag_ref_path;
 use crate::{AssFile, AssObjectPayload, JmsFile, TagFile};
 
@@ -250,6 +251,79 @@ pub fn emit_ce_bsp_jms(
     items.push((cpath, format!("[collision] {}", jms_summary(&coll))));
 
     Ok(items)
+}
+
+/// One of the files [`render_jms_files`] makes of a render model.
+#[derive(Debug)]
+pub struct RenderJms {
+    /// The permutation the file is named for; `None` for one that labels them
+    /// all inside.
+    pub permutation: Option<String>,
+    pub jms: JmsFile,
+}
+
+/// What [`render_jms_files`] makes of a render model.
+#[derive(Debug, Default)]
+pub struct RenderJmsFiles {
+    pub files: Vec<RenderJms>,
+    /// What did not carry over.
+    pub warnings: Vec<String>,
+}
+
+impl RenderJmsFiles {
+    fn one(jms: JmsFile, warnings: Vec<String>) -> Self {
+        Self { files: vec![RenderJms { permutation: None, jms }], warnings }
+    }
+}
+
+/// The JMS files that hold a render model at JMS `version`.
+///
+/// The versions up to 8200 take a permutation from the file's name, so there is
+/// a file for each; from 8205 on one file, named for none, labels them all.
+/// `tag` may be of either side: what it lacks is made from what it has
+/// ([`crate::jms::generation`]).
+pub fn render_jms_files(tag: &TagFile, version: u16) -> Result<RenderJmsFiles, ExtractError> {
+    let by_file = version <= 8200;
+    let game = Game::of(tag);
+    let (files, mut warnings) = match game {
+        Game::Halo1 => {
+            let mut files = Vec::new();
+            for name in JmsFile::gbxmodel_permutation_names(tag) {
+                let jms = JmsFile::from_gbxmodel_permutation(tag, Some(&name))?;
+                files.push(Halo1Permutation { name, jms });
+            }
+            if !by_file {
+                let (jms, warnings) = JmsFile::merge_halo1_permutations(&files);
+                return Ok(RenderJmsFiles::one(jms, warnings));
+            }
+            (files, Vec::new())
+        }
+        Game::Halo2 | Game::Halo3 => {
+            let jms = match game {
+                Game::Halo2 => JmsFile::from_h2_render_model(tag)?,
+                _ => JmsFile::from_render_model(tag)?,
+            };
+            if !by_file {
+                return Ok(RenderJmsFiles::one(jms, Vec::new()));
+            }
+            jms.split_for_halo1()
+        }
+    };
+    let nodes = files.first().map_or(0, |file| file.jms.nodes.len());
+    if version > 8198 && nodes > 64 {
+        warnings.push(format!("{nodes} nodes: Halo CE's MCC tool takes 64"));
+    }
+    let named = |file: Halo1Permutation| {
+        let stem = file.file_name().trim_end_matches(".jms").to_owned();
+        RenderJms { permutation: Some(stem), jms: file.jms }
+    };
+    Ok(RenderJmsFiles { files: files.into_iter().map(named).collect(), warnings })
+}
+
+/// The JMS version `tag`'s own tools read: 8198 for a 1999 Speartest tag, else
+/// its game's.
+pub fn own_jms_version(tag: &TagFile) -> u16 {
+    if tag.speartest_name().is_some() { 8198 } else { Game::of(tag).jms_version() }
 }
 
 /// An extracted model file's path: nested `<out_root>/<stem>/<kind>/<stem>.<EXT>`

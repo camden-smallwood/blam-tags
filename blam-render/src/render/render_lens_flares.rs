@@ -9,6 +9,8 @@ pub(super) fn patches(lens: &LensFlareDefinition, input: &FlareInput, view: &Vie
     match lens.rules.math {
         FlareMath::Halo1 => return super::render_lens_flares_halo1::patches(lens, input, view),
         FlareMath::Halo2 => return super::render_lens_flares_halo2::patches(lens, input, view),
+        // Tested against no picture.
+        FlareMath::Speartest => return [None, None],
         FlareMath::Later => {}
     }
     let frame = view_frame_of(view);

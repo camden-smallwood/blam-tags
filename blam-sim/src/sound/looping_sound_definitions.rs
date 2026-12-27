@@ -385,7 +385,7 @@ struct StoredForLoad<'a> {
 ///   ([`wwise_loop_maximum_radius`]).
 fn looping_sound_postprocess(definition: &mut LoopingSoundDefinition, stored: &StoredForLoad<'_>) {
     match definition.game {
-        GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::Halo5 => {}
+        GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::Halo5 | GameId::HaloCeSpeartest => {}
         GameId::HaloReach | GameId::CampaignEvolved => apply_master_track(stored.master_marker_track, definition),
         GameId::Halo4 | GameId::Halo2Amp => {
             apply_master_track(stored.master_marker_track, definition);

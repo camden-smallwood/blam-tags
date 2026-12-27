@@ -259,14 +259,14 @@ pub fn choose_permutation(sound: &SoundDefinition, request: &SelectionRequest, h
         // Reach: pitch → slots → one skip draw at a start, slots and skip
         // at a wrap (reach-rows.md, reach-unequal.md: 108 + 121 selections
         // matched).
-        (DrawStage::LoopStart, GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5) => Some(random.range(low, high)),
+        (DrawStage::LoopStart, GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest) => Some(random.range(low, high)),
         (DrawStage::Impulse, GameId::Halo2) => {
             // `0x42FBA0`: the gain variance first, one-sided.
             gain_draw = Some(random.real());
             Some(random.range(low, high))
         }
         (DrawStage::Impulse, GameId::HaloReach) => Some(random.range(low, high)),
-        (DrawStage::Impulse, GameId::HaloCe | GameId::Halo3 | GameId::Halo3Odst | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5) => None,
+        (DrawStage::Impulse, GameId::HaloCe | GameId::Halo3 | GameId::Halo3Odst | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest) => None,
     };
     // Every title passes NONE for a new track sound, even if this definition
     // played on a previous one (CE 0x881AF1). Its permutation history is
@@ -300,7 +300,7 @@ pub fn choose_permutation(sound: &SoundDefinition, request: &SelectionRequest, h
         let slot = match request.game {
             GameId::HaloCe => select_halo1(&range.permutations, &eligible, mask, previous, skip, random, &mut trace),
             GameId::HaloReach if request.in_order => select_in_order(&range.permutations, &eligible, mask, previous, skip, random, &mut trace),
-            GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => select_classic(&range.permutations, &eligible, mask, previous, skip, random, &mut trace),
+            GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => select_classic(&range.permutations, &eligible, mask, previous, skip, random, &mut trace),
         };
         eligible.get(slot).copied().ok_or(SilenceReason::MissingMedia)?
     };
@@ -1052,7 +1052,7 @@ mod tests {
             let drawn = match game {
                 GameId::HaloCe => 1200.0 * ((-100.0f32 / 1200.0).exp2() + ((100.0f32 / 1200.0).exp2() - (-100.0f32 / 1200.0).exp2()) * real).log2(),
                 GameId::HaloReach => -100.0 + 200.0 * real,
-                GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => -100.0,
+                GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => -100.0,
             };
             assert_eq!(usize::from(chosen.permutation), manual.slot(5), "{game:?}: one pitch step, then the slot");
             assert!((chosen.pitch_cents - (1200.0 + drawn)).abs() < 1e-2, "{game:?}: {}", chosen.pitch_cents);

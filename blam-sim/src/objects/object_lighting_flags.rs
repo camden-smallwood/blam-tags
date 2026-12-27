@@ -145,7 +145,7 @@ impl ObjectLightingFlags {
                 out.sky_lighting = model_flag("model use sky lighting");
                 out.read_probe_flags(flag, model_flag);
             }
-            GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 => {
+            GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 | GameId::HaloCeSpeartest => {
                 out.probes_only = flag("object samples lightprobes only");
                 out.own_static_lightmap_only = flag("object uses only own static lightmap");
                 out.read_probe_flags(flag, model_flag);

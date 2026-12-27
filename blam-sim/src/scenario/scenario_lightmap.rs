@@ -417,7 +417,7 @@ impl LightmapValidity {
                     && self.material_count
                     && self.bitmaps
             }
-            GameId::CampaignEvolved | GameId::Halo5 => false,
+            GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => false,
         }
     }
 
@@ -502,7 +502,7 @@ impl Family {
             GameId::Halo3 | GameId::Halo3Odst => Some(Self::Halo3),
             GameId::HaloReach => Some(Self::Reach),
             GameId::Halo4 | GameId::Halo2Amp => Some(Self::Halo4),
-            GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => None,
+            GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => None,
         }
     }
 }
@@ -1340,7 +1340,8 @@ impl RuntimeTag for LightmapBsp {
             | GameId::Halo4
             | GameId::Halo2Amp
             | GameId::CampaignEvolved
-            | GameId::Halo5 => {
+            | GameId::Halo5
+            | GameId::HaloCeSpeartest => {
                 let family = Family::of(game).ok_or_else(unusable)?;
                 read_lbsp(cx, &cx.own_skim()?.root(), family, game)?
             }
@@ -1456,7 +1457,7 @@ pub fn cluster_part_lighting(
                 lightmap.clusters.get(cluster).map_or(LightmapRecordKind::PerPixel, |r| r.kind)
             }
         }
-        GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => {
+        GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => {
             if is_foliage(material) {
                 LightmapRecordKind::DefaultSky
             } else if part.flags.per_vertex_lightmap_part {

@@ -219,7 +219,7 @@ fn posed_node_local(bind_nodes: &[[f32; 12]], pose: Option<&[[f32; 4]]>, node: u
 fn family_sphere(game: GameId) -> bool {
     match game {
         GameId::HaloCe | GameId::Halo2 => false,
-        GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 => true,
+        GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 | GameId::HaloCeSpeartest => true,
         GameId::CampaignEvolved => false,
     }
 }
@@ -244,7 +244,8 @@ fn waits_at(game: GameId, position: f32) -> bool {
         | GameId::Halo4
         | GameId::Halo2Amp
         | GameId::CampaignEvolved
-        | GameId::Halo5 => position == 0.0,
+        | GameId::Halo5
+        | GameId::HaloCeSpeartest => position == 0.0,
     }
 }
 
@@ -1697,7 +1698,7 @@ impl Idle {
         }
         let rerolls = match game {
             GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved => false,
-            GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 => true,
+            GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 | GameId::HaloCeSpeartest => true,
         };
         let mut sample = animator.samples.get(&self.playing)?;
         while rerolls && sample.clip.loop_frame == 0 && age >= self.next_loop {
@@ -1911,7 +1912,7 @@ fn power_channel_clock(game: GameId, device: Option<DeviceRest>, power_moved: bo
     let power = device.map_or(1.0, |device| device.power);
     match game {
         GameId::HaloCe => PlaybackClock::SkyOverlay { phase: power },
-        GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 => {
+        GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 | GameId::HaloCeSpeartest => {
             PlaybackClock::Ratio(if power_moved { power } else { 0.0 })
         }
         GameId::CampaignEvolved => PlaybackClock::Ratio(power),
@@ -1936,7 +1937,7 @@ fn early_overlay(animator: &Animator, overlay: &PreparedOverlay, game: GameId) -
     let clip = animator.chain.clip(overlay.id);
     let speed_goes_first = match game {
         GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::CampaignEvolved => false,
-        GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 => true,
+        GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 | GameId::HaloCeSpeartest => true,
     };
     !matches!(overlay.drive, OverlayDrive::Fixed(_)) && clip.kind != AnimationType::Replacement
         && (clip.has_events || (speed_goes_first && matches!(overlay.drive, OverlayDrive::Speed { .. })))

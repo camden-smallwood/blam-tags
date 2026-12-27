@@ -282,7 +282,7 @@ fn activates_by_pvs(game: GameId, path: &str) -> bool {
         GameId::Halo3 | GameId::Halo3Odst => true,
         GameId::HaloReach => !lies_in(&[r"levels\firefight\", r"levels\dlc\ff_unearthed", r"levels\dlc\cex_ff_halo"]),
         GameId::Halo4 | GameId::Halo2Amp => !lies_in(&[r"levels\multi\", r"levels\firefight\"]),
-        GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => false,
+        GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => false,
     }
 }
 

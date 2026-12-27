@@ -43,7 +43,8 @@ use crate::objects::object_definitions::{AttachmentPolicy, ObjectAttachment, Obj
 use crate::objects::object_functions::names::FunctionName;
 use crate::objects::object_markers::{MarkerAt, MarkerFallback, MarkerRule, MarkerUse};
 use crate::objects::object_placement::{LevelObjects, ObjectIndex, ObjectOrigin, ObjectType};
-use crate::objects::widgets_halo1::WidgetDefinition;
+use crate::objects::object_definitions::SpeartestAttachment;
+use crate::objects::widgets_halo1::{AttachedEffect, SpeartestEmitter, WidgetDefinition};
 use crate::tag_files::Tags;
 use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
 use blam_tags::TagLoadError;
@@ -249,7 +250,7 @@ impl<'a> Wearer<'a> {
     /// 0x140C9E280); in Halo CE and Halo 2 it is a name like any other.
     fn attached(&self, name: &str, use_: MarkerUse) -> Vec<MarkerAt> {
         let root_is_node_zero = match self.game {
-            GameId::HaloCe | GameId::Halo2 => false,
+            GameId::HaloCe | GameId::Halo2 | GameId::HaloCeSpeartest => false,
             GameId::Halo3
             | GameId::Halo3Odst
             | GameId::HaloReach
@@ -268,7 +269,7 @@ impl<'a> Wearer<'a> {
     fn lights(&self, name: &str) -> Vec<MarkerAt> {
         let empty_is_root = match self.game {
             GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst => false,
-            GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => true,
+            GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => true,
         };
         let rule = self.rule(MarkerUse::Light);
         if !empty_is_root || !(name.is_empty() || is_root(name)) {
@@ -421,6 +422,7 @@ impl CarriedDefinitions {
                     Hung::ParticleSystem(system) => out.particle_systems.push(Arc::clone(system)),
                     Hung::ScreenEffect(screen) => out.screen_effects.push(Arc::clone(screen)),
                     Hung::CheapEmitter(emitter) => out.cheap_emitters.push(Arc::clone(emitter)),
+                    Hung::Widget(widget) => out.widgets.push(Arc::clone(widget)),
                     // An effect is started whatever its marker; a sound isn't
                     // drawn.
                     Hung::Effect(_) | Hung::Sound => {}
@@ -459,6 +461,9 @@ enum Hung {
     Tracer(Arc<TracerDefinition>),
     ParticleSystem(Arc<CeParticleSystemDefinition>),
     ScreenEffect(Arc<ScreenEffectDefinition>),
+    /// The 1999 Halo CE: an effect that repeats, a contrail or a particle
+    /// system.
+    Widget(Arc<WidgetDefinition>),
     CheapEmitter(Arc<CheapEmitterDefinition>),
     Sound,
 }
@@ -466,6 +471,29 @@ enum Hung {
 impl Hung {
     fn read(attachment: &ObjectAttachment, tags: &Tags) -> Option<Self> {
         let tag = &attachment.tag;
+        match attachment.speartest {
+            // A light is seen by its flare alone.
+            Some(SpeartestAttachment::Light(light)) => {
+                let flare: Arc<LensFlareDefinition> = form(tag, tags)?;
+                return Some(Self::Flare(Arc::new(LensFlareDefinition { attached: Some(light), ..(*flare).clone() })));
+            }
+            Some(SpeartestAttachment::Effect(rhythm)) => {
+                let WidgetDefinition::Emitter(effect) = &*form::<WidgetDefinition>(tag, tags)? else { return None };
+                let effect = SpeartestEmitter { rhythm: Some(rhythm), ..effect.clone() };
+                return Some(Self::Widget(Arc::new(WidgetDefinition::Emitter(effect))));
+            }
+            Some(SpeartestAttachment::Scaled { rhythm, scale }) => {
+                let attached = Some(AttachedEffect { marker: attachment.marker.clone(), rhythm, scale });
+                let mut widget = (*form::<WidgetDefinition>(tag, tags)?).clone();
+                match &mut widget {
+                    WidgetDefinition::Contrail(contrail) => contrail.attached = attached,
+                    WidgetDefinition::ParticleSystem(system) => system.attached = attached,
+                    _ => return None,
+                }
+                return Some(Self::Widget(Arc::new(widget)));
+            }
+            None => {}
+        }
         Some(match &tag.group?.to_be_bytes() {
             b"ligh" => Self::Light(HungLight::read(tag, tags)?),
             b"gldf" => Self::CheapLight(form(tag, tags)?),
@@ -600,7 +628,7 @@ impl DefinitionThings {
         // every other kind.
         let other_widgets = match game {
             GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst => tags.noted(tags.runtime::<OtherWidgets>(&definition.tag, &())),
-            GameId::HaloCe | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => None,
+            GameId::HaloCe | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => None,
         };
         if let Some(other) = other_widgets {
             for widget in &other.liquids {
@@ -638,6 +666,7 @@ impl DefinitionThings {
                 Hung::ParticleSystem(system) => things.particle_systems.extend(hanger.each(system, each(MarkerUse::Particles))),
                 Hung::ScreenEffect(screen) => things.screen_effects.extend(hanger.each(screen, each(MarkerUse::Particles))),
                 Hung::CheapEmitter(emitter) => things.cheap_emitters.extend(hanger.each(emitter, each(MarkerUse::Particles))),
+                Hung::Widget(widget) => things.widgets.extend(widget_place(widget, wearer).map(|at| hanger.at(widget, at))),
                 Hung::Sound => {
                     let Hanger { scales, source, policy, .. } = hanger;
                     let at = wearer.first(name, wearer.rule(MarkerUse::Sound));
@@ -694,7 +723,7 @@ fn place_cloths(definition: &ObjectDefinition, wearer: &Wearer<'_>, things: &mut
 /// on, a projectile (Ares `objects/widgets/widgets.cpp`, `widgets_new`).
 fn wears_widgets(game: GameId, kind: ObjectType) -> bool {
     match game {
-        GameId::HaloCe | GameId::Halo2 => true,
+        GameId::HaloCe | GameId::Halo2 | GameId::HaloCeSpeartest => true,
         GameId::Halo3
         | GameId::Halo3Odst
         | GameId::HaloReach
@@ -710,6 +739,9 @@ fn wears_widgets(game: GameId, kind: ObjectType) -> bool {
 /// without its first one.
 fn widget_place(widget: &WidgetDefinition, wearer: &Wearer<'_>) -> Option<MarkerAt> {
     match widget {
+        // Finds its own markers.
+        // They find their own markers.
+        WidgetDefinition::Emitter(_) | WidgetDefinition::Contrail(_) | WidgetDefinition::ParticleSystem(_) => wearer.first("", ORIGIN),
         WidgetDefinition::Glow(glow) => wearer.first(&glow.marker, ORIGIN),
         WidgetDefinition::LightVolume(volume) => wearer.first(&volume.marker, ORIGIN),
         WidgetDefinition::Lightning(lightning) => match lightning.markers.first()?.marker.as_str() {

@@ -64,7 +64,7 @@ impl LimitReading {
     fn of(game: Option<GameId>) -> Self {
         match game {
             Some(GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved) => Self::AsTagged,
-            None | Some(GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::Halo5) => Self::Negated,
+            None | Some(GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::Halo5 | GameId::HaloCeSpeartest) => Self::Negated,
         }
     }
 }

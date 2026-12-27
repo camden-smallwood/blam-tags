@@ -148,7 +148,7 @@ impl AudioRules {
             Some(GameId::Halo3Odst) => &HALO_3_ODST,
             Some(GameId::HaloReach) => &HALO_REACH,
             Some(GameId::Halo4) => &HALO_4,
-            Some(GameId::CampaignEvolved | GameId::Halo5) | None => &NEUTRAL_RULES,
+            Some(GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest) | None => &NEUTRAL_RULES,
         }
     }
 }

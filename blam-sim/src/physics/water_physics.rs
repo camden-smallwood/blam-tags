@@ -79,7 +79,7 @@ impl WaterRules {
             Some(GameId::Halo3 | GameId::Halo3Odst) => &Self::HALO3,
             Some(GameId::HaloReach) => &Self::REACH,
             Some(GameId::Halo4 | GameId::Halo2Amp) => &Self::HALO4,
-            Some(GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5) | None => &Self::PLAIN,
+            Some(GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest) | None => &Self::PLAIN,
         }
     }
 }

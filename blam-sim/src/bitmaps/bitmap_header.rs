@@ -76,7 +76,7 @@ fn pixel_id(version: &TagVersion, root: &TagStruct<'_>, header: &BitmapHeader) -
                 shape.hash(&mut hasher);
                 image.mipmap_count_excluding_highest.hash(&mut hasher);
                 match &image.pixels {
-                    Ok(StoredPixels { encoding: PixelEncoding::Plain, .. }) => {
+                    Ok(StoredPixels { encoding: PixelEncoding::Plain | PixelEncoding::BigEndian(_), .. }) => {
                         plain = true;
                         (0u8, image.pixels_offset).hash(&mut hasher);
                     }
@@ -153,7 +153,8 @@ fn bitmap_postprocess(header: &mut BitmapHeader, tags: &Tags, root: &TagStruct<'
             | GameId::HaloReach
             | GameId::Halo4
             | GameId::CampaignEvolved
-            | GameId::Halo5,
+            | GameId::Halo5
+            | GameId::HaloCeSpeartest,
         )
         | None => {}
     }

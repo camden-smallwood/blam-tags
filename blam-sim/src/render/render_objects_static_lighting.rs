@@ -224,7 +224,7 @@ impl LightBlend {
 fn met_kinds(game: GameId) -> ObjectKinds {
     let still = ObjectKinds::SCENERY.union(ObjectKinds::of(ObjectType::Machine)).union(ObjectKinds::of(ObjectType::Giant));
     match game {
-        GameId::HaloCe | GameId::CampaignEvolved | GameId::Halo5 => ObjectKinds::NONE,
+        GameId::HaloCe | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => ObjectKinds::NONE,
         GameId::Halo2 => ObjectKinds(u32::MAX),
         GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach => still,
         GameId::Halo4 | GameId::Halo2Amp => still.union(ObjectKinds::VEHICLES),
@@ -299,7 +299,7 @@ impl ObjectLighter {
             GameId::Halo3 | GameId::Halo3Odst => Some(Box::new(Halo3Lighter::new(&level, tags))),
             GameId::HaloReach => Some(Box::new(ReachLighter::new(&level, tags))),
             GameId::Halo4 | GameId::Halo2Amp => Some(Box::new(Halo4Lighter::new(&level, tags))),
-            GameId::CampaignEvolved | GameId::Halo5 => None,
+            GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => None,
         };
         let definitions = if lighting.is_some() { LightDefinitions::read(&level, tags) } else { LightDefinitions::default() };
         Self { rules: GameRules::of(Some(game)).objects.lighting, level, definitions, lighting }
@@ -473,7 +473,7 @@ pub fn studio_light(game: GameId, angle: f32) -> ObjectLight {
         }
         GameId::HaloReach => ObjectLight::Reach(Arc::new(reach::studio_light(angle))),
         GameId::Halo4 | GameId::Halo2Amp => ObjectLight::Halo4(Arc::new(halo4::studio_light())),
-        GameId::CampaignEvolved | GameId::Halo5 => ObjectLight::None,
+        GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => ObjectLight::None,
     }
 }
 
@@ -1093,7 +1093,7 @@ fn interior_materials(game: GameId, tags: &Tags) -> BTreeSet<String> {
             let materials = root.elements("materials");
             materials.iter().filter(|material| material.has_flag("flags", "rad xfer interior")).map(|material| material.string_id("name").to_ascii_lowercase()).collect()
         }
-        GameId::HaloCe | GameId::Halo2 | GameId::Halo2Amp | GameId::Halo4 | GameId::CampaignEvolved | GameId::Halo5 => BTreeSet::new(),
+        GameId::HaloCe | GameId::Halo2 | GameId::Halo2Amp | GameId::Halo4 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => BTreeSet::new(),
     }
 }
 

@@ -113,6 +113,7 @@ pub(crate) fn particle_sprite(particle: &CeParticle, screen: &Screen, share: f32
     Some(CeSprite {
         corners: [corner(left, bottom), corner(right, bottom), corner(left, top), corner(right, top)],
         color: [red, green, blue, alpha.clamp(0.0, 1.0)],
+        right_color: None,
         normal: view.forward.map(|axis| -axis),
         center,
         image: u16::try_from(sprite.image).ok()?,

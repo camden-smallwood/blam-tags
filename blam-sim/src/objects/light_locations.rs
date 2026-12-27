@@ -162,7 +162,8 @@ fn most_clusters(game: GameId) -> usize {
         | GameId::HaloReach
         | GameId::Halo4
         | GameId::CampaignEvolved
-        | GameId::Halo5 => MAXIMUM_CLUSTERS_PER_OBJECT,
+        | GameId::Halo5
+        | GameId::HaloCeSpeartest => MAXIMUM_CLUSTERS_PER_OBJECT,
     }
 }
 

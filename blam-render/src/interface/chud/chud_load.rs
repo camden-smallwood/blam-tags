@@ -363,7 +363,7 @@ fn text_versions(
                 }
             }
         }
-        Some(GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5) | None => {
+        Some(GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest) | None => {
             file(r"maps\fonts\font_package_x3.bin");
             file(r"maps\fonts\font_package.bin");
         }

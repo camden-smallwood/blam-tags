@@ -1260,7 +1260,7 @@ mod test_frame {
                 Some(GameId::Halo2) => GameViewState::Halo2(Box::default()),
                 Some(GameId::Halo3 | GameId::Halo3Odst) => GameViewState::Halo3(Box::default()),
                 Some(GameId::HaloReach) => GameViewState::Reach(Box::default()),
-                Some(GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5) | None => GameViewState::Halo4(Box::default()),
+                Some(GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest) | None => GameViewState::Halo4(Box::default()),
             }
         }
 

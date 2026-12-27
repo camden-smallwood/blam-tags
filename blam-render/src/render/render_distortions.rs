@@ -183,7 +183,7 @@ fn apply_shader(game: GameId) -> Result<EngineShaderId, String> {
         GameId::Halo3 | GameId::Halo3Odst => Ok(HALO3_DISPLACEMENT),
         GameId::HaloReach => Ok(REACH_DISPLACEMENT),
         GameId::Halo4 | GameId::Halo2Amp => Ok(HALO4_DISTORTION_APPLY),
-        GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => Err(format!("{game:?} has no distortion")),
+        GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => Err(format!("{game:?} has no distortion")),
     }
 }
 
@@ -202,7 +202,7 @@ fn apply_pass(cx: &LoadCx<'_>, game: GameId) -> Result<Arc<ShaderPass>, String> 
         GameId::Halo3Odst => pass.value("screen_constants", UniformValue::Vec4([0.0, 0.0, 1.0, -1.0])),
         GameId::HaloReach => pass.draw_values(&REACH_NAMES, Arc::new(write_reach)),
         GameId::Halo4 | GameId::Halo2Amp => pass.draw_values(&HALO4_NAMES, Arc::new(write_halo4)),
-        GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => pass,
+        GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => pass,
     };
     pass.build()
 }

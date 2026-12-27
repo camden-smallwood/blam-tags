@@ -345,7 +345,7 @@ pub(crate) fn available(game: Option<GameId>, layers: impl IntoIterator<Item = L
     let (post, visr) = match game {
         Some(GameId::Halo3Odst) => (true, true),
         Some(GameId::Halo2 | GameId::Halo3 | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp) => (true, false),
-        Some(GameId::HaloCe | GameId::CampaignEvolved | GameId::Halo5) | None => (false, false),
+        Some(GameId::HaloCe | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest) | None => (false, false),
     };
     AvailableLayers { mask: if post { mask | Layer::Post.bit() } else { mask }, visr }
 }

@@ -137,6 +137,7 @@ fn read_reflection(
         pass: if asks_for_legacy || curves.by_bounds { FlarePass::Legacy } else { rules.pass },
         bitmap: own_map.map(|at| TagReference { group: Some(at.group), path: at.name.to_owned() }),
         image: Some(image),
+        frame: None,
         aspect,
         position: reflection.real("axis offset"),
         offset_bounds: reflection.bounds("offset bounds"),

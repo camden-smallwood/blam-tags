@@ -66,10 +66,10 @@ use blam_tags::animation::classic::{CeAnimation, CeAnimations};
 use blam_tags::animation::OptionName;
 use blam_tags::extract::animation::{
     additional_node_data_is_object_space, base_graph, build_defaults, halo_bone_reorientation, jma_extension_for,
-    anim_filename, ce_skeleton, display_name, resolve_animation_inputs, resolve_ce_animation_graph,
+    anim_filename, ce_defaults, ce_jma_extension, ce_skeleton, own_ce_jma_version, speartest_model, display_name, resolve_animation_inputs, resolve_ce_animation_graph,
     write_ce_group_jma, write_group_jma, JmaOutput, CE_NO_SKELETON,
 };
-use blam_tags::{Animation, AnimationGroup, JmaKind, Skeleton, TagFile};
+use blam_tags::{Animation, AnimationGroup, Skeleton, TagFile};
 
 use crate::context::{CliContext, CtxResolver};
 use blam_tags::paths::tag_stem;
@@ -91,20 +91,26 @@ pub fn run(
     output: Option<&str>,
     flat: bool,
     format: Format,
+    jma_version: Option<u16>,
 ) -> Result<()> {
     let loaded = ctx.loaded("extract-animation")?;
 
     // Halo CE `model_animations` (group `antr`) predates the gen3
     // codec-pack model entirely — route it through the classic decoder.
     if &loaded.tag.header.group_tag.to_be_bytes() == b"antr" {
-        return run_ce(&loaded.tag, None, &loaded.path, anim, output, flat, format);
+        let model = speartest_model(&loaded.tag, &CtxResolver::new(ctx));
+        return run_ce(&loaded.tag, model.as_ref(), &loaded.path, anim, output, flat, format, jma_version);
     }
 
     // A Halo CE object (.biped, .weapon, …) names its antr directly through
     // `animation graph`; extract that, filed under the input's own name.
     let resolver = CtxResolver::new(ctx);
     if let Some(ce) = resolve_ce_animation_graph(&loaded.tag, &resolver)? {
-        return run_ce(&ce.antr, ce.model.as_ref(), &loaded.path, anim, output, flat, format);
+        return run_ce(&ce.antr, ce.model.as_ref(), &loaded.path, anim, output, flat, format, jma_version);
+    }
+
+    if jma_version.is_some() {
+        anyhow::bail!("`--jma-version` takes a Halo CE animation tag");
     }
 
     // Resolve the input to an owned (jmad, optional render_model) pair via
@@ -248,6 +254,7 @@ pub fn run(
 /// onto the skeleton rest pose (CE has no per-graph base resolution like
 /// gen3; aim/look overlays are the common case and compose correctly onto
 /// rest). See `blam_tags::animation::classic`.
+#[allow(clippy::too_many_arguments, reason = "the command's own arguments, and the tags they resolved to")]
 fn run_ce(
     tag: &TagFile,
     model: Option<&TagFile>,
@@ -256,7 +263,9 @@ fn run_ce(
     output: Option<&str>,
     flat: bool,
     format: Format,
+    jma_version: Option<u16>,
 ) -> Result<()> {
+    let version = jma_version.unwrap_or_else(|| own_ce_jma_version(tag));
     let animations = CeAnimations::new(tag);
     if animations.is_empty() {
         anyhow::bail!("model_animations has no animations to extract");
@@ -267,10 +276,10 @@ fn run_ce(
     }
     // Halo 1 `antr` — a classic Bungie X-down rig, never Campaign Evolved — so
     // no bone-convention reorientation applies.
-    let defaults = build_defaults(&skeleton, tag, None, false);
+    let defaults = ce_defaults(&skeleton, tag, model);
 
     let target = OutputTarget::from_args(output);
-    let stem = tag_stem(path, "animation");
+    let stem = tag.speartest_name().unwrap_or_else(|| tag_stem(path, "animation"));
 
     let groups: Vec<&CeAnimation<'_>> = match anim {
         Some(a) => {
@@ -295,13 +304,12 @@ fn run_ce(
     // sanitize to one file fail loudly instead of overwriting each other.
     let mut destinations = Vec::with_capacity(groups.len());
     for group in &groups {
-        let kind = JmaKind::from_kinds(group.kind(), group.frame_info_kind(), group.world_relative);
         let name = group.name.clone().unwrap_or_else(|| format!("anim_{}", group.index));
-        let ext = match format { Format::Json => "json", Format::Jma => kind.extension() };
+        let ext = match format { Format::Json => "json", Format::Jma => ce_jma_extension(group, version) };
         let filename = anim_filename(group.name.as_deref(), group.index, ext);
-        destinations.push((ce_destination(&target, &stem, &filename, flat), name, kind));
+        destinations.push((ce_destination(&target, &stem, &filename, flat), name));
     }
-    let paths: Vec<PathBuf> = destinations.iter().map(|(dest, _, _)| dest.clone()).collect();
+    let paths: Vec<PathBuf> = destinations.iter().map(|(dest, _)| dest.clone()).collect();
     if let Some((first, second)) = super::first_duplicate(&paths) {
         anyhow::bail!(
             "two animations resolve to the same output file `{}`: '{}' and '{}'. Rename one in \
@@ -312,7 +320,7 @@ fn run_ce(
         );
     }
 
-    for (group, (dest, _, kind)) in groups.iter().zip(destinations) {
+    for (group, (dest, _)) in groups.iter().zip(destinations) {
         let clip = group.decode();
 
         if matches!(format, Format::Json) {
@@ -335,10 +343,10 @@ fn run_ce(
             &clip,
             &skeleton,
             &defaults,
-            JmaOutput { actor_name: &stem, dest: &dest, version: blam_tags::animation::jma_version(blam_tags::game::Game::Halo1) },
+            JmaOutput { actor_name: &stem, dest: &dest, version },
         )?;
         println!("{}: {} frames × {} bones [{}]  movement={:?}",
-            dest.display(), clip.frame_count, skeleton.len(), kind.extension(), clip.movement.kind);
+            dest.display(), clip.frame_count, skeleton.len(), ce_jma_extension(group, version), clip.movement.kind);
     }
     Ok(())
 }

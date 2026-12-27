@@ -146,7 +146,7 @@ fn water_rules(game: GameId) -> Option<WaterRules> {
         GameId::Halo3 | GameId::Halo3Odst => Some(HALO3),
         GameId::HaloReach => Some(water_reach::REACH),
         GameId::Halo4 | GameId::Halo2Amp => Some(water_halo4::HALO4),
-        GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => None,
+        GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => None,
     }
 }
 

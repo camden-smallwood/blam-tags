@@ -494,7 +494,7 @@ fn must_be_deterministic(cx: &BuildContext<'_>, game: GameId) -> Result<bool, Ta
                 })
             }));
         }
-        GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => {}
+        GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => {}
     }
     let rules = cx.rules().effects;
     if rules.deterministic_groups.is_empty() {

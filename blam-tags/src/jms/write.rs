@@ -80,6 +80,9 @@ fn shape_headers<'a>(layout: JmsLayout, rest: &[&'a str]) -> Vec<&'a str> {
     out
 }
 
+/// The oldest JMS version [`JmsFile::write`] writes.
+const JMS_OLDEST_VERSION: u16 = 8197;
+
 impl JmsFile {
     /// Serialize as JMS text at the given format `version`. Use
     /// [`crate::game::Game::jms_version`] to pick it per engine: 8200
@@ -107,11 +110,18 @@ impl JmsFile {
         self.write_modern_after_version(w, JmsLayout::for_version(version))
     }
 
-    /// Old (Halo CE, <= 8200) bare JMS: no comment scaffolding, child/
+    /// Old (Halo CE, 8197 to 8200) bare JMS: no comment scaffolding, child/
     /// sibling node links (8197), name+texture materials (8197), a
-    /// dedicated REGIONS section (8197), two-influence vertices (8199:
-    /// node0 / pos / normal / node1 / node1-weight / uv / unused), and
-    /// per-triangle region indices (8198).
+    /// dedicated REGIONS section (8197) and two-influence vertices (node0 /
+    /// pos / normal / node1 / node1-weight / uv). The versions add to that:
+    ///
+    /// - 8197 gives each vertex a region, ahead of its node;
+    /// - 8198 gives each triangle and marker one instead;
+    /// - 8199 ends each vertex in an unused integer;
+    /// - 8200 ends each marker in a radius.
+    ///
+    /// The gates are the ones the 1999 tool (8197, 8198) and MCC's (all four)
+    /// read by. An earlier version is refused: nothing here reads one.
     ///
     /// Nodes are held in world space, in the H2/H3 quaternion convention; Halo
     /// CE tool.exe reads them parent-relative and builds each node's matrix
@@ -119,6 +129,18 @@ impl JmsFile {
     /// `sub_4CAB60`), so each is written as `inverse(parent) * node`,
     /// conjugated — the values a gbxmodel's own `nodes` block holds.
     fn write_jms_old<W: Write>(&self, w: &mut W, version: u16) -> Result<(), JmsError> {
+        if version < JMS_OLDEST_VERSION {
+            return Err(JmsError::Unsupported(format!("JMS {version} is older than {JMS_OLDEST_VERSION}")));
+        }
+        // 8197 reads a triangle's region as the lowest of its vertices'.
+        let mut vertex_regions = vec![0; self.vertices.len()];
+        for triangle in &self.triangles {
+            for &vertex in &triangle.v {
+                if let Some(region) = vertex_regions.get_mut(vertex as usize) {
+                    *region = triangle.region;
+                }
+            }
+        }
         writeln!(w, "{version}")?;
         writeln!(w, "0")?; // node list checksum (unused by importers)
 
@@ -147,13 +169,17 @@ impl JmsFile {
             writeln!(w, "{}", name_token(&m.name))?;
             // Region -1: Halo CE tool.exe gives the marker the region of the
             // nearest vertex skinned to its node (`sub_42C350`).
-            writeln!(w, "-1")?;
+            if version >= 8198 {
+                writeln!(w, "-1")?;
+            }
             writeln!(w, "{}", m.node_index)?;
             // Node-local in every version; only the quaternion convention
             // differs, as for nodes.
             write_floats(w, &m.rotation.conjugate().to_array())?;
             write_floats(w, &m.translation.to_array())?;
-            write_floats(w, &[m.radius])?;
+            if version >= 8200 {
+                write_floats(w, &[m.radius])?;
+            }
         }
 
         writeln!(w, "{}", self.regions.len())?;
@@ -162,7 +188,10 @@ impl JmsFile {
         }
 
         writeln!(w, "{}", self.vertices.len())?;
-        for v in &self.vertices {
+        for (v, region) in self.vertices.iter().zip(vertex_regions) {
+            if version == 8197 {
+                writeln!(w, "{region}")?;
+            }
             let n0 = v.node_sets.first().copied().unwrap_or((-1, 0.0));
             let n1 = v.node_sets.get(1).copied().unwrap_or((-1, 0.0));
             writeln!(w, "{}", n0.0)?;
@@ -172,12 +201,16 @@ impl JmsFile {
             write_floats(w, &[n1.1])?;
             let uv = v.uvs.first().map(|u| u.to_array()).unwrap_or([0.0, 0.0]);
             write_floats(w, &uv)?;
-            writeln!(w, "0")?; // unused flag
+            if version >= 8199 {
+                writeln!(w, "0")?; // unused flag
+            }
         }
 
         writeln!(w, "{}", self.triangles.len())?;
         for t in &self.triangles {
-            writeln!(w, "{}", t.region)?;
+            if version >= 8198 {
+                writeln!(w, "{}", t.region)?;
+            }
             writeln!(w, "{}", t.material)?;
             writeln!(w, "{}\t{}\t{}", corner(t.v[0]), corner(t.v[1]), corner(t.v[2]))?;
         }

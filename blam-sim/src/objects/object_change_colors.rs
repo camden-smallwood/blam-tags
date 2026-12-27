@@ -101,6 +101,20 @@ impl ChangeColors {
     /// Of `object`, the root struct of an object's tag.
     pub fn read(object: &TagStruct<'_>, game: GameId) -> Self {
         let mut colors = Self::default();
+        if game == GameId::HaloCeSpeartest {
+            // A list for each of two colors, and no functions.
+            colors.count = 2;
+            for (channel, list) in ["primary change colors", "secondary change colors"].into_iter().enumerate() {
+                colors.initial.extend(object.elements(list).iter().map(|color| InitialColor {
+                    channel,
+                    weight: color.real("weight"),
+                    lower: color.rgb("color1"),
+                    upper: color.rgb("color0"),
+                    variant: String::new(),
+                }));
+            }
+            return colors;
+        }
         let elements = object.holder_of("change colors").map(|holder| holder.elements("change colors")).unwrap_or_default();
         colors.count = elements.len();
         for (channel, (element, functions)) in elements.iter().zip(&mut colors.functions).enumerate() {
@@ -193,6 +207,15 @@ fn frac_abs(value: f32) -> f32 {
 fn initial_change_color(fitting: &[&InitialColor], unweighted: bool, game: GameId, origin: [f32; 3], channel: usize) -> [f32; 3] {
     let [x, y, z] = origin;
     let channel = channel as f32;
+    if game == GameId::HaloCeSpeartest {
+        // `blambeta.exe` 0x44B3C0: the first whose own weight reaches the draw,
+        // white where none does, and a plain mix. Both draws are random there;
+        // these are the later games', so that an object keeps its colors.
+        let draw = frac_abs(x * 315.89313 + y * 587.12946 + z * 744.12415 + channel * 431.12894);
+        let share = frac_abs(channel * 0.71211 + y);
+        let picked = fitting.iter().find(|color| color.weight > 0.0 && draw <= color.weight);
+        return picked.map_or(WHITE, |color| clamp01(std::array::from_fn(|at| (1.0 - share) * color.lower[at] + share * color.upper[at])));
+    }
     let weight = |color: &InitialColor| if unweighted { 1.0 } else { color.weight.max(0.0) };
     let sum: f32 = fitting.iter().map(|color| weight(color)).sum();
     let Some(last) = fitting.last().filter(|_| sum > 0.0) else {
@@ -284,6 +307,23 @@ mod tests {
 
     fn pick(initial: &[InitialColor], variant: Option<&str>) -> [f32; 3] {
         pick_in(GameId::Halo2, initial, variant)[0]
+    }
+
+    /// The 1999 build takes the first color whose weight reaches the draw, by
+    /// itself and not summed, and gives white where none does.
+    #[test]
+    fn the_1999_build_picks_by_each_weight_alone() {
+        let pick = |initial: &[InitialColor], origin| {
+            let colors = ChangeColors { initial: initial.to_vec(), ..ChangeColors::default() };
+            colors.pick(&ColorPick { game: GameId::HaloCeSpeartest, origin, variant: None, placed: None })[0]
+        };
+        let two = [initial(0, 0.0, RED, ""), initial(0, 0.5, GREEN, "")];
+        assert_eq!(pick(&two, [0.0; 3]), GREEN, "a weight of 0 is never picked");
+        // 0.89313 of the way: past every weight, though the two make 1.
+        let halves = [initial(0, 0.5, RED, ""), initial(0, 0.5, GREEN, "")];
+        assert_eq!(pick(&halves, [1.0, 0.0, 0.0]), WHITE);
+        let mix = [InitialColor { upper: BLUE, ..initial(0, 1.0, RED, "") }];
+        assert_eq!(pick(&mix, [0.0, 0.25, 0.0]), [0.75, 0.0, 0.25]);
     }
 
     /// The shader counts the block's colors, not their initial permutations:

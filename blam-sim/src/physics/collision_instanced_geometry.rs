@@ -122,7 +122,7 @@ impl InstancedGeometry {
                 let (havok, havok_error) = HavokEnvironment::from_structure_bsp(root);
                 return InstancedGeometry { havok, havok_error, ..InstancedGeometry::default() };
             }
-            GameId::HaloCe | GameId::CampaignEvolved | GameId::Halo5 => None,
+            GameId::HaloCe | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => None,
         }
         .and_then(|f| f.as_block());
         let Some(rows) = definitions else {

@@ -905,7 +905,8 @@ pub fn placed_object_transform(p: &Placement, game: GameId, tags: &Tags) -> [f32
         | GameId::HaloReach
         | GameId::Halo4
         | GameId::CampaignEvolved
-        | GameId::Halo5 => place,
+        | GameId::Halo5
+        | GameId::HaloCeSpeartest => place,
     }
 }
 
@@ -1019,7 +1020,8 @@ impl ObjectFade {
             | GameId::HaloReach
             | GameId::Halo4
             | GameId::CampaignEvolved
-            | GameId::Halo5 => Self::Own,
+            | GameId::Halo5
+            | GameId::HaloCeSpeartest => Self::Own,
         }
     }
 }
@@ -1114,7 +1116,7 @@ fn creation_random_numbers(game: GameId, [x, y, z]: [f32; 3]) -> [f32; 4] {
             })
         }
         GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach
-        | GameId::CampaignEvolved | GameId::Halo5 => [0.0; 4],
+        | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => [0.0; 4],
     }
 }
 
@@ -1256,7 +1258,7 @@ impl LevelObjects {
         match self.game {
             GameId::HaloCe | GameId::Halo2 => {}
             GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp
-            | GameId::CampaignEvolved | GameId::Halo5 => {
+            | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => {
                 let root = compose(&row.transform, &self.node_at_rest(object, 0));
                 inputs.set_compass(&root, self.local_north);
             }
@@ -1389,7 +1391,8 @@ fn rolls_at_edits(game: GameId) -> bool {
         | GameId::HaloReach
         | GameId::Halo4
         | GameId::CampaignEvolved
-        | GameId::Halo5 => false,
+        | GameId::Halo5
+        | GameId::HaloCeSpeartest => false,
     }
 }
 
@@ -1845,7 +1848,8 @@ impl<'a> ObjectPass<'a> {
                 | GameId::HaloReach
                 | GameId::Halo4
                 | GameId::CampaignEvolved
-                | GameId::Halo5 => None,
+                | GameId::Halo5
+                | GameId::HaloCeSpeartest => None,
             };
             let object = sky.sky.as_ref().filter(|_| own_tag.is_none());
             if own_tag.is_none() && object.and_then(|tag| object_type_of_tag(self.out.game, tag)) != Some(ObjectType::Scenery) {
@@ -1899,7 +1903,8 @@ impl<'a> ObjectPass<'a> {
             | GameId::HaloReach
             | GameId::Halo4
             | GameId::CampaignEvolved
-            | GameId::Halo5 => self.tags.runtime::<ObjectModel>(model, &()),
+            | GameId::Halo5
+            | GameId::HaloCeSpeartest => self.tags.runtime::<ObjectModel>(model, &()),
         };
         self.tags.noted(read)
     }

@@ -16,10 +16,10 @@ pub fn function_slot(
     };
     let held = names.get(usize::try_from(current?).ok()?)?;
     match blam_tags::option_display_name(held).as_ref() {
-        "A out" | "A" | "primary" => Some(0),
-        "B out" | "B" | "secondary" => Some(1),
-        "C out" | "C" | "tertiary" => Some(2),
-        "D out" | "D" | "quaternary" => Some(3),
+        "A out" | "A" | "primary" | "alpha" => Some(0),
+        "B out" | "B" | "secondary" | "beta" => Some(1),
+        "C out" | "C" | "tertiary" | "gamma" => Some(2),
+        "D out" | "D" | "quaternary" | "delta" => Some(3),
         _ => None,
     }
 }

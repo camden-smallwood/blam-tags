@@ -629,7 +629,8 @@ impl StructureBspModel {
             | GameId::Halo4
             | GameId::Halo2Amp
             | GameId::CampaignEvolved
-            | GameId::Halo5 => structure_bsp_read_gen3(root, game)?,
+            | GameId::Halo5
+            | GameId::HaloCeSpeartest => structure_bsp_read_gen3(root, game)?,
         };
         let [x, y, z] = ["world bounds x", "world bounds y", "world bounds z"].map(|name| root.bounds(name));
         model.world_bounds = [[x[0], y[0], z[0]], [x[1], y[1], z[1]]];
@@ -948,7 +949,8 @@ fn structure_bsp_read_gen3(root: &TagStruct<'_>, game: GameId) -> Result<Structu
             | GameId::Halo3Odst
             | GameId::HaloReach
             | GameId::CampaignEvolved
-            | GameId::Halo5 => Arc::default(),
+            | GameId::Halo5
+            | GameId::HaloCeSpeartest => Arc::default(),
         },
         clusters,
         instances,
@@ -1054,7 +1056,7 @@ pub fn remap_surfaces(model: &mut StructureBspModel, lightmap: &LightmapBsp) {
     let definitions_too = match model.game {
         GameId::HaloReach => true,
         GameId::Halo4 | GameId::Halo2Amp => false,
-        GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::CampaignEvolved | GameId::Halo5 => return,
+        GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => return,
     };
     if lightmap.import_checksum != model.import_checksum || model.flags & REMAPPED != 0 {
         return;
@@ -1181,7 +1183,8 @@ pub fn camera_lost(level: &crate::scenario::scenario_zone_state::Level, eye: [f3
         | GameId::Halo4
         | GameId::Halo2Amp
         | GameId::CampaignEvolved
-        | GameId::Halo5 => level.collision.cluster_at(level.active, p).is_none(),
+        | GameId::Halo5
+        | GameId::HaloCeSpeartest => level.collision.cluster_at(level.active, p).is_none(),
     }
 }
 

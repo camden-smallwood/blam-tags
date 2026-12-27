@@ -617,7 +617,7 @@ fn are_current(read: &TagReadList, tags: &Tags) -> bool {
 fn merges_prefabs(game: GameId) -> bool {
     match game {
         GameId::Halo4 | GameId::Halo2Amp => true,
-        GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::CampaignEvolved | GameId::Halo5 => false,
+        GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => false,
     }
 }
 
@@ -823,7 +823,7 @@ fn lighting_info_tag<'a>(scenario: &'a ScenarioModel, index: BspIndex, structure
         GameId::HaloReach => row,
         GameId::Halo4 | GameId::Halo2Amp => row.or(structure.lighting_info.as_ref()),
         // Halo 3 and ODST name one too: nothing of it is drawn.
-        GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::CampaignEvolved | GameId::Halo5 => None,
+        GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => None,
     }
 }
 
@@ -872,7 +872,7 @@ fn lightmap_sets(tags: &Tags, scenario: &ScenarioModel) -> Option<LightmapSets> 
             per_vertex: Vec::new(),
             uber_light_bsps: UberLightBsps::read(&root),
         },
-        GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => {
+        GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => {
             LightmapSets { per_pixel: list("lightmap BSP references"), per_vertex: Vec::new(), uber_light_bsps: None }
         }
     })
@@ -907,7 +907,7 @@ fn choose_lightmap(
     match scenario.game {
         GameId::HaloCe => lightmap_form(tags, row.structure.as_ref()?).map(checked),
         GameId::Halo2 => lightmap_form(tags, row.lightmap.as_ref()?).map(checked),
-        GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => {
+        GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => {
             let rule = tags.rules().scenario.lightmap;
             let sets = sets?;
             let fits = |set: &[Option<TagReference>]| {
@@ -960,7 +960,7 @@ fn lightmap_tags(
     match scenario.game {
         GameId::HaloCe => Vec::new(),
         GameId::Halo2 => scenario.bsps.get(usize::from(bsp)).and_then(|row| row.lightmap.clone()).into_iter().collect(),
-        GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => {
+        GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => {
             let mut out: Vec<TagReference> = scenario.settings.lightmap.clone().into_iter().collect();
             let Some(sets) = sets else { return out };
             let own = sets.per_pixel.get(usize::from(bsp)).and_then(Option::as_ref);

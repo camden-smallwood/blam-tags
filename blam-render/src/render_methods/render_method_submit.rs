@@ -255,6 +255,15 @@ pub trait MaterialPasses: Any + Send + Sync {
         false
     }
 
+    /// Whether the surface has two sides in its game and draws both even in a
+    /// stage that culls for every material of it
+    /// ([`DrawStage::state_override`]).
+    ///
+    /// [`DrawStage::state_override`]: crate::render::render_stages::DrawStage::state_override
+    fn two_sided(&self) -> bool {
+        false
+    }
+
     /// Which bound sampler is CE hardware stage 0. Native passes use slot
     /// zero; translated passes can compact a later hardware slot into it.
     fn ce_stage0_sampler(&self, _entry: EntryName) -> Option<u32> {

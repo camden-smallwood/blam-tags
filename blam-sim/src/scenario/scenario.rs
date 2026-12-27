@@ -2732,7 +2732,7 @@ impl ScenarioModel {
         let sky = self.bsps.get(usize::from(bsp)).and_then(|row| row.default_sky);
         let index = match self.game {
             GameId::HaloReach => usize::from(sky.unwrap_or(u16::MAX) & 0xFF).checked_rem(self.skies.len())?,
-            GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => {
+            GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => {
                 usize::from(sky?)
             }
         };
@@ -3534,7 +3534,7 @@ mod tests {
             let bit = match game {
                 GameId::Halo4 | GameId::Halo2Amp => TagFieldData::ByteInteger(1),
                 GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach => TagFieldData::CharInteger(1),
-                GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => unreachable!(),
+                GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => unreachable!(),
             };
             set(&mut tag, &format!("{pose}/bit vector[0]/data"), bit);
             for _ in 0..4 {

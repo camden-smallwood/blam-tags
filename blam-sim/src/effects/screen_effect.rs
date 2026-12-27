@@ -660,7 +660,7 @@ impl Viewer {
         match game {
             GameId::HaloReach => Self::Nobody,
             GameId::Halo4 | GameId::Halo2Amp => Self::ByObject,
-            GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::CampaignEvolved | GameId::Halo5 => Self::ThirdPerson,
+            GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => Self::ThirdPerson,
         }
     }
 

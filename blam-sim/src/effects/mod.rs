@@ -39,6 +39,7 @@ pub mod effects_halo1;
 pub mod decals_halo2;
 pub mod decals_reach;
 pub mod lens_flares_halo4;
+pub mod lens_flares_speartest;
 pub mod weather_particle_systems;
 
 #[cfg(test)]

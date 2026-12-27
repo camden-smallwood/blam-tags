@@ -16,6 +16,7 @@ use crate::geometry::geometry_definitions_halo1::model_mesh_reader_halo1;
 use crate::geometry::geometry_definitions_halo2::{
     H2Prt, add_transfer_halo2, lightmap_mesh_reader_halo2, model_mesh_reader_halo2, structure_mesh_reader_halo2,
 };
+use crate::geometry::geometry_definitions_speartest::model_mesh_reader_speartest;
 use crate::objects::object_definitions::ObjectModel;
 use crate::structures::structures_halo1::Halo1DrawnBsp;
 use crate::tag_files::Tags;
@@ -40,6 +41,7 @@ pub(crate) fn game_of(cx: &BuildContext<'_>) -> Result<GameId, TagLoadError> {
     }
     let tag = cx.own_raw()?;
     Ok(match Game::of(&tag) {
+        Game::Halo1 if tag.speartest_name().is_some() => GameId::HaloCeSpeartest,
         Game::Halo1 => GameId::HaloCe,
         Game::Halo2 => GameId::Halo2,
         Game::Halo3 => GameId::Halo3,
@@ -103,6 +105,11 @@ impl RuntimeTag for RenderGeometry {
                     let tag = cx.own_raw()?;
                     convert(cx, &*model_mesh_reader_halo1(&tag.root()), params)
                 }
+            }
+            GameId::HaloCeSpeartest => {
+                let tag = cx.own_raw()?;
+                let reader = model_mesh_reader_speartest(&tag.root()).map_err(|error| not_usable(cx, error.to_string()))?;
+                convert(cx, &*reader, params)
             }
             GameId::Halo2 => {
                 let tag = cx.own_raw()?;

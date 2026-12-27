@@ -83,6 +83,7 @@ pub mod render_shadow_pass;
 pub mod render_shields;
 pub mod render_sky;
 pub mod render_sort;
+pub(crate) mod render_speartest;
 pub mod render_ssao;
 pub mod render_ssao_reach;
 pub mod render_stages;

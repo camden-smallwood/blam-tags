@@ -110,7 +110,7 @@ fn source_of<'a>(records: &'a [ScenarioClusterData], game: GameId, bsp: usize, s
             // Two rows can name one BSP; the one at the BSP's own place wins.
             own.filter(names).or_else(|| records.iter().find(names))
         }
-        GameId::HaloCe | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => own,
+        GameId::HaloCe | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => own,
     }
 }
 
@@ -185,7 +185,7 @@ fn palettes_of_record(data: &ScenarioClusterData, game: GameId, bsp_checksum: i3
     let stale = cluster_data_is_stale(data, bsp_checksum, bounds.len());
     let nearest: fn(&ClusterBounds, &[RealPoint3d]) -> Option<u32> = match game {
         GameId::Halo2 => nearest_centroid_halo2,
-        GameId::HaloCe | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => nearest_centroid,
+        GameId::HaloCe | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => nearest_centroid,
     };
     // Halo 2's `background sounds` block is the later games' `acoustics`, and
     // the scenario model keeps it there.
@@ -329,7 +329,7 @@ impl ScenarioPalettes {
         let bases = PaletteBases { atmosphere: self.atmosphere.len() as u16, camera_fx: self.camera_fx.len() as u16, weather: self.weather.len() as u16 };
         let stored_setting = match game {
             GameId::Halo3 | GameId::Halo3Odst => true,
-            GameId::HaloCe | GameId::Halo2 | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => false,
+            GameId::HaloCe | GameId::Halo2 | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => false,
         };
         // The scenario's block and the resource's have different names; a tag
         // has one of them.
@@ -406,7 +406,7 @@ impl StructurePalettes {
         // From Halo 3 on the BSP's weather blocks have no reader in the games.
         let (weather, weather_polyhedra) = match cx.game {
             GameId::HaloCe | GameId::Halo2 => weather_palette_read(root),
-            GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => Default::default(),
+            GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => Default::default(),
         };
         StructurePalettes {
             import_checksum: if cx.game == GameId::Halo2 { halo2_structure_checksum(root) } else { root.int("import info checksum") as i32 },
@@ -460,7 +460,7 @@ fn read_sbsp_palettes(game: GameId, root: &TagStruct<'_>) -> (Vec<ClusterPalette
             (&[(Acoustics, "acoustics"), (Weather, "weather index"), (Atmosphere, "atmosphere index"), (CameraFx, "camera fx index")], &[])
         }
         GameId::CampaignEvolved => (&[(Acoustics, "acoustics")], &[]),
-        GameId::Halo5 => (&[], &[]),
+        GameId::Halo5 | GameId::HaloCeSpeartest => (&[], &[]),
     };
     let rows = root
         .elements("clusters")
@@ -568,7 +568,7 @@ const HALO1_VISIBLE_POLYHEDRA: usize = 8;
 pub fn weather_polyhedra_near(all: &[WeatherPolyhedron], game: GameId, camera: [f32; 3], box_side: f32) -> Vec<u32> {
     let most = match game {
         GameId::HaloCe => HALO1_VISIBLE_POLYHEDRA,
-        GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => all.len(),
+        GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => all.len(),
     };
     all.iter()
         .enumerate()
@@ -716,7 +716,7 @@ impl ClusterPaletteKind {
             GameId::Halo3 | GameId::Halo3Odst => &[Acoustics, Weather, Atmosphere, CameraFx],
             GameId::HaloReach => &[Acoustics, Atmosphere, CameraFx, Weather],
             GameId::Halo4 | GameId::Halo2Amp => &[Acoustics, Atmosphere, CameraFx],
-            GameId::CampaignEvolved | GameId::Halo5 => &[],
+            GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => &[],
         }
     }
 
@@ -926,7 +926,7 @@ fn scenario_names(scenario: &ScenarioModel) -> [Vec<String>; PALETTE_SLOTS] {
             names[BackgroundSound.slot()] = backgrounds();
             names[SoundEnvironment.slot()] = scenario.acoustics.environments.iter().map(|e| e.name.clone()).collect();
         }
-        GameId::HaloCe | GameId::Halo5 => {}
+        GameId::HaloCe | GameId::Halo5 | GameId::HaloCeSpeartest => {}
     }
     names
 }

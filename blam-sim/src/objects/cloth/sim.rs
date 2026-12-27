@@ -135,7 +135,7 @@ impl ClothWorld {
                 if let Some(running) = &mut run.flag
                     && step_flag
                 {
-                    running.update(flag, &run.attachments, cx.around, cx.moment.time, step.seconds() as f32);
+                    running.update(flag, &run.attachments, cx.around, cx.moment.time, flag.time(step.seconds()));
                     dirty = true;
                 }
                 let wake = run.sleep.wake(visible);

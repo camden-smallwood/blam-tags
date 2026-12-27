@@ -160,7 +160,7 @@ impl RegionOrder {
         // parents, and no others.
         let faces = match game {
             GameId::Halo4 | GameId::Halo2Amp => ObjectClips::new(tags).chain(definition).and_then(|chain| chain.facial_meshes()),
-            GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::CampaignEvolved | GameId::Halo5 => None,
+            GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => None,
         };
         Self { faces, ..Self::of_regions(game, regions, &definition.region_sort, variant) }
     }
@@ -173,7 +173,7 @@ impl RegionOrder {
 
     fn of_regions(game: GameId, regions: &[ModelRegion], region_sort: &[String], variant: Option<&ModelVariant>) -> Self {
         let farther: Arc<[f32]> = match game {
-            GameId::HaloCe | GameId::CampaignEvolved | GameId::Halo5 => Arc::default(),
+            GameId::HaloCe | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => Arc::default(),
             GameId::Halo2 => regions
                 .iter()
                 .map(|region| variant.and_then(|variant| variant.region(&region.name)).map_or(0.0, |region| region.sort))
@@ -184,7 +184,7 @@ impl RegionOrder {
         };
         let listed = match game {
             GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp => region_sort,
-            GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::CampaignEvolved | GameId::Halo5 => &[],
+            GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => &[],
         };
         let place: Arc<[u8]> = if listed.is_empty() {
             Arc::default()
@@ -349,7 +349,7 @@ pub enum PrtKind {
 impl PrtKind {
     pub fn of(game: GameId, mesh: &GeometryMesh) -> Self {
         match game {
-            GameId::HaloCe | GameId::CampaignEvolved | GameId::Halo5 => Self::None,
+            GameId::HaloCe | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => Self::None,
             GameId::Halo2 => {
                 if mesh.pieces.iter().any(|piece| piece.stream(VertexStream::Halo2Prt).is_some()) {
                     Self::Halo2
@@ -1705,7 +1705,8 @@ fn part_draws(game: GameId, kind: GeometryPartType, has_shader: bool, listed: bo
         | GameId::Halo4
         | GameId::Halo2Amp
         | GameId::CampaignEvolved
-        | GameId::Halo5 => true,
+        | GameId::Halo5
+        | GameId::HaloCeSpeartest => true,
     }
 }
 
@@ -1747,7 +1748,8 @@ fn detail_role(game: GameId, flags: MeshPartFlags) -> PartRole {
         | GameId::Halo3
         | GameId::Halo3Odst
         | GameId::CampaignEvolved
-        | GameId::Halo5 => PartRole::Drawn,
+        | GameId::Halo5
+        | GameId::HaloCeSpeartest => PartRole::Drawn,
     }
 }
 
@@ -1767,7 +1769,7 @@ fn sort_position(
 ) -> Option<[f32; 3]> {
     let stored = part.sort_position.map(|sort| [sort.position.x, sort.position.y, sort.position.z]);
     match game {
-        GameId::HaloCe | GameId::CampaignEvolved | GameId::Halo5 => {
+        GameId::HaloCe | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => {
             (kind != PartKind::Opaque).then(|| stored.unwrap_or_else(|| middle(piece, part)))
         }
         GameId::Halo2 => Some([0.0; 3]),

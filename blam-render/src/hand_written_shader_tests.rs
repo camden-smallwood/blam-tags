@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 const PROGRAMS: &[(&str, usize, &str)] = &[
     // Views that no game has.
     ("blam-render/src/render/render_plain.rs", 21, "the look without game shaders: plain, wireframe, and the colors by cluster, instance and BSP"),
+    ("blam-render/src/render/render_speartest.rs", 8, "the fixed functions that the 1999 Halo CE draws models and sprites with: it has no shaders; and the wireframe over its picture"),
     ("blam-render/src/render/render_debug.rs", 9, "the editor's lines, shapes and selection over the picture"),
     ("blam-render/src/render/render_debug_label_occlusion.rs", 2, "tests whether a label of the editor is hidden"),
     ("blam-render/src/render/studio_camouflage.rs", 2, "an object page's backdrop seen through camouflage"),

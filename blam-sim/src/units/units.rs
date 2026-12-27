@@ -91,7 +91,7 @@ fn vitality(model: Option<&TagStruct<'_>>, game: GameId) -> (f32, f32) {
                 (read("maximum vitality"), read("maximum shield vitality"))
             })
         }
-        GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => {
+        GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => {
             model.descend("damage info").map_or((0.0, 0.0), |damage| {
                 let maximum = damage.real("maximum vitality");
                 let sections = damage.elements("damage sections");

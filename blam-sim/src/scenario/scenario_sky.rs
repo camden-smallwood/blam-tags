@@ -62,7 +62,7 @@ impl SkyCloud {
                 direction: sky.real("cloud direction"),
                 texture: reference(sky, "cloud texture"),
             }),
-            GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::CampaignEvolved | GameId::Halo5 => None,
+            GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => None,
         }
     }
 }

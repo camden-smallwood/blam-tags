@@ -16,6 +16,11 @@ pub fn decode_level(level: &StoredLevel, bytes: &[u8]) -> Result<ThumbnailImage,
     let parts = checked_bytes(u64::from(level.layers.max(1)) * u64::from(level.depth.max(1)), isize::MAX as usize)?;
     let rgba = match &level.encoding {
         PixelEncoding::Plain => decode_parts(level.format, width, height, parts, bytes, level.palette)?,
+        PixelEncoding::BigEndian(swap) => {
+            let mut texels = bytes.to_vec();
+            swap.apply(&mut texels);
+            decode_parts(level.format, width, height, parts, &texels, level.palette)?
+        }
         PixelEncoding::Tiled(tiling) => {
             let mut linear = Vec::new();
             for layer in 0..level.layers.max(1) {

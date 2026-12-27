@@ -452,7 +452,7 @@ fn hud_animation_forms_follow_each_games_key_and_period_repairs() {
         match game {
             GameId::Halo3 => assert!(animation.rotation.is_empty()),
             GameId::Halo3Odst | GameId::HaloReach => assert_eq!(animation.rotation, [(0.0, 0.0), (period, 0.0)]),
-            GameId::HaloCe | GameId::Halo2 | GameId::Halo2Amp | GameId::Halo4 | GameId::CampaignEvolved | GameId::Halo5 => unreachable!(),
+            GameId::HaloCe | GameId::Halo2 | GameId::Halo2Amp | GameId::Halo4 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => unreachable!(),
         }
     }
 }

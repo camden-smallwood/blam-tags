@@ -48,6 +48,7 @@ pub fn kit_var(game: crate::game::GameId) -> Option<&'static str> {
         GameId::Halo3Odst => Some(ODST_KIT),
         GameId::HaloReach => Some("BLAM_TEST_HREK"),
         GameId::Halo4 => Some("BLAM_TEST_H4EK"),
+        GameId::HaloCeSpeartest => Some("BLAM_TEST_SPEARTEST"),
         GameId::CampaignEvolved | GameId::Halo5 => None,
     }
 }

@@ -140,7 +140,7 @@ pub fn range_gain_db(sound: &SoundDefinition, index: usize, pitch: f32) -> f32 {
 pub fn played_pitch(sound: &SoundDefinition, index: usize, pitch: f32) -> f32 {
     let bounds = match sound.game {
         GameId::HaloCe | GameId::Halo2 => None,
-        GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => sound.pitch_ranges.get(index).filter(|range| range.playback_bend_bounds != (0.0, 0.0)),
+        GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => sound.pitch_ranges.get(index).filter(|range| range.playback_bend_bounds != (0.0, 0.0)),
     };
     let Some(range) = bounds else { return pitch };
     let (low, high) = sorted(range.playback_bend_bounds);

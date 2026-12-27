@@ -223,7 +223,7 @@ impl TagSamples {
             Some(GameId::HaloCe) => sound_definitions_halo1::pieces_at(&skim.root(), self.place),
             Some(GameId::Halo2) => sound_definitions_halo2::pieces_at(&skim.root(), self.place, self.language.as_deref()),
             // No other game keeps samples in its tags.
-            Some(GameId::Halo2Amp | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::CampaignEvolved | GameId::Halo5) | None => None,
+            Some(GameId::Halo2Amp | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest) | None => None,
         };
         Ok(found.map(|pieces| pieces.into_iter().map(|piece| piece.at).collect()))
     }

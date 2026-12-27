@@ -94,7 +94,7 @@ fn unit_hud(interface: &UnitHudReference, game: GameId) -> &str {
         GameId::HaloCe => path_of(interface.unit_hud_interface.as_ref()),
         GameId::Halo2 => path_of(interface.new_unit_hud_interface.as_ref()),
         GameId::Halo2Amp | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4
-        | GameId::CampaignEvolved | GameId::Halo5 => path_of(interface.chud.as_ref()),
+        | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => path_of(interface.chud.as_ref()),
     }
 }
 
@@ -159,7 +159,7 @@ fn weapon_hud_path(weapon: &WeaponDefinition, game: GameId) -> &str {
         GameId::HaloCe => weapon.hud_interface.as_ref(),
         GameId::Halo2 => interface.and_then(|interface| interface.new_hud_interface.as_ref()),
         GameId::Halo2Amp | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4
-        | GameId::CampaignEvolved | GameId::Halo5 => interface.and_then(|interface| interface.chud_interface.as_ref()),
+        | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => interface.and_then(|interface| interface.chud_interface.as_ref()),
     })
 }
 

@@ -151,7 +151,7 @@ class Game:
     def __int__(self) -> int: ...
     @staticmethod
     def of(tag: TagFile) -> Game:
-        """Classify a tag by its container engine: classic Halo CE → Halo1, classic Halo 2 (any sub-version) → Halo2, MCC self-describing → Halo3."""
+        """Classify a tag by its container engine: classic Halo CE (and its 1999 Speartest form) → Halo1, classic Halo 2 (any sub-version) → Halo2, MCC self-describing → Halo3."""
     def jms_version(self) -> int:
         """The JMS text-format version this game's tools read/write."""
     def ass_version(self) -> int | None:
@@ -195,6 +195,8 @@ class GameId:
     """Halo: Campaign Evolved (`haloce_evolved`): Reach-format tags, little endian, stored in Unreal IoStore containers. Not Halo CE in MCC."""
     Halo5: ClassVar[GameId]
     """Halo 5: Guardians (`halo5_guardians`, its definitions folder and `_meta.json` game): extracted native `ucsh` tags, read and patched in place (see the `halo5` module, built with the `halo5` feature), never created. It has no editing kit, no MCC tools and no installed game to mount, so it is not in `GameId::ALL`."""
+    HaloCeSpeartest: ClassVar[GameId]
+    """Halo: Combat Evolved as its 1999 tools wrote it (`haloce_speartest`, "Speartest"): classic tags in the [`HaloCeSpeartest`](ClassicEngine::HaloCeSpeartest) form, in a folder per group and named without an extension. No kit of MCC's reads them, so it is not in `GameId::ALL`."""
     def __int__(self) -> int: ...
     @staticmethod
     def from_id(id: str) -> GameId | None:
@@ -204,13 +206,13 @@ class GameId:
     def generation(self) -> Game:
         """The tag-format generation this game's tags use. Halo 5 reads as `Game::Halo3`, as `Game::of` classifies its tags: not classic."""
     def is_classic(self) -> bool:
-        """Whether this game's tags are classic (Halo CE or Halo 2 in MCC): headers and layouts that predate the self-describing MCC format."""
+        """Whether this game's tags are classic (Halo CE, 1999 or MCC, or Halo 2): headers and layouts that predate the self-describing MCC format."""
     def layout_version(self) -> int:
         """Which `blay` payload version this game's layout writer emits: 4 for Halo 4 and Halo 2 Anniversary Multiplayer, 3 for every other game. (Halo 5 tags save by patching their native bytes and never write a layout; 3 is only the default.) A constant in each engine's writer, not in the schema; see the measurements on the definitions importer's `persist_layout_version`."""
     def is_campaign_evolved(self) -> bool:
         """Whether this is Halo: Campaign Evolved."""
     def family(self) -> GameFamily | None:
-        """The engine family whose code this game's runs; `None` for a game with no MCC engine of its own to follow (Campaign Evolved, Halo 5)."""
+        """The engine family whose code this game's runs; `None` for a game with no MCC engine of its own to follow (Campaign Evolved, Halo 5, the 1999 Halo CE)."""
     def __repr__(self) -> str: ...
 
 class JmaKind:

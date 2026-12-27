@@ -172,7 +172,7 @@ pub(super) fn engine_request(game: Option<GameId>, file: &str) -> Option<PassReq
         GameId::Halo3 | GameId::Halo3Odst => Gen3Dialect::Halo3,
         GameId::HaloReach | GameId::CampaignEvolved => Gen3Dialect::Reach,
         GameId::Halo4 | GameId::Halo2Amp => Gen3Dialect::Halo4,
-        GameId::HaloCe | GameId::Halo2 | GameId::Halo5 => return None,
+        GameId::HaloCe | GameId::Halo2 | GameId::Halo5 | GameId::HaloCeSpeartest => return None,
     };
     Some(PassRequest::Engine { shader: EngineShaderId::named(dialect, file)?, case: 0 })
 }

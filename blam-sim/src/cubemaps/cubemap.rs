@@ -266,7 +266,7 @@ pub fn level_cubemaps(level: &Level, tags: &Tags) -> Vec<Option<ClusterCubemaps>
         .bsps
         .iter()
         .map(|bsp| match level.scenario.game {
-            GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => None,
+            GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => None,
             GameId::Halo3 | GameId::Halo3Odst => {
                 let cluster_at = |point| bsp_cluster_at(level, bsp.index, point);
                 let sources = CubemapSources {
@@ -476,7 +476,7 @@ impl ObjectCubemaps {
         let fades = match game {
             GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach => true,
             GameId::Halo4 | GameId::Halo2Amp => false,
-            GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => return,
+            GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => return,
         };
         if fades && self.blend < 1.0 {
             return;

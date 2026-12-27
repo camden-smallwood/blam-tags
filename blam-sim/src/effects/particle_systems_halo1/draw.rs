@@ -3,8 +3,8 @@
 use crate::bitmaps::bitmap_group_halo1::{CeSpriteSheet, SpritePlaced};
 use crate::effects::classic_effects::{CeSprite, Screen, SpriteShader};
 use crate::effects::effect_world::PartKey;
-use crate::effects::particle_systems_halo1::read::CeParticleState;
-use crate::effects::particle_systems_halo1::sim::{RunningSystem, share_left};
+use crate::effects::particle_systems_halo1::read::{CeParticleState, ParticleType};
+use crate::effects::particle_systems_halo1::sim::{RunningSystem, RunningType, share_left};
 use crate::objects::object_placement::ObjectIndex;
 use crate::render::render_blend_halo1::FramebufferBlend;
 use crate::render::render_view::ViewFrame;
@@ -13,77 +13,96 @@ use blam_tags::math::real_math::{dot, minus, unit_or_unchanged};
 use std::f32::consts::{FRAC_1_PI, FRAC_PI_2, PI};
 use std::sync::Arc;
 
-/// `particle_system_render` for one system: each particle a sprite, or two
-/// while it passes between states that draw differently.
+/// `particle_system_render` for one system.
 pub(crate) fn system_sprites(system: &RunningSystem, screen: &Screen, out: &mut Vec<CeSprite>) {
     let definition = &*system.definition;
-    let view = &screen.frame;
+    let of = SpritesOf { run: system.run, slot: system.slot, object: system.object(), lighting: system.lighting };
     for (kind, run) in definition.types.iter().zip(&system.types) {
-        if run.state.is_none() || kind.flags.disabled {
-            continue;
+        type_sprites(kind, run, &definition.sheets, &of, screen, out);
+    }
+}
+
+/// What the sprites of one system share.
+pub(crate) struct SpritesOf {
+    /// [`PartKey::run`], and which system of that run it is.
+    pub run: u32,
+    pub slot: u32,
+    pub object: Option<ObjectIndex>,
+    /// What alpha-blended sprites take.
+    pub lighting: [f32; 3],
+}
+
+/// The particles of one type: each a sprite, or two while it passes between
+/// states that draw differently.
+pub(crate) fn type_sprites(
+    kind: &ParticleType, run: &RunningType, sheets: &[Arc<CeSpriteSheet>], of: &SpritesOf, screen: &Screen, out: &mut Vec<CeSprite>,
+) {
+    let view = &screen.frame;
+    if run.state.is_none() || kind.flags.disabled {
+        return;
+    }
+    let multipliers = &run.variables;
+    for particle in run.particles.iter().filter(|particle| particle.valid) {
+        let state_at = |at: Option<usize>| at.and_then(|at| kind.particle_states.get(at));
+        let Some(current) = state_at(particle.state) else { continue };
+        let next = state_at(particle.transition);
+        let left = share_left(particle.time_left, particle.length);
+        let mixed = match next {
+            Some(_) => particle.variables.mix(&particle.transition_variables, left),
+            None => particle.variables,
+        };
+        let mut color: [f32; 4] = std::array::from_fn(|channel| mixed.color[channel] * multipliers.color[channel]);
+        // Alpha blend takes the light where the system is.
+        if current.look.blend == FramebufferBlend::AlphaBlend {
+            for channel in 0..3 {
+                color[1 + channel] *= of.lighting[channel];
+            }
         }
-        let multipliers = &run.variables;
-        for particle in run.particles.iter().filter(|particle| particle.valid) {
-            let state_at = |at: Option<usize>| at.and_then(|at| kind.particle_states.get(at));
-            let Some(current) = state_at(particle.state) else { continue };
-            let next = state_at(particle.transition);
-            let left = share_left(particle.time_left, particle.length);
-            let mixed = match next {
-                Some(_) => particle.variables.mix(&particle.transition_variables, left),
-                None => particle.variables,
-            };
-            let mut color: [f32; 4] = std::array::from_fn(|channel| mixed.color[channel] * multipliers.color[channel]);
-            // Alpha blend takes the light where the system is.
-            if current.look.blend == FramebufferBlend::AlphaBlend {
-                for channel in 0..3 {
-                    color[1 + channel] *= system.lighting[channel];
-                }
+        let (fade, fade_next) = match next {
+            Some(next)
+                if next.look.blend != current.look.blend
+                    || next.look.point_sampled != current.look.point_sampled
+                    || next.look.clamp != current.look.clamp
+                    || next.sequence != current.sequence =>
+            {
+                (left, 1.0 - left)
             }
-            let (fade, fade_next) = match next {
-                Some(next)
-                    if next.look.blend != current.look.blend
-                        || next.look.point_sampled != current.look.point_sampled
-                        || next.sequence != current.sequence =>
-                {
-                    (left, 1.0 - left)
-                }
-                Some(_) | None => (1.0, 0.0),
-            };
-            let Some((_, count @ 1..)) = current.sheet else { continue };
-            let sprite = (particle.sprite as i32).rem_euclid(count as i32) as usize;
-            let scale = mixed.scale * multipliers.scale;
-            // A scale of nothing is a pixel's.
-            let size = if scale == 0.0 { screen.pixel(particle.position) } else { scale };
-            // The sprite is picked once, against the current state's sequence,
-            // and handed unchanged to the next state's draw:
-            // `particle_system_render` (tag_test 0x529E90) passes the same
-            // index to both, and `build_sprite` (0x832620) draws nothing when
-            // it is past that sequence's end rather than wrapping it.
-            for (which, state, fade, nudge) in [(0, current, fade, 0.0), (1, next.unwrap_or(current), fade_next, 0.001)] {
-                if fade <= 0.01 {
-                    continue;
-                }
-                let Some((sheet, 1..)) = state.sheet else { continue };
-                let Some(sheet) = definition.sheets.get(usize::from(sheet)) else { continue };
-                Shown {
-                    state,
-                    // The current state's for both draws (0x5C7F63, 0x5C8109).
-                    radius: current.radius,
-                    sheet,
-                    // The second sits a thousandth nearer, in view space.
-                    center: std::array::from_fn(|axis| particle.position[axis] - view.forward[axis] * nudge),
-                    axis: particle.axis,
-                    rotation: particle.rotation,
-                    size,
-                    color,
-                    fade,
-                    key: PartKey { run: system.run, slot: draw_slot(system.slot, particle.number, which) },
-                    cluster: particle.cluster,
-                    object: system.object(),
-                    view,
-                }
-                .build(sprite, kind.rotational.then_some(kind.flags.rotational_sideways), out);
+            Some(_) | None => (1.0, 0.0),
+        };
+        let Some((_, count @ 1..)) = current.sheet else { continue };
+        let sprite = (particle.sprite as i32).rem_euclid(count as i32) as usize;
+        let scale = mixed.scale * multipliers.scale;
+        // A scale of nothing is a pixel's.
+        let size = if scale == 0.0 { screen.pixel(particle.position) } else { scale };
+        // The sprite is picked once, against the current state's sequence,
+        // and handed unchanged to the next state's draw:
+        // `particle_system_render` (tag_test 0x529E90) passes the same
+        // index to both, and `build_sprite` (0x832620) draws nothing when
+        // it is past that sequence's end rather than wrapping it.
+        for (which, state, fade, nudge) in [(0, current, fade, 0.0), (1, next.unwrap_or(current), fade_next, 0.001)] {
+            if fade <= 0.01 {
+                continue;
             }
+            let Some((sheet, 1..)) = state.sheet else { continue };
+            let Some(sheet) = sheets.get(usize::from(sheet)) else { continue };
+            Shown {
+                state,
+                // The current state's for both draws (0x5C7F63, 0x5C8109).
+                radius: current.radius,
+                sheet,
+                // The second sits a thousandth nearer, in view space.
+                center: std::array::from_fn(|axis| particle.position[axis] - view.forward[axis] * nudge),
+                axis: particle.axis,
+                rotation: particle.rotation,
+                size,
+                color,
+                fade,
+                key: PartKey { run: of.run, slot: draw_slot(of.slot, particle.number, which) },
+                cluster: particle.cluster,
+                object: of.object,
+                view,
+            }
+            .build(sprite, kind.rotational.then_some(kind.flags.rotational_sideways), out);
         }
     }
 }
@@ -153,6 +172,7 @@ impl Shown<'_> {
             color: [red, green, blue, alpha.clamp(0.0, 1.0)],
             normal: self.view.forward.map(|axis| -axis),
             center: self.center,
+            right_color: None,
             image,
             look: Arc::clone(look),
             key: self.key,

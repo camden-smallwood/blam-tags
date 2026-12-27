@@ -69,10 +69,22 @@ impl GameRules {
             Some(GameId::Halo3Odst) => &ODST,
             Some(GameId::HaloReach) => &REACH,
             Some(GameId::Halo4) => &HALO4,
+            Some(GameId::HaloCeSpeartest) => &SPEARTEST,
             Some(GameId::CampaignEvolved | GameId::Halo5) | None => &PLAIN,
         }
     }
 }
+
+/// The 1999 Halo CE: its bitmaps and its lights' flares are drawn as the game has
+/// them; no other rule of its engine was read.
+static SPEARTEST: GameRules = GameRules {
+    game: Some(GameId::HaloCeSpeartest),
+    objects: &ObjectRules::SPEARTEST,
+    cloth: &ClothRules::HALO1,
+    flares: &FlareRules::SPEARTEST,
+    bitmaps: &BitmapRules::SPEARTEST,
+    ..PLAIN
+};
 
 static HALO1: GameRules = GameRules {
     game: Some(GameId::HaloCe),

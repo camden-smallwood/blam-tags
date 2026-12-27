@@ -266,6 +266,14 @@ impl CliContext {
         }
 
         let loaded = self.loaded("load_referenced_tag")?;
+        // A Speartest reference is a bare name: the tag is in its group's
+        // folder, `<kit>/<group>/<name>`, beside the folder of the tag loaded.
+        if loaded.tag.speartest_name().is_some() {
+            let kit = loaded.path.parent().and_then(Path::parent).context(
+                "a Speartest tag must be in its group's folder for its references to be found",
+            )?;
+            return self.read_tag_file(&kit.join(group_ext).join(rel_path));
+        }
         let tags_root = derive_tags_root(&loaded.path).context(
             "failed to derive tags root from input path — input must live under a `tags/` directory \
              (or pass `--cache` to read from a monolithic cache)",

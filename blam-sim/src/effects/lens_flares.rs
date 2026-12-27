@@ -21,7 +21,7 @@ use blam_tags::math::real_math::{cross, dot, minus, plus};
 use blam_tags::{TagFunction, TagLoadError, TagReferenceAt, TagStruct};
 use blam_tags_definitions::runtime::TagReference;
 
-use crate::effects::{lens_flares_gen3, lens_flares_halo4};
+use crate::effects::{lens_flares_gen3, lens_flares_halo4, lens_flares_speartest};
 use crate::math::function_definitions::tag_function_at;
 use crate::objects::lights_halo1::level_flare;
 use crate::objects::lights_halo2::flares;
@@ -49,6 +49,8 @@ pub enum FlareMath {
     Halo2,
     /// Halo 3, ODST, Reach, Halo 4 and Halo 2 Anniversary's multiplayer.
     Later,
+    /// The 1999 Halo CE: one sprite of a light ([`lens_flares_speartest`]).
+    Speartest,
 }
 
 /// Where a reflection's radius and brightness come from.
@@ -210,6 +212,10 @@ impl FlareRules {
         occlusion_box: PLAIN_BOX,
         easing: Some(FlareEasing { rise: 0.25, quick_rise: 0.25, fall: 0.5, quick_fall: 0.5, out_at_once: true }),
     };
+
+    /// The 1999 Halo CE, whose flares are of its lights: `blambeta.exe`
+    /// 0x467620.
+    pub const SPEARTEST: Self = Self { math: FlareMath::Speartest, quad: FlareQuad::SizedThenTurned, easing: None, ..Self::HALO1 };
 
     /// The draw 0xA98030, the load step 0xA85830, the easing 0xAA2760.
     pub const HALO2: Self = Self {
@@ -383,6 +389,9 @@ pub struct LensFlareDefinition {
     /// Halo 2: every instance runs on the same clock. Without it each has its
     /// own offset ([`RunningFlare::sprites`](crate::effects::flare_world::RunningFlare::sprites)).
     pub synchronized: bool,
+    /// The 1999 Halo CE: what the attachment that hangs it makes of it. A
+    /// definition of its own for each attachment.
+    pub attached: Option<lens_flares_speartest::AttachedLight>,
 }
 
 /// A `lens_flare`'s `flags`.
@@ -404,6 +413,9 @@ pub struct FlareFlags {
     /// [`FlareEasing`] they hurry.
     pub quick_fade_in: bool,
     pub quick_fade_out: bool,
+    /// `lens flare not screen facing`, the 1999 Halo CE: its cone is measured
+    /// against the way the view looks and not the way to the eye.
+    pub against_view: bool,
 }
 
 /// The square whose uncovered part says how much of a flare is seen.
@@ -441,6 +453,8 @@ pub struct FlareReflection {
     /// Which picture of its map; `None` where the map has none for it, and
     /// nothing is drawn.
     pub image: Option<u16>,
+    /// The part of the picture it shows; `None` for all of it.
+    pub frame: Option<FlareFrame>,
     /// Its picture's stretch from Halo 3 on ([`bitmap_aspect`]); 1 before.
     pub aspect: [f32; 2],
     /// On the axis: 0 at the flare, 0.5 in the middle of the screen, 1 as far
@@ -458,6 +472,18 @@ pub struct FlareReflection {
     pub color: ReflectionColor,
     pub modulation: f32,
     pub tint_power: f32,
+}
+
+/// A frame of a sprite sheet that a reflection shows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FlareFrame {
+    /// Of its left, top, right and bottom edge.
+    pub uv: [f32; 4],
+    /// Pixels wide and high.
+    pub size: [f32; 2],
+    /// How many pixels its middle lies to the right of the point it is placed
+    /// by, and above.
+    pub middle: [f32; 2],
 }
 
 /// A reflection's `flags`.
@@ -617,13 +643,17 @@ impl RuntimeTag for LensFlareDefinition {
 
     fn build(cx: &BuildContext<'_>, _params: &()) -> Result<Self, TagLoadError> {
         let tag = cx.own()?;
+        let own = TagReference { group: Some(cx.key().group), path: cx.key().name.as_str().to_owned() };
+        let rules = cx.rules().flares;
+        if rules.math == FlareMath::Speartest {
+            return lens_flares_speartest::read(cx, &tag.root(), own, rules);
+        }
         let picture_of = |bitmap: TagReferenceAt<'_>, number: u16| {
             let header = cx.noted(cx.runtime::<BitmapHeader>(bitmap, &()))?;
             let (number, image) = header.image(u32::from(number), cx.rules().bitmaps.past_end)?;
             Some((u16::try_from(number).ok()?, bitmap_aspect(f32::from(image.width), f32::from(image.height))))
         };
-        let own = TagReference { group: Some(cx.key().group), path: cx.key().name.as_str().to_owned() };
-        Ok(Self::read(&tag.root(), own, cx.rules().flares, &picture_of))
+        Ok(Self::read(&tag.root(), own, rules, &picture_of))
     }
 
     fn heap_bytes(&self) -> usize {
@@ -636,7 +666,7 @@ impl LensFlareDefinition {
     fn read(root: &TagStruct<'_>, tag: TagReference, rules: &'static FlareRules, picture_of: &PictureOf<'_>) -> Self {
         let bitmap = root.reference("bitmap");
         let (reflections, size) = match rules.math {
-            FlareMath::Halo1 => (level_flare::read_reflections(root, bitmap, picture_of), OcclusionSize::Radius(root.real("occlusion radius"))),
+            FlareMath::Halo1 | FlareMath::Speartest => (level_flare::read_reflections(root, bitmap, picture_of), OcclusionSize::Radius(root.real("occlusion radius"))),
             FlareMath::Halo2 => (flares::read_reflections(root, bitmap, picture_of), OcclusionSize::Radius(root.real("occlusion radius"))),
             FlareMath::Later => {
                 let (reflections, tested) = lens_flares_gen3::read_reflections(root, rules, bitmap, picture_of);
@@ -644,12 +674,12 @@ impl LensFlareDefinition {
             }
         };
         let [brightness, turn, color] = match rules.math {
-            FlareMath::Halo1 => [["", ""]; 3],
+            FlareMath::Halo1 | FlareMath::Speartest => [["", ""]; 3],
             FlareMath::Halo2 => [["brightness", ""], ["rotation", ""], ["color", ""]],
             FlareMath::Later => [["time brightness", "age brightness"], ["time rotation", "age rotation"], ["time color", "age color"]],
         };
         let corona_scale = match rules.math {
-            FlareMath::Halo1 => [root.real_or("horizontal scale", 1.0), root.real_or("vertical scale", 1.0)],
+            FlareMath::Halo1 | FlareMath::Speartest => [root.real_or("horizontal scale", 1.0), root.real_or("vertical scale", 1.0)],
             FlareMath::Halo2 => {
                 let scale = root.read_vec2("corona scale");
                 [scale.i, scale.j]
@@ -663,7 +693,7 @@ impl LensFlareDefinition {
             cones: [root.real("falloff angle"), root.real("cutoff angle")],
             cones_cos: [1.0; 2],
             near_fade: match rules.math {
-                FlareMath::Halo1 | FlareMath::Halo2 => [0.0; 2],
+                FlareMath::Halo1 | FlareMath::Halo2 | FlareMath::Speartest => [0.0; 2],
                 FlareMath::Later => [root.real("near fade begin distance"), root.real("near fade end distance")],
             },
             far_fade: [root.real("near fade distance"), root.real("far fade distance")],
@@ -675,7 +705,7 @@ impl LensFlareDefinition {
                     root,
                     match rules.math {
                         FlareMath::Halo2 => OcclusionOffset::None,
-                        FlareMath::Halo1 | FlareMath::Later => OcclusionOffset::TowardViewer,
+                        FlareMath::Halo1 | FlareMath::Later | FlareMath::Speartest => OcclusionOffset::TowardViewer,
                     },
                 ),
                 inner_scale: occlusion_inner_scale(root),
@@ -691,8 +721,9 @@ impl LensFlareDefinition {
             synchronized: match rules.math {
                 // Its second `flags` field holds it.
                 FlareMath::Halo2 => has_flag_in_any(*root, "flags", "synchronized"),
-                FlareMath::Halo1 | FlareMath::Later => true,
+                FlareMath::Halo1 | FlareMath::Later | FlareMath::Speartest => true,
             },
+            attached: None,
         };
         flare.postprocess();
         flare
@@ -730,7 +761,7 @@ impl LensFlareDefinition {
     }
 
     pub(crate) fn animates(&self) -> bool {
-        self.brightness[0].is_some() || self.turn[0].is_some() || self.color[0].is_some()
+        self.attached.is_some_and(|light| light.animates()) || self.brightness[0].is_some() || self.turn[0].is_some() || self.color[0].is_some()
             || self.reflections.iter().any(|reflection| {
                 matches!(&reflection.color, ReflectionColor::Halo1 { function, .. } if !function.is_constant())
             })
@@ -748,7 +779,7 @@ impl FlareFlags {
             ..Self::default()
         };
         match rules.math {
-            FlareMath::Halo1 => Self { sun: set("sun"), ..every_game },
+            FlareMath::Halo1 | FlareMath::Speartest => Self { sun: set("sun"), ..every_game },
             FlareMath::Halo2 => Self {
                 sun: set("sun"),
                 quick_fade_in: set("fade in more quickly"),
@@ -920,6 +951,7 @@ impl LensFlareDefinition {
             FlareMath::Halo1 => level_flare::sprites(self, input, &camera, time, share, out),
             FlareMath::Halo2 => flares::sprites(self, input, &camera, time, [share, outer], out),
             FlareMath::Later => lens_flares_halo4::sprites(self, input, functions, &camera, time, share, out),
+            FlareMath::Speartest => lens_flares_speartest::sprites(self, input, &camera, out),
         }
     }
 
@@ -937,6 +969,7 @@ impl LensFlareDefinition {
             FlareMath::Halo1 => [level_flare::square(self, input, &camera), None],
             FlareMath::Halo2 => flares::squares(self, input, &camera),
             FlareMath::Later => [lens_flares_halo4::square(self, input, &camera), None],
+            FlareMath::Speartest => [None; 2],
         }
     }
 
@@ -955,6 +988,7 @@ impl LensFlareDefinition {
             FlareMath::Halo1 => level_flare::accepts(self, input, camera),
             FlareMath::Halo2 => flares::accepts(self, input, camera),
             FlareMath::Later => lens_flares_halo4::accepts(self, input, camera),
+            FlareMath::Speartest => lens_flares_speartest::accepts(self, input, camera),
         }
     }
 
@@ -1132,7 +1166,7 @@ impl LensFlareDefinition {
             falloff: 0,
             occlusion: FlareOcclusion {
                 size: match rules.math {
-                    FlareMath::Halo1 | FlareMath::Halo2 => OcclusionSize::Radius(1.0),
+                    FlareMath::Halo1 | FlareMath::Halo2 | FlareMath::Speartest => OcclusionSize::Radius(1.0),
                     FlareMath::Later => OcclusionSize::Reflection(Some(0)),
                 },
                 offset: 0.0,
@@ -1148,6 +1182,7 @@ impl LensFlareDefinition {
             turn: [None, None],
             color: [None, None],
             synchronized: true,
+            attached: None,
         }
     }
 }
@@ -1162,6 +1197,7 @@ impl FlareReflection {
             pass: FlarePass::Upright,
             bitmap: None,
             image: Some(0),
+            frame: None,
             aspect: [1.0; 2],
             position: 0.0,
             offset_bounds: [0.0; 2],

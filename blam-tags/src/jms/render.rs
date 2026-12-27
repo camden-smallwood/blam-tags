@@ -13,7 +13,7 @@ use crate::math::{RealPoint3d, RealQuaternion, RealVector3d};
 
 use super::collision::CE_UNNAMED_REGION;
 use super::markers::read_gbxmodel_permutation_markers;
-use super::{
+use super::{speartest, 
     chain_local_to_world, read_markers, read_nodes, JmsError, JmsFile, JmsMarker, JmsMaterial,
     JmsNode, JmsTriangle, JmsVertex,
 };
@@ -718,7 +718,13 @@ impl JmsFile {
 
     /// [`Self::from_gbxmodel`] limited to the permutations named `permutation`
     /// (one per region at most), or every permutation when `None`.
+    ///
+    /// A Speartest `mode` tag reads here too: it is the same model, its
+    /// vertices held as separate streams.
     pub fn from_gbxmodel_permutation(tag: &TagFile, permutation: Option<&str>) -> Result<Self, JmsError> {
+        if tag.speartest_name().is_some() {
+            return speartest::model_permutation(tag, permutation);
+        }
         let root = tag.root();
         // A gbxmodel's `default rotation` is the inverse of the bind rotation
         // (the preview's `read_gbxmodel_nodes` conjugates it too), so turn it

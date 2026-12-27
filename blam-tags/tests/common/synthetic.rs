@@ -18,12 +18,15 @@ use std::collections::BTreeMap;
 /// The classic engine a definitions folder's tags are written in, or `None`
 /// for the MCC (gen3+) games.
 ///
-/// Parsed through the engine's [`GameId`](blam_tags::game::GameId), so an id
-/// it does not know fails here rather than getting the MCC writer silently.
+/// An id that is neither a [`GameId`](blam_tags::game::GameId) nor a classic
+/// definitions folder fails here rather than getting the MCC writer silently.
 pub fn classic_engine(game: &str) -> Option<ClassicEngine> {
-    blam_tags::game::GameId::from_id(game)
-        .unwrap_or_else(|| panic!("unknown game id {game:?}"))
-        .classic_engine()
+    let engine = ClassicEngine::of_definitions(game);
+    assert!(
+        engine.is_some() || blam_tags::game::GameId::from_id(game).is_some(),
+        "unknown game id {game:?}"
+    );
+    engine
 }
 
 /// Every definitions folder whose groups can be built as new tags, sorted:

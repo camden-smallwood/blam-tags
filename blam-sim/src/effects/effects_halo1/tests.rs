@@ -97,7 +97,7 @@ fn effect_creation_conditions_use_the_location_medium() {
 pub(super) fn definition() -> Arc<CeParticleDefinition> {
     let tag = TagReference { group: None, path: String::new() };
     let frame = CeSpriteFrame { rect: [0.0, 1.0, 0.0, 1.0], registration: [0.5, 0.5], image: 0 };
-    let sheet = CeSpriteSheet { bitmap: tag.clone(), sizes: vec![[1.0; 2]], sequences: vec![vec![frame]], image_widths: vec![1.0] };
+    let sheet = CeSpriteSheet { bitmap: tag.clone(), sizes: vec![[1.0; 2]], sequences: vec![vec![frame]], image_widths: vec![1.0], by_height: false };
     Arc::new(CeParticleDefinition {
         tag: tag.clone(),
         flags: Default::default(),

@@ -61,7 +61,8 @@ struct Material {
     flags: vec4<f32>,
     detail: vec4<f32>,
 };
-// 80 bytes: light at 0, palette index and studio flag at 16, camera rotation at 32.
+// 80 bytes: light at 0, palette index and studio flag at 16, camera rotation at
+// 32, and the object's color, where the surface takes one, in the rows' w.
 struct Draw {
     light: vec4<f32>,
     parameters: vec4<f32>,
@@ -288,16 +289,29 @@ fn fs_textured_depth(i: VsOut) {
     }
 }
 
+// The light of a stored sRGB value.
+fn decoded(c: vec3<f32>) -> vec3<f32> {
+    return select(pow((c + 0.055) / 1.055, vec3<f32>(2.4)), c / 12.92, c <= vec3<f32>(0.04045));
+}
+
 @fragment
 fn fs_material(i: VsOut) -> @location(0) vec4<f32> {
-    let texel = textureSample(t0, s0, i.uv * material.uv_base_alpha.xy);
+    var texel = textureSample(t0, s0, i.uv * material.uv_base_alpha.xy);
     let alpha = textureSample(t1, s1, i.uv * material.uv_base_alpha.zw).a;
-    let detail = textureSample(t2, s2, i.uv * material.uv_detail_mask.xy).rgb;
+    var detail = textureSample(t2, s2, i.uv * material.uv_detail_mask.xy).rgb;
     var mask = textureSample(t3, s3, i.uv * material.uv_detail_mask.zw);
+    let second_alpha = textureSample(t3, s3, i.uv * material.uv_detail_mask.zw + material.detail.xy).a;
     let bump = textureSample(t4, s4, i.uv * material.uv_bumps.xy).xy;
     let bump_detail = textureSample(t5, s5, i.uv * material.uv_bumps.zw).xy;
     if (alpha < 0.5) {
         discard;
+    }
+    if (material.flags.x > 1.5) {
+        let tint = vec3<f32>(draw.rotation0.w, draw.rotation1.w, draw.rotation2.w);
+        texel = vec4<f32>(decoded(texel.rgb * tint), texel.a);
+    }
+    if (material.flags.y > 1.5) {
+        detail = decoded(detail);
     }
     var albedo = select(material.color.rgb, texel.rgb, material.flags.x > 0.5);
     if (material.flags.y > 0.5) {
@@ -326,7 +340,13 @@ fn fs_material(i: VsOut) -> @location(0) vec4<f32> {
         let blended = xy + select(vec2<f32>(0.0), bump_detail * (255.0 / 127.0) - (128.0 / 127.0), material.flags.w > 0.5);
         posed.normal = normalize(i.tangent) * blended.x + normalize(i.binormal) * blended.y + normalize(i.normal) * z;
     }
-    return lit(i.clip, posed, albedo, material.color.a);
+    // Above 2: the texture's own alpha; above 3: by that of the map in the
+    // mask's place, whose offset stands in the detail's.
+    var opacity = select(material.color.a, texel.a, material.flags.x > 2.5);
+    if (material.flags.x > 3.5) {
+        opacity *= second_alpha;
+    }
+    return lit(i.clip, posed, albedo, opacity);
 }
 
 @fragment
@@ -497,7 +517,7 @@ const FRAGMENTS: [(EntryName, &str); 12] = [
     (LINES, "fs_lines"),
 ];
 
-static WHITE: LazyLock<MaterialTexture> =
+pub(crate) static WHITE: LazyLock<MaterialTexture> =
     LazyLock::new(|| TextureTable::constant(TextureKind::D2, [255; 4], SamplerState::wrap()));
 static NO_CLUSTER_COLORS: LazyLock<MaterialTexture> =
     LazyLock::new(|| TextureTable::constant(TextureKind::D2, [0; 4], SamplerState::wrap()));
@@ -568,13 +588,26 @@ pub struct PlainMaterial {
     layout: Layout,
     native: Option<Arc<NativePlainPasses>>,
     lines: bool,
+    /// The textures give stored sRGB values, not light.
+    stored: bool,
+    /// The base texture's alpha is the surface's.
+    alpha: bool,
+    /// Which change color of its object a stored base is multiplied by.
+    change_color: Option<u8>,
+    two_sided: bool,
+    /// The offset of the map in the mask's place, whose alpha multiplies the
+    /// base's.
+    second_alpha: Option<[f32; 2]>,
 }
 
 impl PlainMaterial {
     pub fn new(color: [f32; 4]) -> Self {
         Self {
             color, texture: None, revision: next_revision(), other_maps: Default::default(), scales: [[1.0; 2]; 6],
-            detail: DetailComposition::default(), layout: Layout::Plain, native: None, lines: false,
+            detail: DetailComposition::default(), layout: Layout::Plain, native: None, lines: false, stored: false, alpha: false,
+            change_color: None,
+            two_sided: false,
+            second_alpha: None,
         }
     }
 
@@ -596,6 +629,31 @@ impl PlainMaterial {
 
     pub(crate) fn lines(mut self) -> Self {
         self.lines = true;
+        self
+    }
+
+    pub(crate) fn stored(mut self) -> Self {
+        self.stored = true;
+        self
+    }
+
+    /// A stored surface that blends by its texture's `alpha`, in its object's
+    /// `change_color`, and shows its back too when `two_sided`.
+    pub(crate) fn blended(mut self, alpha: bool, change_color: Option<u8>, two_sided: bool) -> Self {
+        self.two_sided = two_sided;
+        self.alpha = alpha;
+        self.change_color = change_color;
+        self
+    }
+
+    /// One whose alpha is multiplied by that of `map`, with its scale and offset.
+    /// Not for a surface with a detail map's mask.
+    pub(crate) fn second_alpha(mut self, map: Option<(MaterialTexture, [f32; 2], [f32; 2])>) -> Self {
+        if let Some((texture, scale, offset)) = map.filter(|_| self.alpha) {
+            self.other_maps[2] = Some(texture);
+            self.scales[3] = scale;
+            self.second_alpha = Some(offset);
+        }
         self
     }
 
@@ -625,6 +683,10 @@ impl PlainMaterial {
 impl MaterialPasses for PlainMaterial {
     fn revision(&self) -> u64 {
         self.revision
+    }
+
+    fn two_sided(&self) -> bool {
+        self.two_sided
     }
 
     fn pass(&self, entry: EntryName, _vertex: VertexKind) -> Option<PassRef> {
@@ -663,14 +725,16 @@ impl MaterialPasses for PlainMaterial {
         if !matches!(entry, DEPTH | WIRE | DARK_WIRE) {
             out.block(BlockLifetime::Material, 96, &mut |bytes| {
                 let has = |map: &Option<MaterialTexture>| f32::from(u8::from(map.is_some()));
-                let flags = [has(&self.texture), has(&self.other_maps[1]), has(&self.other_maps[3]), has(&self.other_maps[4])];
+                let color = |map| has(map) * if self.stored { 2.0 } else { 1.0 };
+                let base = if self.alpha && self.texture.is_some() { if self.second_alpha.is_some() { 4.0 } else { 3.0 } } else { color(&self.texture) };
+                let flags = [base, color(&self.other_maps[1]), has(&self.other_maps[3]), has(&self.other_maps[4])];
                 let function = match self.detail.function {
                     DetailFunction::LinearBiasedMultiply => 0.0,
                     DetailFunction::BiasedMultiply => 1.0,
                     DetailFunction::Multiply => 2.0,
                     DetailFunction::BiasedAdd => 3.0,
                 };
-                let detail = [function, f32::from(self.detail.mask), f32::from(u8::from(self.detail.xbox_channel_order)), has(&self.other_maps[2])];
+                let detail = self.second_alpha.map(|[u, v]| [u, v, 0.0, 0.0]).unwrap_or([function, f32::from(self.detail.mask), f32::from(u8::from(self.detail.xbox_channel_order)), has(&self.other_maps[2])]);
                 let values = self.color.into_iter().chain(self.scales.into_iter().flatten()).chain(flags).chain(detail);
                 for (slot, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(values) {
                     *slot = value.to_le_bytes();
@@ -683,30 +747,12 @@ impl MaterialPasses for PlainMaterial {
         if matches!(entry, DEPTH | TEXTURED_DEPTH | LINES | WIRE | DARK_WIRE) {
             return;
         }
-        out.block(BlockLifetime::Draw, 80, &mut |bytes| {
-            let direction = draw.frame.studio_light.unwrap_or([0.3713907, 0.278_543, 0.8854377]);
-            let [x, y, z] = direction;
-            let enabled = if direction == [0.0; 3] { 0.0 } else { 1.0 };
-            let index = if entry == PALETTE {
-                cluster_index(&draw.world.assets.origins.cluster_counts, draw.world.instance(draw.instance).cluster).map_or(-1.0, |index| index as f32)
-            } else {
-                -1.0
-            };
-            let studio = draw.world.assets.kind == WorldKind::Object && draw.frame.studio_light.is_none();
-            let flags = [x, y, z, enabled, index, f32::from(u8::from(studio)), 0.0, 0.0];
-            for (slot, value) in bytes[..32].as_chunks_mut::<4>().0.iter_mut().zip(flags) {
-                *slot = value.to_le_bytes();
-            }
-            if studio {
-                let axes = draw.view.view[..3].iter().flat_map(|&[x, y, z, _]| {
-                    let [x, y, z] = unit_or_unchanged([x, y, z]);
-                    [x, y, z, 0.0]
-                });
-                for (slot, value) in bytes[32..].as_chunks_mut::<4>().0.iter_mut().zip(axes) {
-                    *slot = value.to_le_bytes();
-                }
-            }
-        });
+        let index = if entry == PALETTE {
+            cluster_index(&draw.world.assets.origins.cluster_counts, draw.world.instance(draw.instance).cluster).map_or(-1.0, |index| index as f32)
+        } else {
+            -1.0
+        };
+        draw_block(draw, index, self.change_color, out);
     }
 
     fn images(&self, visit: &mut dyn FnMut(&MaterialTexture, TextureKind)) {
@@ -722,7 +768,37 @@ impl MaterialPasses for PlainMaterial {
     }
 }
 
-fn bones(pose: Option<&Arc<[[f32; 4]]>>) -> StorageData {
+/// The WGSL's `Draw`: the page's light, and the camera's axes that its own is
+/// fixed to. `palette`: the number of the cluster's color, or -1.
+/// `change_color`: which of the object's the surface has, none for white.
+pub(crate) fn draw_block(draw: &DrawContext<'_>, palette: f32, change_color: Option<u8>, out: &mut BindingWriter<'_>) {
+    let object = change_color.and_then(|color| Some((draw.world.object_of(draw.instance)?, color)));
+    let tint = object.and_then(|(object, color)| object.change_colors.get(usize::from(color)).copied()).unwrap_or([1.0; 3]);
+    out.block(BlockLifetime::Draw, 80, &mut |bytes| {
+        let direction = draw.frame.studio_light.unwrap_or([0.3713907, 0.278_543, 0.8854377]);
+        let [x, y, z] = direction;
+        let enabled = if direction == [0.0; 3] { 0.0 } else { 1.0 };
+        let studio = draw.world.assets.kind == WorldKind::Object && draw.frame.studio_light.is_none();
+        let flags = [x, y, z, enabled, palette, f32::from(u8::from(studio)), 0.0, 0.0];
+        for (slot, value) in bytes[..32].as_chunks_mut::<4>().0.iter_mut().zip(flags) {
+            *slot = value.to_le_bytes();
+        }
+        if studio {
+            let axes = draw.view.view[..3].iter().flat_map(|&[x, y, z, _]| {
+                let [x, y, z] = unit_or_unchanged([x, y, z]);
+                [x, y, z, 0.0]
+            });
+            for (slot, value) in bytes[32..].as_chunks_mut::<4>().0.iter_mut().zip(axes) {
+                *slot = value.to_le_bytes();
+            }
+        }
+        for (row, value) in bytes[32..].as_chunks_mut::<16>().0.iter_mut().zip(tint) {
+            row[12..].copy_from_slice(&value.to_le_bytes());
+        }
+    });
+}
+
+pub(crate) fn bones(pose: Option<&Arc<[[f32; 4]]>>) -> StorageData {
     static REST: LazyLock<StorageData> = LazyLock::new(|| StorageData::new(Arc::from([0; 16])));
     type Poses = HashMap<usize, (Weak<[[f32; 4]]>, StorageData)>;
     static POSES: LazyLock<Mutex<Poses>> = LazyLock::new(|| Mutex::new(HashMap::new()));

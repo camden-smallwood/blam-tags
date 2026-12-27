@@ -88,6 +88,8 @@ impl ObjectBounds {
             // Campaign Evolved and Halo 5 load their tags with engines of their
             // own, which nobody has read.
             GameId::HaloCe | GameId::CampaignEvolved | GameId::Halo5 => stored,
+            // The tag has no sphere at all.
+            GameId::HaloCeSpeartest => Self::of_compression_bounds(model),
             GameId::Halo2 => stored.or_else(|| model_tag.and_then(|tag| Self::of_model_object_data(tag, None))),
             GameId::Halo3 | GameId::Halo3Odst => stored.or_else(|| model_tag.and_then(|tag| Self::of_model_object_data(tag, model))),
             GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp => {

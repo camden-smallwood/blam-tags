@@ -97,14 +97,14 @@ impl LevelCubes {
             GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach => true,
             GameId::Halo4 | GameId::Halo2Amp => false,
             // They bind no dynamic cubemap.
-            GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => return Self::default(),
+            GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => return Self::default(),
         };
         let bsps = level.bsps.iter().filter_map(|bsp| {
             let entry = level.scenario.bsps.get(usize::from(bsp.index))?;
             let reference = match cx.game {
                 GameId::Halo4 | GameId::Halo2Amp | GameId::HaloReach => entry.cubemap_bitmaps.as_ref().or(entry.cubemap.as_ref()),
                 GameId::Halo3 | GameId::Halo3Odst => entry.cubemap_bitmaps.as_ref(),
-                GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => None,
+                GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => None,
             }?;
             let key = cx.tags.noted(cx.tags.key(reference))?;
             let header = cx.tags.noted(cx.tags.runtime::<BitmapHeader>(&key, &()))?;

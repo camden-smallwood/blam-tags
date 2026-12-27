@@ -38,6 +38,7 @@ use crate::render_geometry::convert::{
     halo2_influences, halo2_vertex, halo2_vertex_rows, of_halo2_vertex, through_node_map, weighted_first,
 };
 use crate::render_geometry::VertexIn;
+use crate::render_model_speartest::{SpeartestPart, SpeartestPartError};
 use crate::typed_enums::{Enum, Flags};
 
 //================================================================================
@@ -408,6 +409,8 @@ pub enum RenderModelError {
     /// readers serve several roots (`render geometry`, `imported
     /// geometry`, ...), and the error names the one actually read.
     MissingPath(String),
+    /// The streams of a geometry part do not agree with each other.
+    Malformed(String),
 }
 
 impl std::fmt::Display for RenderModelError {
@@ -415,6 +418,7 @@ impl std::fmt::Display for RenderModelError {
         match self {
             Self::MissingField(p) => write!(f, "render_model is missing required field: {p}"),
             Self::MissingPath(p) => write!(f, "render_model is missing required field: {p}"),
+            Self::Malformed(why) => write!(f, "{why}"),
         }
     }
 }
@@ -1330,6 +1334,7 @@ impl RenderModel {
     /// from `sections` (one [`RenderMesh`] per section); H3 from `render geometry`.
     pub fn derive_render_meshes(tag: &TagFile) -> Result<Vec<RenderMesh>, RenderModelError> {
         match Game::of(tag) {
+            Game::Halo1 if tag.speartest_name().is_some() => return derive_render_meshes_speartest(tag),
             Game::Halo1 => return derive_render_meshes_gbxmodel(tag),
             Game::Halo2 => return derive_render_meshes_h2(tag),
             Game::Halo3 => {}
@@ -2321,8 +2326,12 @@ fn read_gbxmodel_markers(root: &TagStruct<'_>) -> Vec<MarkerGroup> {
 
 /// CE `gbxmodel` `shaders[]` → [`Material`]s. Material `i` ↔ `shaders[i]`; a
 /// part's `shader index` is its material index directly.
+///
+/// The `materials` of the 1999 tools' model are whole ones in the model itself:
+/// each gives a [`Material`] that names no shader, so the numbers hold.
 fn read_gbxmodel_materials(root: &TagStruct<'_>) -> Vec<Material> {
-    let Some(block) = root.field("shaders").and_then(|f| f.as_block()) else {
+    let block = |name: &str| root.field(name).and_then(|f| f.as_block());
+    let Some(block) = block("shaders").or_else(|| block("materials")) else {
         return Vec::new();
     };
     (0..block.len())
@@ -2362,6 +2371,64 @@ fn derive_render_meshes_gbxmodel(tag: &TagFile) -> Result<Vec<RenderMesh>, Rende
     Ok((0..geometries.len())
         .map(|gi| read_gbxmodel_geometry(&geometries.element(gi).unwrap(), uv_scale, local_nodes))
         .collect())
+}
+
+/// [`derive_render_meshes_gbxmodel`] for the 1999 tools' `mode` tag.
+fn derive_render_meshes_speartest(tag: &TagFile) -> Result<Vec<RenderMesh>, RenderModelError> {
+    let geometries = tag
+        .root()
+        .field("geometries")
+        .and_then(|field| field.as_block())
+        .ok_or(RenderModelError::MissingField("geometries"))?;
+    geometries.iter().map(|geometry| read_speartest_geometry(&geometry)).collect()
+}
+
+fn read_speartest_geometry(geometry: &TagStruct<'_>) -> Result<RenderMesh, RenderModelError> {
+    let (mut vertices, mut indices, mut parts) = (Vec::new(), Vec::new(), Vec::new());
+    for part in geometry.field("parts").and_then(|field| field.as_block()).iter().flat_map(|parts| parts.iter()) {
+        let part = SpeartestPart::read(&part).map_err(|error| match error {
+            SpeartestPartError::MissingField(field) => RenderModelError::MissingField(field),
+            SpeartestPartError::Malformed(why) => RenderModelError::Malformed(why),
+        })?;
+        let (first, index_start) = (vertices.len() as u32, indices.len() as u32);
+        vertices.extend(part.vertices.iter().map(|vertex| {
+            let RealPoint3d { x, y, z } = vertex.position;
+            let RealVector3d { i, j, k } = vertex.normal;
+            let nodes = vertex.nodes.into_iter().flatten().map(|(node, weight)| (i32::from(node), weight));
+            let (nodes, weights) = pack_node_influences(nodes, 0);
+            render_vertex(&VertexIn {
+                position: [x, y, z],
+                normal: [i, j, k],
+                texcoord: vertex.texcoord,
+                nodes,
+                weights,
+                ..VertexIn::default()
+            })
+        }));
+        indices.extend(part.triangles.iter().flatten().map(|&vertex| first + u32::from(vertex)));
+        parts.push(speartest_mesh_part(&part, index_start, indices.len() as u32 - index_start));
+    }
+    Ok(RenderMesh::new(vertices, indices, parts, None))
+}
+
+/// `part` as a mesh part that draws these indices. The tag stores no sorting
+/// position; the part's middle on its main node stands in for one, as tool
+/// makes a gbxmodel part's of its centroid.
+pub fn speartest_mesh_part(part: &SpeartestPart, index_start: u32, index_count: u32) -> RenderMeshPart {
+    RenderMeshPart {
+        material_index: part.material.max(0) as u16,
+        index_start,
+        index_count,
+        part_type: GeometryPartType::OpaqueNonShadowing,
+        sort_position: Some(SortingPosition {
+            plane: RealPlane3d::default(),
+            position: part.center(),
+            radius: 0.0,
+            node_indices: [part.main_node().max(0) as u8, 0, 0, 0],
+            node_weights: [1.0, 0.0, 0.0],
+        }),
+        flags: MeshPartFlags::default(),
+    }
 }
 
 /// Whether a gbxmodel's `flags` has `parts have local nodes` set, by option

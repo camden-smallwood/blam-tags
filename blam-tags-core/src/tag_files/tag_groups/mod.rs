@@ -1672,9 +1672,13 @@ pub fn default_new_element_fields(mut element: TagStructMut<'_>) {
     element.for_each_field_mut(|mut field| match field.as_ref().field_type() {
         TagFieldType::TagReference => {
             let offset = field.struct_data.field_offset(field.layout, field.field_index);
-            if let Some(reference) = field.struct_raw.get_mut(offset..offset + 16) {
-                reference[0..4].copy_from_slice(&[0xFF; 4]);
-                reference[12..16].copy_from_slice(&[0xFF; 4]);
+            // 16 bytes, or 40 where the reference holds its name inline: the
+            // group is first and the runtime index last in both.
+            let type_index = field.layout.fields[field.field_index].type_index as usize;
+            let width = (field.layout.field_types[type_index].size as usize).max(16);
+            if let Some(reference) = field.struct_raw.get_mut(offset..offset + width) {
+                reference[..4].copy_from_slice(&[0xFF; 4]);
+                reference[width - 4..].copy_from_slice(&[0xFF; 4]);
             }
         }
         TagFieldType::CharBlockIndex => { let _ = field.set(TagFieldData::CharBlockIndex(-1)); }

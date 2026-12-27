@@ -282,7 +282,7 @@ impl FadeCurve {
         match game {
             GameId::HaloReach => FadeCurve::ReachSqrt,
             GameId::Halo2 => FadeCurve::H2Sqrt,
-            GameId::HaloCe | GameId::Halo3 | GameId::Halo3Odst | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => FadeCurve::Linear,
+            GameId::HaloCe | GameId::Halo3 | GameId::Halo3Odst | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => FadeCurve::Linear,
         }
     }
 
@@ -299,7 +299,7 @@ impl FadeCurve {
         let square_root = match game {
             GameId::HaloCe => return FadeCurve::classic(game),
             GameId::HaloReach => FadeCurve::ReachSqrt,
-            GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => FadeCurve::H2Sqrt,
+            GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => FadeCurve::H2Sqrt,
         };
         match curve {
             LoopFadeCurve::Linear => FadeCurve::FloorLinear,

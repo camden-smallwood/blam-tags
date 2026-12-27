@@ -88,7 +88,8 @@ pub fn animations_to_dir(
     // Halo CE `model_animations` (antr) predates the gen3 codec-pack model
     // entirely — route it through the classic decoder.
     if &input.header.group_tag.to_be_bytes() == b"antr" {
-        return ce_animations_to_dir(input, None, out_dir, actor_name, version);
+        let model = speartest_model(input, resolver);
+        return ce_animations_to_dir(input, model.as_ref(), out_dir, actor_name, version);
     }
     if let Some(ce) = resolve_ce_animation_graph(input, resolver)? {
         return ce_animations_to_dir(&ce.antr, ce.model.as_ref(), out_dir, actor_name, version);
@@ -210,20 +211,20 @@ fn ce_animations_to_dir(
     // Halo CE `additional node data` is parent-local (no conversion).
     // (This is Halo 1 `antr` — a classic Bungie X-down rig, never Campaign
     // Evolved — so no bone-convention reorientation applies.)
-    let defaults = build_defaults(&skeleton, tag, None, false);
+    let defaults = ce_defaults(&skeleton, tag, model);
 
     let dir = out_dir.join(actor_name).join("animations");
     let mut summary = AnimSummary::default();
     let mut seen: HashSet<PathBuf> = HashSet::new();
 
     for group in animations.iter() {
-        let kind = JmaKind::from_kinds(group.kind(), group.frame_info_kind(), group.world_relative);
+        let extension = ce_jma_extension(group, version);
         let name = group
             .name
             .clone()
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| format!("anim_{}", group.index));
-        let filename = anim_filename(group.name.as_deref(), group.index, kind.extension());
+        let filename = anim_filename(group.name.as_deref(), group.index, extension);
         let dest = dir.join(&filename);
         if !seen.insert(super::output_collision_key(&dest)) {
             summary.warnings.push(format!(
@@ -360,11 +361,16 @@ pub fn resolve_ce_animation_graph(
             std::str::from_utf8(&group).unwrap_or("?"),
         ))
     })?;
-    let antr = resolver.resolve(&antr_rel, "model_animations", u32::from_be_bytes(*b"antr"))?;
+    let ((antr_ext, antr_tag), (model_ext, model_tag)) = if input.speartest_name().is_some() {
+        (("models.animations", *b"antr"), ("models", *b"mode"))
+    } else {
+        (("model_animations", *b"antr"), ("gbxmodel", *b"mod2"))
+    };
+    let antr = resolver.resolve(&antr_rel, antr_ext, u32::from_be_bytes(antr_tag))?;
     // Tolerant: the model only matters for an antr with no nodes, and that
     // case reports its own error.
     let model = find_object_ref(input, "model")
-        .and_then(|r| resolver.resolve(&r, "gbxmodel", u32::from_be_bytes(*b"mod2")).ok());
+        .and_then(|r| resolver.resolve(&r, model_ext, u32::from_be_bytes(model_tag)).ok());
     Ok(Some(CeAnimationInputs { antr, model }))
 }
 
@@ -390,9 +396,51 @@ pub fn ce_skeleton(animations: &CeAnimations<'_>, antr: &TagFile, model: Option<
     let Some(model) = model else { return own };
     let checksum = model.root().read_int_any("node list checksum").map(|v| v as i32);
     if animations.iter().all(|a| Some(a.node_list_checksum) == checksum) {
-        Skeleton::from_tag(model)
-    } else {
-        own
+        return Skeleton::from_tag(model);
+    }
+    // A Speartest antr never carries nodes, and most hold the checksum 0 their
+    // JMAs did: the model of its own name is then its model if it has as many
+    // nodes.
+    if antr.speartest_name().is_some() {
+        let skeleton = Skeleton::from_tag(model);
+        let fits = |a: &CeAnimation<'_>| {
+            a.node_count == skeleton.len() && (a.node_list_checksum == 0 || Some(a.node_list_checksum) == checksum)
+        };
+        if animations.iter().all(fits) {
+            return skeleton;
+        }
+    }
+    own
+}
+
+/// The model a Speartest antr animates, which it does not name: the `mode` tag
+/// of its own name. `None` for every other tag, and where there is none.
+pub fn speartest_model(antr: &TagFile, resolver: &dyn TagResolver) -> Option<TagFile> {
+    let name = antr.speartest_name()?;
+    resolver.resolve(&name, "models", u32::from_be_bytes(*b"mode")).ok()
+}
+
+/// The JMA version a Halo CE antr's own tools read: 16390 for a 1999 Speartest
+/// tag, else [`crate::animation::jma_version`]'s.
+pub fn own_ce_jma_version(antr: &TagFile) -> u16 {
+    if antr.speartest_name().is_some() { 16390 } else { crate::animation::jma_version(Game::Halo1) }
+}
+
+/// The rest pose a Halo CE antr's animations fall back to: its own node data,
+/// or a Speartest model's nodes, turned round as its animations are.
+pub fn ce_defaults(skeleton: &Skeleton, antr: &TagFile, model: Option<&TagFile>) -> Vec<RealOrientation> {
+    let nodes = model.filter(|_| antr.speartest_name().is_some());
+    let nodes = nodes.and_then(|model| model.root().field("nodes")?.as_block());
+    match nodes.filter(|nodes| nodes.len() == skeleton.len()) {
+        Some(nodes) => nodes
+            .iter()
+            .map(|node| RealOrientation {
+                translation: node.read_point3d("default translation"),
+                rotation: node.read_quat("default rotation").conjugate(),
+                scale: 1.0,
+            })
+            .collect(),
+        None => build_defaults(skeleton, antr, None, false),
     }
 }
 
@@ -407,8 +455,11 @@ fn find_object_model_ref(tag: &TagFile) -> Option<String> {
 fn find_object_ref(tag: &TagFile, field: &str) -> Option<String> {
     const PARENTS: &[&str] = &["unit/object", "item/object", "device/object", "object"];
     let root = tag.root();
-    PARENTS.iter().find_map(|parent| {
-        match root.field_path(&format!("{parent}/{field}"))?.value()? {
+    // A Speartest object is a tag of its own, its unit or item another: the
+    // references are at its root.
+    let own = tag.speartest_name().map(|_| field.to_owned());
+    own.into_iter().chain(PARENTS.iter().map(|parent| format!("{parent}/{field}"))).find_map(|path| {
+        match root.field_path(&path)?.value()? {
             TagFieldData::TagReference(r) => r
                 .group_tag_and_name
                 .map(|(_, name)| name)
@@ -756,6 +807,17 @@ pub fn write_ce_group_jma(
 
     let header = out.header(group.node_list_checksum, kind, group.frame_rate);
     finish_jma(&pose, &leading, skeleton, &header, clip, out.dest)
+}
+
+/// The extension of a Halo CE animation's file at JMA `version`. The 1999 tool,
+/// the only reader of 16390, knows `jma`, `jmo` and `jmr` alone, and a `jma`'s
+/// movement is no different there.
+pub fn ce_jma_extension(group: &CeAnimation<'_>, version: u16) -> &'static str {
+    match JmaKind::from_kinds(group.kind(), group.frame_info_kind(), group.world_relative) {
+        kind @ (JmaKind::Jmo | JmaKind::Jmr) => kind.extension(),
+        _ if version <= 16390 => JmaKind::Jma.extension(),
+        kind => kind.extension(),
+    }
 }
 
 /// `<sanitized_name_or_anim_index>.<ext>` for an animation group: the name

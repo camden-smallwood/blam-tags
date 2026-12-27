@@ -8,6 +8,7 @@ pub mod halo1_shader;
 pub mod material_halo4;
 pub mod material_resolve;
 pub mod material_rules;
+pub mod material_speartest;
 pub mod material_submit_halo4;
 pub mod render_method_definitions;
 pub mod render_method_definitions_halo2;

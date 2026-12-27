@@ -39,6 +39,7 @@ use std::io::{Read, Write};
 
 use flate2::read::ZlibDecoder;
 
+use crate::tag_files::tag_fields::TagFieldData;
 use crate::tag_files::tag_groups::{TagBlock, TagField, TagResource, TagStruct};
 use crate::tag_files::single_tag_file::TagFile;
 use crate::typed_enums::{Flags, SchemaEnum};
@@ -251,8 +252,9 @@ impl<'a> Bitmap<'a> {
         let root = tag.root();
         let x360_textures = X360Textures::of(&root);
 
-        let shared_pc_pixels = root
-            .field_path("processed pixel data")
+        let (holder, pixels_field) = picture_holder(&root);
+        let shared_pc_pixels = holder
+            .field(pixels_field)
             .and_then(|f| f.as_data())
             .unwrap_or(&[]);
 
@@ -263,6 +265,8 @@ impl<'a> Bitmap<'a> {
         let (bitmaps, from_xenon) = image_block(&root).ok_or(BitmapError::NotABitmapTag)?;
         let source = if from_xenon {
             PixelSource::Xenon(&x360_textures)
+        } else if speartest_format(&root).is_some() {
+            PixelSource::BigEndian(shared_pc_pixels)
         } else {
             PixelSource::Pc(shared_pc_pixels)
         };
@@ -444,9 +448,12 @@ impl BitmapSprite {
     }
 }
 
-/// Read a `sequences[]`-shaped block. A sprite's missing edge reads as 0.
-fn read_sequence_block(block: Option<&TagBlock<'_>>) -> Vec<BitmapSequence> {
-    let Some(block) = block else { return Vec::new() };
+/// Read a `sequences[]`-shaped block of `holder`. A sprite's missing edge reads
+/// as 0.
+fn read_sequence_block(holder: &TagStruct<'_>, name: &str) -> Vec<BitmapSequence> {
+    let Some(block) = holder.field(name).and_then(|field| field.as_block()) else { return Vec::new() };
+    let side = |image: &TagStruct<'_>, name: &str| image.read_int_any(name).unwrap_or(0) as f32;
+    let sizes: Vec<_> = holder.elements("bitmaps").iter().map(|image| [side(image, "width"), side(image, "height")]).collect();
     (0..block.len())
         .filter_map(|i| block.element(i))
         .map(|seq| BitmapSequence {
@@ -460,6 +467,9 @@ fn read_sequence_block(block: Option<&TagBlock<'_>>) -> Vec<BitmapSequence> {
                     (0..sprites.len())
                         .filter_map(|j| sprites.element(j))
                         .map(|sp| {
+                            if let Some(sprite) = speartest_sprite(&sp, &sizes) {
+                                return sprite;
+                            }
                             let reg = sp.read_point2d("registration point");
                             BitmapSprite {
                                 bitmap_index: sp.read_int_any("bitmap index").unwrap_or(0) as i16,
@@ -501,6 +511,9 @@ fn data_len(field: &TagField<'_>) -> usize {
 /// Xbox 360 block. [`Bitmap::new`] and [`BitmapHeader::read`] both choose
 /// with this, so the two views of one tag agree on how many images it has.
 fn image_block<'r>(root: &TagStruct<'r>) -> Option<(TagBlock<'r>, bool)> {
+    if let Some(format) = speartest_format(root) {
+        return Some((format.field("bitmaps")?.as_block()?, false));
+    }
     let pc = root.field_path("bitmaps").and_then(|f| f.as_block());
     let xenon = root.field_path("xenon bitmaps").and_then(|f| f.as_block());
     let pc_pixels_empty = root
@@ -512,6 +525,79 @@ fn image_block<'r>(root: &TagStruct<'r>) -> Option<(TagBlock<'r>, bool)> {
         (None, Some(x)) => Some((x, true)),
         (None, None) => None,
     }
+}
+
+/// The 1999 Halo CE tools keep every picture of a bitmap tag in up to five
+/// forms (`formats`), each with images, sequences and pixels of its own, and
+/// the game took the one its card had room for. This is the best of them: by
+/// size first, then by depth. `None` for the bitmap tag of any other game.
+fn speartest_format<'r>(root: &TagStruct<'r>) -> Option<TagStruct<'r>> {
+    const BEST_FIRST: [&str; 5] =
+        ["32-bit full-size", "16-bit full-size", "32-bit half-size", "16-bit half-size", "16-bit quarter-size"];
+    let place = |format: &TagStruct<'_>| {
+        let name = format.read_enum_option("format");
+        BEST_FIRST.iter().position(|best| Some(*best) == name.as_deref()).unwrap_or(BEST_FIRST.len())
+    };
+    root.field("formats")?.as_block()?.iter().min_by_key(place)
+}
+
+/// What the 1999 Halo CE takes a pixel of a bitmap's sprites times, so that they
+/// are as large in every form: the stored `scale`, or where that is 0 the
+/// form's own (`blambeta.exe` 0x4028B0). `None` for the tag of another game.
+pub fn speartest_sprite_scale(root: &TagStruct<'_>) -> Option<f32> {
+    let format = speartest_format(root)?;
+    let stored = format.read_real("scale").unwrap_or(0.0);
+    if stored != 0.0 {
+        return Some(stored);
+    }
+    Some(match format.read_enum_option("format").as_deref() {
+        Some("16-bit quarter-size") => 2.0,
+        Some("32-bit full-size" | "16-bit full-size") => 0.5,
+        _ => 1.0,
+    })
+}
+
+/// The edges and the registration point of a sprite of the 1999 Halo CE, which
+/// are pixels of the image `sizes` has the size of, as shares of that image.
+fn speartest_sprite(sprite: &TagStruct<'_>, sizes: &[[f32; 2]]) -> Option<BitmapSprite> {
+    let Some(TagFieldData::Rectangle2d(bounds)) = sprite.field("bounds")?.value() else { return None };
+    let Some(TagFieldData::Point2d(point)) = sprite.field("registration point")?.value() else { return None };
+    let bitmap_index = sprite.read_int_any("bitmap index").unwrap_or(0) as i16;
+    let [width, height] = usize::try_from(bitmap_index).ok().and_then(|index| sizes.get(index)).copied().unwrap_or([1.0; 2]).map(|side| side.max(1.0));
+    Some(BitmapSprite {
+        bitmap_index,
+        left: f32::from(bounds.left) / width,
+        right: f32::from(bounds.right) / width,
+        top: f32::from(bounds.top) / height,
+        bottom: f32::from(bounds.bottom) / height,
+        registration_point: [f32::from(point.x) / width, f32::from(point.y) / height],
+    })
+}
+
+/// The struct that holds a bitmap tag's images, sequences and pixels, and the
+/// name of the pixels' field.
+fn picture_holder<'r>(root: &TagStruct<'r>) -> (TagStruct<'r>, &'static str) {
+    match speartest_format(root) {
+        Some(format) => (format, "pixels"),
+        None => (*root, "processed pixel data"),
+    }
+}
+
+/// The schema name of an image's format. The 1999 Halo CE tools call it the
+/// `encoding`, with names of their own; those no kit bitmap has and whose
+/// texels were not read off the game keep their name, which no reader knows.
+fn format_name_of(image: &TagStruct<'_>) -> Option<String> {
+    image.read_enum_name("format").or_else(|| {
+        let encoding = image.read_enum_option("encoding")?;
+        Some(match encoding.as_str() {
+            "8bit intensity" => "y8",
+            "16bit 565" => "r5g6b5",
+            "16bit 4444" => "a4r4g4b4",
+            "32bit 888" => "x8r8g8b8",
+            "32bit 8888" => "a8r8g8b8",
+            _ => return Some(encoding),
+        }.to_owned())
+    })
 }
 
 /// The format an image's texels are read as. The schema spells both DXN
@@ -529,6 +615,10 @@ fn sampled_format(format: BitmapFormat, x360: bool) -> BitmapFormat {
 enum PixelSource<'a, 'b> {
     /// PC/MCC: the shared `processed pixel data` blob.
     Pc(&'a [u8]),
+    /// The 1999 Halo CE tools: the shared `pixels` blob. An image's largest
+    /// level has big-endian texels, like the rest of the tag; its smaller ones
+    /// are little-endian.
+    BigEndian(&'a [u8]),
     /// Xbox 360: each image's own texture resource.
     Xenon(&'b X360Textures<'a>),
 }
@@ -627,6 +717,21 @@ fn resolve_image_pixels<'a>(
                 None => convert_x360_image_full(elem, primary, secondary),
             }
             .map(|(pixels, mips)| (Cow::Owned(pixels), mips))
+        }
+        PixelSource::BigEndian(shared_pixels) => {
+            let (pixels, mips) = resolve_image_pixels(index, elem, images, &PixelSource::Pc(shared_pixels))?;
+            let Some(format) = format_name_of(&elem).and_then(|name| BitmapFormat::from_schema_name(&name)) else {
+                return Ok((pixels, mips));
+            };
+            let side = |name: &str| elem.read_int_any(name).unwrap_or(0).max(0) as u32;
+            let bytes = |levels| format.surface_bytes(side("width"), side("height"), levels) as usize;
+            let mut pixels = pixels.into_owned();
+            pixels.truncate(bytes(side("mipmap count") + 1));
+            let largest = bytes(1).min(pixels.len());
+            if let Some(largest) = pixels.get_mut(..largest) {
+                endian_swap_for(format).apply(largest);
+            }
+            Ok((Cow::Owned(pixels), mips))
         }
         PixelSource::Pc(shared_pixels) => {
             if shared_pixels.is_empty() {
@@ -1059,7 +1164,7 @@ impl<'a> BitmapImage<'a> {
     /// h3 uses `short_enum` while reach uses `char_enum`; both map the
     /// same way through the wider enum-name reader.
     pub fn format_name(&self) -> Option<String> {
-        self.elem.read_enum_name("format")
+        format_name_of(&self.elem)
     }
 
     /// The format mapped to a known [`BitmapFormat`], if supported.

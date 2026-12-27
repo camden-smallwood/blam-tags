@@ -13,7 +13,7 @@ use std::sync::Arc;
 /// A particle type's `flags`, by name. Each kind of state's
 /// `... forward/backward` shares its name with the other's, so each is the
 /// option after its loop.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParticleTypeFlags {
     pub type_states_loop: bool,
     pub type_states_bounce: bool,
@@ -131,7 +131,7 @@ impl ParticleVariables {
 }
 
 /// A state of a particle type.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TypeState {
     pub duration: [f32; 2],
     pub transition: [f32; 2],
@@ -140,7 +140,7 @@ pub struct TypeState {
 }
 
 /// A state of a type's particles.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CeParticleState {
     pub duration: [f32; 2],
     pub transition: [f32; 2],
@@ -160,7 +160,7 @@ pub struct CeParticleState {
     pub look: Arc<CeSpriteLook>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ParticleType {
     pub flags: ParticleTypeFlags,
     pub initial_count: i32,

@@ -1,5 +1,7 @@
 //! A world without game shader programs: structure, placed models, loose meshes
-//! and the level's diagnostic colorings all use the same frame.
+//! and the level's diagnostic colorings all use the same frame. The models of
+//! the 1999 Halo CE tools have it with their game's look too, which is a matter
+//! of its passes alone ([`render_speartest`](crate::render::render_speartest)).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -10,6 +12,8 @@ use blam_sim::models::models::{BatchOutline, LoadedRenderModel, RenderModelBatch
 use blam_sim::models::render_models::render_model_geometry;
 use blam_sim::objects::object_placement::ObjectIndex;
 use blam_sim::render_methods::material_resolve::slots::TextureSlot as SurfaceSlot;
+use blam_sim::render_methods::material_resolve::textures::MaterialTextures;
+use blam_sim::render_methods::material_speartest::{SpeartestMap, SpeartestMaterials};
 use blam_sim::render_methods::surface_shader::surface_slots;
 use blam_sim::scenario::scenario_sky::visible_sky;
 use blam_sim::scenario::scenario_zone_state::Level;
@@ -29,6 +33,9 @@ use crate::rasterizer::rasterizer_states::CullKey;
 use crate::rasterizer::{DEPTH_CLEAR, PassState};
 use crate::render::render_debug::{overlay_stages, overlay_target};
 use crate::render::render_debug_structure::{DebugColor, material_color};
+use crate::effects::effect_feed::EffectLayer;
+use crate::objects::antennas::antenna_layer;
+use crate::render::render_flares::FlareFeature;
 use crate::render::render_frame_ids::StageId;
 use crate::render::render_game_frame::{ExposureRule, FrameContext, GameFrame, StepContext, ViewContext};
 use crate::render::render_instance::{DrawableTags, Instance, InstanceLighting, PartChoice, PickId};
@@ -40,6 +47,7 @@ use crate::render::render_plain::{
     level_layout, object_layout, opaque_state, transparent_state, wire_state,
 };
 use crate::render::render_scene::Scene;
+use crate::render::render_speartest::{MAPS, STORED_DARK_WIRE, STORED_WIRE, SpeartestPasses};
 use crate::render::render_scene_patch::{EditReport, WorldEditor};
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_sky::{keep_visible_sky, skies_of};
@@ -51,6 +59,7 @@ use crate::render::render_structure::{InstanceOrigin, MeshOrigin, SceneOrigins, 
 use crate::render::render_studio::{Backdrop, RenderMode};
 use crate::render::render_visibility::{VisibleLevel, WalkLimit, walk_level};
 use crate::render::render_world::{SimWorld, WorldKind};
+use crate::render::views::game_views::Halo4View;
 use crate::render::views::render_view_frame::{ExposureValue, GameView, GameViewState};
 use crate::render_methods::material_build::baked_sampler;
 use crate::render_methods::render_method_submit::{EntryName, MaterialEntry, MaterialId, MaterialPasses, MaterialTexture};
@@ -60,12 +69,14 @@ pub(crate) static PLAIN_LOAD: PlainLoad = PlainLoad;
 
 const STRUCTURE: LayerSpec = LayerSpec { name: "structure", needs: &[], build: build_structure };
 const MODELS: LayerSpec = LayerSpec { name: "objects", needs: &[], build: build_objects };
+const CARRIED: LayerSpec = LayerSpec { name: "carried", needs: &[], build: build_carried };
+const FLARES: LayerSpec = LayerSpec { name: "flares", needs: &[], build: build_flares };
 
 impl GameLoad for PlainLoad {
     fn layers(&self, kind: WorldKind) -> &'static [LayerSpec] {
         match kind {
             WorldKind::Level => &[STRUCTURE, MODELS],
-            WorldKind::Object => &[MODELS],
+            WorldKind::Object => &[MODELS, CARRIED, FLARES],
         }
     }
 
@@ -75,7 +86,9 @@ impl GameLoad for PlainLoad {
         let mask = if transparent { mask | Layer::Transparents.bit() } else { mask };
         let skies = cx.level.and_then(|loaded| PlainSkies::of(&loaded.level, cx, scene));
         let cloth = outputs.take::<ClothLayer>(MODELS.name);
-        Ok(Box::new(PlainFrame { game: cx.game, kind: cx.kind, layers: AvailableLayers { mask, visr: false }, skies, cloth }))
+        let flares = outputs.take::<FlareFeature>(FLARES.name);
+        let carried = outputs.take::<EffectLayer>(CARRIED.name);
+        Ok(Box::new(PlainFrame { game: cx.game, kind: cx.kind, speartest: draws_speartest(cx), layers: AvailableLayers { mask, visr: false }, skies, cloth, sprites: SpeartestSprites { flares, carried } }))
     }
 }
 
@@ -83,9 +96,20 @@ pub struct PlainFrame {
     game: Option<GameId>,
     kind: WorldKind,
     layers: AvailableLayers,
+    /// The textured looks are the 1999 Halo CE's own.
+    speartest: bool,
     skies: Option<PlainSkies>,
     /// The sheets objects wear, moved as with game shaders.
     cloth: Option<ClothLayer>,
+    sprites: SpeartestSprites,
+}
+
+/// What hangs on an object, where the textured looks are the 1999 Halo CE's.
+struct SpeartestSprites {
+    /// Of its lights.
+    flares: Option<FlareFeature>,
+    /// Its glows and what its effects let go of.
+    carried: Option<EffectLayer>,
 }
 
 struct PlainSkies {
@@ -121,7 +145,7 @@ impl PlainSkies {
                 .map(|cluster| cluster.bsp)
                 .or_else(|| self.level.bsps.first().map(|bsp| bsp.index))
                 .and_then(|bsp| scenario.bsps.get(usize::from(bsp))?.default_sky),
-            GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => return,
+            GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => return,
         };
         let filter = visible.set.occluder_filter.clone();
         keep_visible_sky(&mut visible.set, &self.slots, sky);
@@ -147,13 +171,16 @@ impl GameFrame for PlainFrame {
         visible
     }
 
-    fn view(&self, _: &ViewContext<'_>, _: &VisibleLevel, _: &mut GameViewState, _: ExposureValue) -> GameView {
+    fn view(&self, cx: &ViewContext<'_>, _: &VisibleLevel, _: &mut GameViewState, _: ExposureValue) -> GameView {
         match self.game {
             Some(GameId::HaloCe) => GameView::Halo1(Box::default()),
             Some(GameId::Halo2) => GameView::Halo2(Box::default()),
             Some(GameId::Halo3 | GameId::Halo3Odst) => GameView::Halo3(Box::default()),
             Some(GameId::HaloReach) => GameView::Reach(Box::default()),
-            Some(GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 | GameId::CampaignEvolved) | None => GameView::Halo4(Box::default()),
+            Some(GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 | GameId::HaloCeSpeartest | GameId::CampaignEvolved) | None => {
+                let flares = self.sprites.flares.as_ref().map(|flares| flares.view_of(cx, None, 0.0, None)).unwrap_or_default();
+                GameView::Halo4(Box::new(Halo4View { flares, ..Halo4View::default() }))
+            }
         }
     }
 
@@ -162,7 +189,11 @@ impl GameFrame for PlainFrame {
             WorldKind::Level => plain_level_frame(cx, cx.input.color.unwrap_or_default()),
             WorldKind::Object => {
                 let mode = cx.input.studio.as_ref().map_or(RenderMode::Textured, |studio| studio.mode);
-                picture(cx, SOLID, mode, false)
+                if self.speartest && mode.uses_textures() {
+                    speartest_picture(cx, &self.sprites, mode.draws_wireframe(), false)
+                } else {
+                    picture(cx, SOLID, mode, false)
+                }
             }
         }
     }
@@ -171,7 +202,13 @@ impl GameFrame for PlainFrame {
         match (self.kind, cx.input.color) {
             (WorldKind::Level, Some(color)) if color != DebugColor::Game => plain_level_frame(cx, color),
             (WorldKind::Level, _) => picture(cx, MATERIAL, RenderMode::Solid, true),
-            (WorldKind::Object, _) => picture(cx, SOLID, RenderMode::TexturedWireframe, true),
+            (WorldKind::Object, _) => {
+                let mut frame = picture(cx, SOLID, RenderMode::TexturedWireframe, true);
+                if self.speartest {
+                    frame.stages.extend(speartest_picture(cx, &self.sprites, true, true).stages);
+                }
+                frame
+            }
         }
     }
 
@@ -183,7 +220,7 @@ impl GameFrame for PlainFrame {
             Some(GameId::Halo2) => GameViewState::Halo2(Box::default()),
             Some(GameId::Halo3 | GameId::Halo3Odst) => GameViewState::Halo3(Box::default()),
             Some(GameId::HaloReach) => GameViewState::Reach(Box::default()),
-            Some(GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 | GameId::CampaignEvolved) | None => GameViewState::Halo4(Box::default()),
+            Some(GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 | GameId::HaloCeSpeartest | GameId::CampaignEvolved) | None => GameViewState::Halo4(Box::default()),
         }
     }
 
@@ -276,6 +313,74 @@ fn picture(cx: &FrameContext<'_>, entry: EntryName, mode: RenderMode, warm: bool
     FrameDesc { targets: overlay_target(cx).into_iter().collect(), stages, shaders: vec![Arc::clone(&ENCODE)], hdr: HdrFormat::Wide, ..FrameDesc::default() }
 }
 
+/// Without game shaders nothing an object's light does is drawn, in any game.
+fn build_flares(cx: &LoadCx<'_>) -> Result<ScenePart, LoadError> {
+    let mut sink = SceneSink::default();
+    let flares = if draws_speartest(cx) { FlareFeature::load(cx, &mut sink)? } else { None };
+    Ok(sink.into_part(flares.map(|flares| Box::new(flares) as Box<dyn LayerOutput>)))
+}
+
+fn build_carried(cx: &LoadCx<'_>) -> Result<ScenePart, LoadError> {
+    let mut sink = SceneSink::default();
+    let carried = if draws_speartest(cx) { antenna_layer(cx, &mut sink) } else { None };
+    Ok(sink.into_part(carried.map(|carried| Box::new(carried) as Box<dyn LayerOutput>)))
+}
+
+/// Whether the world's models draw as the 1999 Halo CE draws them.
+fn draws_speartest(cx: &LoadCx<'_>) -> bool {
+    cx.game == Some(GameId::HaloCeSpeartest) && cx.kind == WorldKind::Object && cx.options.game_shaders
+}
+
+/// The 1999 Halo CE's picture of a model: the maps of what is opaque one over
+/// the other, then what blends, from the back to the front, the glows and
+/// particles, and the flares of its lights. It draws stored values into the 8-bit picture.
+fn speartest_picture(cx: &FrameContext<'_>, sprites: &SpeartestSprites, wireframe: bool, warm: bool) -> FrameDesc {
+    let background = match cx.input.studio.as_ref().map(|studio| studio.backdrop) {
+        Some(Backdrop::Theme(color)) => color,
+        Some(Backdrop::Clear) => [0.0; 3],
+        None => BACKGROUND.first_chunk::<3>().map_or([0.0; 3], |light| light.map(|light| encoded(light as f32))),
+    };
+    let [red, green, blue] = background;
+    let dark_wire = red * 0.2126 + green * 0.7152 + blue * 0.0722 > 0.5;
+    let layers = if warm { LevelLayers::ALL_ON } else { cx.input.layers };
+    let targets = TargetSet { color: vec![TargetRef::Ldr], depth: Some(TargetRef::Depth), ..TargetSet::default() };
+    let overlays = overlay_stages(cx, TargetRef::Ldr);
+    let mut stages = vec![StageDesc {
+        targets: targets.clone(),
+        clear: Some(ClearValues {
+            color: Some([f64::from(red), f64::from(green), f64::from(blue), 0.0]),
+            depth: Some(DEPTH_CLEAR),
+            ..ClearValues::default()
+        }),
+        ..StageDesc::clear(StageId::PlainOpaque)
+    }];
+    for map in MAPS {
+        stages.push(draw(StageId::PlainOpaque, map, PassFilter::Opaque, DrawOrder::StateSorted, targets.clone(), None, None));
+    }
+    stages.extend(overlays.under);
+    if layers.shown(Layer::Transparents) {
+        stages.push(draw(StageId::PlainTransparents, MAPS[0], PassFilter::Only(PartKind::Transparent), DrawOrder::BackToFront, targets.clone(), None, None));
+    }
+    if layers.shown(Layer::Particles) {
+        stages.extend(sprites.carried.as_ref().and_then(|carried| carried.plain_stage(cx)));
+    }
+    if layers.shown(Layer::Flares)
+        && let (Some(flares), GameView::Halo4(view)) = (&sprites.flares, cx.game)
+    {
+        stages.extend(flares.draw_stage(&view.flares, &cx.input.view, TargetRef::Ldr, warm));
+    }
+    if wireframe {
+        let pass = if layers.shown(Layer::Transparents) { PassFilter::All } else { PassFilter::Opaque };
+        for (entry, dark) in [(STORED_WIRE, false), (STORED_DARK_WIRE, true)] {
+            if warm || dark == dark_wire {
+                stages.push(draw(StageId::Wireframe, entry, pass, DrawOrder::StateSorted, targets.clone(), None, None));
+            }
+        }
+    }
+    stages.extend(overlays.over);
+    FrameDesc { targets: overlay_target(cx).into_iter().collect(), stages, ..FrameDesc::default() }
+}
+
 fn draw(
     id: StageId, entry: EntryName, pass: PassFilter, order: DrawOrder, targets: TargetSet, state_override: Option<PassState>,
     overrides: Option<Arc<DrawOverrides>>,
@@ -288,10 +393,35 @@ fn linear(channel: f32) -> f32 {
     if channel <= 0.04045 { channel / 12.92 } else { ((channel + 0.055) / 1.055).powf(2.4) }
 }
 
+fn encoded(light: f32) -> f32 {
+    if light <= 0.0031308 { light * 12.92 } else { 1.055 * light.powf(1.0 / 2.4) - 0.055 }
+}
+
 fn palette_override(cx: &FrameContext<'_>) -> Option<Arc<DrawOverrides>> {
     let colors = cx.input.overlay.cluster_colors.as_ref()?;
     let map = crate::render::render_plain::cluster_map(colors);
     Some(Arc::new(DrawOverrides { textures: vec![(None, TextureSlot::Index(0), map)], ..DrawOverrides::default() }))
+}
+
+/// Where a surface's material is.
+#[derive(Clone, Copy)]
+enum SurfaceReference<'a> {
+    /// A shader or material tag.
+    Shader(TagReferenceAt<'a>),
+    /// A material that stands in its model (the 1999 Halo CE tools').
+    InModel { model: TagReferenceAt<'a>, material: u16 },
+}
+
+/// What the plain picture takes of a material in its model besides its bitmaps.
+#[derive(Debug, Clone, Default)]
+struct InModelLook {
+    transparent: bool,
+    /// By the alpha of its base bitmap.
+    alpha: bool,
+    change_color: Option<u8>,
+    two_sided: bool,
+    /// Another map whose alpha goes into the surface's.
+    second: Option<SpeartestMap>,
 }
 
 /// Material definitions are read only when a real batch first asks for them.
@@ -305,22 +435,35 @@ impl<'a> Materials<'a> {
         Self { cx, textures: TextureTable::new(cx.tags.kit().clone()) }
     }
 
-    fn surface(&self, reference: Option<TagReferenceAt<'_>>, color: [f32; 4], level: bool, lines: bool) -> (MaterialEntry, PartKind) {
+    fn surface(&self, reference: Option<SurfaceReference<'_>>, color: [f32; 4], level: bool, lines: bool) -> (MaterialEntry, PartKind) {
         let (material, kind) = self.surface_material(reference, color, lines);
         let material = if level { material.level() } else { material.object() };
         (self.entry(material), kind)
     }
 
-    fn surface_material(&self, reference: Option<TagReferenceAt<'_>>, color: [f32; 4], lines: bool) -> (PlainMaterial, PartKind) {
+    fn surface_material(&self, reference: Option<SurfaceReference<'_>>, color: [f32; 4], lines: bool) -> (PlainMaterial, PartKind) {
         let mut material = PlainMaterial::new(color);
         let mut kind = PartKind::Opaque;
+        // Of a surface of the 1999 Halo CE.
+        let mut look = None;
         if !lines && let Some(reference) = reference {
-            let shader = surface_slots(self.cx.tags, Some(reference));
-            if shader.sort().transparent {
+            let (transparent, slots) = match reference {
+                SurfaceReference::Shader(reference) => {
+                    let shader = surface_slots(self.cx.tags, Some(reference));
+                    (shader.sort().transparent, shader.slots())
+                }
+                SurfaceReference::InModel { model, material } => {
+                    let (found, slots) = self.model_material(model, material);
+                    let found = found.unwrap_or_default();
+                    let transparent = found.transparent;
+                    look = Some(found);
+                    (transparent, slots)
+                }
+            };
+            if transparent {
                 material.color[3] = 0.5;
                 kind = PartKind::Transparent;
             }
-            let slots = shader.slots();
             let map = |slot| {
                 let slot = slots.get(slot)?;
                 let map = &slot.map;
@@ -329,8 +472,16 @@ impl<'a> Materials<'a> {
             };
             let detail = map(SurfaceSlot::Detail);
             let mask = (detail.is_some() && slots.detail.mask != 0).then(|| map(SurfaceSlot::Multipurpose)).flatten();
+            let second = look.as_ref().and_then(|look: &InModelLook| {
+                let map = look.second.as_ref()?;
+                let sampler = baked_sampler(map.sampler, self.cx.game, 0.0);
+                Some((self.textures.get(self.cx.tags, map.bitmap.as_ref()?, 0, TextureKind::D2, sampler)?, map.scale, map.offset))
+            });
             let maps = [map(SurfaceSlot::Base), map(SurfaceSlot::AlphaTest), detail, mask, map(SurfaceSlot::Bump), map(SurfaceSlot::BumpDetail)];
             material = material.maps(maps, slots.detail);
+            if let Some(look) = look {
+                material = material.stored().blended(look.alpha, look.change_color, look.two_sided).second_alpha(second);
+            }
         }
         if lines {
             material = material.lines();
@@ -338,7 +489,48 @@ impl<'a> Materials<'a> {
         (material, kind)
     }
 
-    fn entry(&self, material: PlainMaterial) -> MaterialEntry {
+    /// How material `index` of `model` looks, and its bitmaps.
+    fn model_material(&self, model: TagReferenceAt<'_>, index: u16) -> (Option<InModelLook>, MaterialTextures) {
+        match self.cx.tags.runtime::<SpeartestMaterials>(model, &()) {
+            Ok(materials) => match materials.0.get(usize::from(index)) {
+                Some(material) => {
+                    let look = InModelLook {
+                        transparent: material.transparent(),
+                        alpha: material.blends_by_alpha(),
+                        change_color: material.change_color,
+                        two_sided: material.double_sided,
+                        second: material.second_alpha().cloned(),
+                    };
+                    (Some(look), material.slots())
+                }
+                None => (None, MaterialTextures::failed(format!("the model has no material {index}"))),
+            },
+            Err(error) => (None, MaterialTextures::failed(error.to_string())),
+        }
+    }
+
+    /// The materials that draw a model's surface, in order: one, but for a
+    /// surface of the 1999 Halo CE that blends, which has one for each pass.
+    fn model_surface(&self, reference: Option<SurfaceReference<'_>>, color: [f32; 4], lines: bool) -> (Vec<MaterialEntry>, PartKind) {
+        if !lines
+            && draws_speartest(self.cx)
+            && let Some(SurfaceReference::InModel { model, material }) = reference
+            && let Ok(materials) = self.cx.tags.runtime::<SpeartestMaterials>(model, &())
+            && let Some(material) = materials.0.get(usize::from(material))
+            && !material.maps.is_empty()
+        {
+            let (plain, kind) = self.surface_material(reference, color, false);
+            let passes = SpeartestPasses::of(material, plain.object(), |map| {
+                let sampler = baked_sampler(map.sampler, self.cx.game, 0.0);
+                self.textures.get(self.cx.tags, map.bitmap.as_ref()?, 0, TextureKind::D2, sampler)
+            });
+            return (passes.into_iter().map(|passes| self.entry(passes)).collect(), kind);
+        }
+        let (entry, kind) = self.surface(reference, color, false, lines);
+        (vec![entry], kind)
+    }
+
+    fn entry(&self, material: impl MaterialPasses + 'static) -> MaterialEntry {
         material.images(&mut |texture, kind| self.cx.sink.texture(texture, kind));
         MaterialEntry { passes: Arc::new(material), origin: None, wants_scope_camera: false }
     }
@@ -367,7 +559,7 @@ fn build_structure(cx: &LoadCx<'_>) -> Result<ScenePart, LoadError> {
                         let parts: Vec<_> = piece.parts.iter().filter(|part| !part.part_type.is_for_lightmapper(bsp.structure.game) && part.index_count != 0).map(|part| {
                             let index = part.material_index;
                             let (material, kind) = *bsp_materials.entry(index).or_insert_with(|| {
-                                let reference = bsp.structure.materials.get(usize::from(index)).and_then(|tag| Some(TagReferenceAt { group: tag.group?, name: &tag.path }));
+                                let reference = bsp.structure.materials.get(usize::from(index)).and_then(|tag| Some(SurfaceReference::Shader(TagReferenceAt { group: tag.group?, name: &tag.path })));
                                 let (entry, kind) = materials.surface(reference, material_color(u32::from(bsp.index) * 65536 + u32::from(index)), true, false);
                                 origins.materials.push(Some((bsp.index, index)));
                                 (sink.material(entry), kind)
@@ -524,8 +716,13 @@ fn build_objects(cx: &LoadCx<'_>) -> Result<ScenePart, LoadError> {
     }
     // The sheets the objects wear, in the plain materials of their shaders.
     let mut sheet_material = |sink: &mut SceneSink, reference: Option<TagReferenceAt<'_>>| {
-        let (entry, kind) = materials.surface(reference, material_color(0), false, false);
-        (sink.material(entry), kind)
+        // A flag of the 1999 Halo CE is its own material.
+        let reference = reference.map(|tag| match tag.group.to_be_bytes() {
+            [b'f', b'l', b'a', b'g'] => SurfaceReference::InModel { model: tag, material: 0 },
+            _ => SurfaceReference::Shader(tag),
+        });
+        let (mut entries, kind) = materials.model_surface(reference, material_color(0), false);
+        (sink.material(entries.swap_remove(0)), kind)
     };
     let cloth = ClothLayer::build_plain(cx, &mut sink, &mut sheet_material);
     Ok(sink.into_part(cloth.map(|cloth| Box::new(cloth) as Box<dyn LayerOutput>)))
@@ -554,7 +751,7 @@ struct BuiltModel {
     vertices: blam_tags::render_geometry::VertexRange,
     indices: blam_tags::render_geometry::IndexRange,
     nodes: Arc<[u16]>,
-    materials: HashMap<BatchMaterialKey, (MaterialId, PartKind)>,
+    materials: HashMap<BatchMaterialKey, (Vec<MaterialId>, PartKind)>,
     choices: HashMap<Vec<u32>, Option<MeshId>>,
 }
 
@@ -593,15 +790,18 @@ impl BuiltModel {
                 continue;
             }
             let index = batch.material_index;
-            let (material, kind) = *self.materials.entry((index, batch.flat_color, lines)).or_insert_with(|| {
+            let (drawn, kind) = self.materials.entry((index, batch.flat_color, lines)).or_insert_with(|| {
                 let (reference, color) = preview_surface(materials, &self.model, batch);
-                let (entry, kind) = materials.surface(reference, color, false, lines);
-                (sink.material(entry), kind)
+                let (entries, kind) = materials.model_surface(reference, color, lines);
+                (entries.into_iter().map(|entry| sink.material(entry)).collect(), kind)
             });
-            let mut part = MeshPart::new(batch.index_start, count as u32, material);
-            part.sort = batch.sort_position.map(|point| SortPoint::of_batch(point, None));
-            part.kind = kind;
-            parts.push(part);
+            // Parts at one place keep this order when they are sorted.
+            for &material in drawn.iter() {
+                let mut part = MeshPart::new(batch.index_start, count as u32, material);
+                part.sort = batch.sort_position.map(|point| SortPoint::of_batch(point, None));
+                part.kind = *kind;
+                parts.push(part);
+            }
         }
         let bounds = Aabb { min: self.model.bounds_min, max: self.model.bounds_max };
         let mesh = (!parts.is_empty()).then(|| {
@@ -612,10 +812,13 @@ impl BuiltModel {
     }
 }
 
-fn preview_surface<'a>(materials: &Materials<'_>, model: &'a LoadedRenderModel, batch: &RenderModelBatch) -> (Option<TagReferenceAt<'a>>, [f32; 4]) {
+fn preview_surface<'a>(materials: &Materials<'_>, model: &'a LoadedRenderModel, batch: &RenderModelBatch) -> (Option<SurfaceReference<'a>>, [f32; 4]) {
     let index = batch.material_index;
     let shader = model.materials.get(usize::from(index)).filter(|shader| !shader.shader_path.is_empty() && materials.cx.game.is_some());
-    let reference = shader.map(|shader| TagReferenceAt { group: shader.shader_group, name: &shader.shader_path });
+    let reference = shader.map(|shader| {
+        let tag = TagReferenceAt { group: shader.shader_group, name: &shader.shader_path };
+        shader.in_model.map_or(SurfaceReference::Shader(tag), |material| SurfaceReference::InModel { model: tag, material })
+    });
     let color = batch.flat_color.map_or_else(|| material_color(u32::from(index)), |[r, g, b]| {
         [linear(f32::from(r) / 255.0), linear(f32::from(g) / 255.0), linear(f32::from(b) / 255.0), 1.0]
     });

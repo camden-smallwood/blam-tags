@@ -1355,7 +1355,7 @@ pub fn door_occlusion_from_word(game: GameId, word: u16) -> f32 {
 fn centers_door_codes(game: GameId) -> bool {
     match game {
         GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp => true,
-        GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::CampaignEvolved | GameId::Halo5 => false,
+        GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => false,
     }
 }
 
@@ -2224,7 +2224,7 @@ impl ObstructionWorld {
             GameId::Halo2 => world.read_h2_audibility(level, objects, tags),
             GameId::Halo3 | GameId::Halo3Odst => crate::sound::sound_loops_halo3::read_cluster_distances(&mut world, level),
             GameId::HaloReach => world.attach_reach_instances(level),
-            GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => {}
+            GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => {}
         }
         if rules.room_propagation {
             world.read_rooms(level);
@@ -2608,7 +2608,7 @@ impl ObstructionWorld {
     pub fn set_machine_position(&self, game: GameId, object: ObjectIndex, position: f32) {
         match game {
             GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp => {}
-            GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => return,
+            GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => return,
         }
         let position = if position.is_finite() { position.clamp(0.0, 1.0) } else { 0.0 };
         let Ok(mut live) = self.live.lock() else { return };

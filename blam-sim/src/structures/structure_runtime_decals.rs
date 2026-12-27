@@ -270,7 +270,7 @@ fn decal_definition(cx: &BuildContext<'_>, e: &TagStruct<'_>, index: usize) -> D
             }
             out.bitmap = ["alpha_map", "base_map"].iter().filter_map(|name| method.parameter(name)?.bitmap.as_ref()).find_map(|bitmap| decal_bitmap(cx, bitmap));
         }
-        Some(GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5) | None => {}
+        Some(GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest) | None => {}
     }
     if let Some(bitmap) = &out.bitmap {
         out.bitmap_aspect = bitmap.images.first().map_or(1.0, |image| aspect(image.width, image.height));
@@ -988,7 +988,7 @@ pub fn decals_place(level: &Level, tags: &Tags, threads: usize) -> Result<Placed
             }));
             None
         }
-        GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => None,
+        GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => None,
     };
     if let Some(limits) = limits {
         let jobs: Vec<_> = level.active.iter().flat_map(|bsp| structure_bsp_build_runtime_decals(level, bsp)).collect();

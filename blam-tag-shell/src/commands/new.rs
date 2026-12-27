@@ -51,11 +51,7 @@ pub fn run(ctx: &CliContext, group: &str, output: Option<&str>) -> Result<()> {
 /// `TagFile::new` builds, so a tag made for them with that could not be
 /// opened by their tools.
 fn classic_engine_for(game: &str) -> Option<ClassicEngine> {
-    match game {
-        "haloce_mcc" => Some(ClassicEngine::HaloCe),
-        "halo2_mcc" => Some(ClassicEngine::Halo2V4),
-        _ => None,
-    }
+    ClassicEngine::of_definitions(game)
 }
 
 #[cfg(test)]
@@ -66,6 +62,7 @@ mod tests {
     fn a_new_halo_ce_or_halo_2_tag_is_a_classic_file() {
         assert!(matches!(classic_engine_for("haloce_mcc"), Some(ClassicEngine::HaloCe)));
         assert!(matches!(classic_engine_for("halo2_mcc"), Some(ClassicEngine::Halo2V4)));
+        assert!(matches!(classic_engine_for("haloce_speartest"), Some(ClassicEngine::HaloCeSpeartest)));
         assert!(classic_engine_for("halo3_mcc").is_none());
 
         let schema = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

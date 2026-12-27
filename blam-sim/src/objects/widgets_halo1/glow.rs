@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use blam_tags::{TagStruct, math::real_math::{cross, dot, nonzero_unit}};
-use blam_tags::bitmap::BitmapHeader;
+use blam_tags::bitmap::{BitmapHeader, speartest_sprite_scale};
+use blam_tags::game::GameId;
 use crate::effects::classic_effects::{CeSprite, CeSpriteLook, Screen};
 use crate::game::game_rules::HALO1_TICK_RATE;
 use crate::math::random_math_halo1::CeRandom;
@@ -77,6 +78,10 @@ pub struct CeGlowDefinition {
     pub colors: [[f32; 3]; 2],
     pub color_rate: f32,
     pub fading: f32,
+    /// What the way along the chain is divided by at either end, for the share
+    /// that is left there: half of `fading`, all of it in the 1999 build, whose
+    /// glows jump from half to full (`blambeta.exe` 0x444E50).
+    pub fade_width: f32,
     pub generation: f32,
     pub lifetime: f32,
     pub trailing_velocity: f32,
@@ -101,12 +106,19 @@ pub fn read_bounds(root: TagStruct<'_>, name: &str) -> [f32; 2] {
 }
 
 pub(super) fn read_glow(cx: &BuildContext<'_>, root: TagStruct<'_>) -> Option<CeGlowDefinition> {
+    let speartest = cx.game() == Some(GameId::HaloCeSpeartest);
     let marker = root.read_string("attachment marker").unwrap_or_default();
     // `glow_new`: only a bitmap of sprites makes one.
     let bitmap = reference(root, "texture")?;
     let header = cx.noted(cx.runtime::<BitmapHeader>(&bitmap, &()))?;
     let texture = cx.noted(cx.tag(&bitmap))?;
-    if !texture.root().field("type").is_some_and(|field| field.enum_is("sprites")) {
+    if speartest {
+        // Every glow of the kit is added and faces the screen.
+        if root.option("render mode") != "add" || root.option("render orientation") != "normal" {
+            cx.note(format!("{}: this kind of glow is not shown for this game", cx.key().name));
+            return None;
+        }
+    } else if !texture.root().field("type").is_some_and(|field| field.enum_is("sprites")) {
         return None;
     }
     let sprite = header.sequences.first()?.sprites.first()?;
@@ -115,7 +127,12 @@ pub(super) fn read_glow(cx: &BuildContext<'_>, root: TagStruct<'_>) -> Option<Ce
     let image_width = f32::from(info.width.max(1));
     let rect = sprite.rect();
     let registration = sprite.registration_point;
-    let dimension = ((rect[1] - rect[0]) * image_width).trunc();
+    // The 1999 build divides a size by the image and not the sprite (0x444CC0),
+    // and its sprites have a scale of their own.
+    let dimension = match speartest_sprite_scale(&texture.root()) {
+        Some(scale) => image_width / scale,
+        None => ((rect[1] - rect[0]) * image_width).trunc(),
+    };
     let real = |name: &str| root.read_real(name).unwrap_or(0.0);
     let attachment = |n: usize| {
         function_slot(crate::tag_files::tag_fields::nth_field(
@@ -139,6 +156,7 @@ pub(super) fn read_glow(cx: &BuildContext<'_>, root: TagStruct<'_>) -> Option<Ce
             "normal particle distribution",
             &[
                 ("distributed randomly", NormalDistribution::Randomly),
+                ("normal particles distributed randomly", NormalDistribution::Randomly),
                 ("distributed uniformly", NormalDistribution::Uniformly),
             ],
         ),
@@ -149,6 +167,9 @@ pub(super) fn read_glow(cx: &BuildContext<'_>, root: TagStruct<'_>) -> Option<Ce
                 ("emit vertically", TrailingDistribution::Vertically),
                 ("emit normal (up)", TrailingDistribution::Normal),
                 ("emit randomly", TrailingDistribution::Randomly),
+                ("particles emit vertically", TrailingDistribution::Vertically),
+                ("particles emit normal (up)", TrailingDistribution::Normal),
+                ("particles emit randomly", TrailingDistribution::Randomly),
             ],
         ),
         flags: GlowFlags::read(root),
@@ -175,7 +196,7 @@ pub(super) fn read_glow(cx: &BuildContext<'_>, root: TagStruct<'_>) -> Option<Ce
             real("distance to object mul high"),
         ],
         size_source: attachment(4),
-        size: read_bounds(root, "particle size bounds"),
+        size: if speartest { [real("particle size lower bound"), real("particle size upper bound")] } else { read_bounds(root, "particle size bounds") },
         color_source: attachment(5),
         colors: [
             [color_low[0], color_low[1], color_low[2]],
@@ -183,6 +204,7 @@ pub(super) fn read_glow(cx: &BuildContext<'_>, root: TagStruct<'_>) -> Option<Ce
         ],
         color_rate: real("color rate of change"),
         fading: real("fading percentage of glow"),
+        fade_width: real("fading percentage of glow") * if speartest { 1.0 } else { 0.5 },
         generation: real("particle generation freq"),
         lifetime: real("lifetime of trailing particles"),
         trailing_velocity: real("velocity of trailing particles"),
@@ -216,7 +238,8 @@ impl GlowFlags {
         Self {
             modify_color_by_t: set("modify particle color in range"),
             reverse: set("particles move backwards"),
-            alternate: set("particles move in both directions"),
+            // Misspelled in the 1999 build.
+            alternate: set("particles move in both directions") || set("partices move in both directions"),
             trailing_fade: set("trailing particles fade over time"),
             trailing_shrink: set("trailing particles shrink over time"),
             trailing_slow: set("trailing particles slow over time"),
@@ -645,11 +668,11 @@ impl RunningGlow {
         let along = particle.t / self.total;
         let edge = glow.fading * 0.5;
         particle.fade = if along < edge {
-            along / edge
+            along / glow.fade_width
         } else if along <= 1.0 - edge {
             1.0
         } else {
-            (1.0 - along) / edge
+            (1.0 - along) / glow.fade_width
         };
         particle.fade = if particle.fade >= 0.0 {
             particle.fade.min(1.0)
@@ -754,7 +777,7 @@ mod tests {
                 modify_color_by_t: false, reverse: false, alternate: false, trailing_fade: false, trailing_shrink: false, trailing_slow: false,
             },
             rotation: still, translation: still, distance_source: None, distance: [0.0; 2], distance_multiplier: [0.0; 2],
-            size_source: None, size: [0.0; 2], color_source: None, colors: [[1.0; 3]; 2], color_rate: 0.0, fading: 0.0, generation: 0.0,
+            size_source: None, size: [0.0; 2], color_source: None, colors: [[1.0; 3]; 2], color_rate: 0.0, fading: 0.0, fade_width: 0.0, generation: 0.0,
             lifetime: 0.0, trailing_velocity: 0.0, trailing_t: [0.0; 2], dimension: 1.0, rect: [0.0; 4], registration: [0.0; 2], image_width: 1.0,
             image: 0, look: additive(TagReference::default(), false),
         })

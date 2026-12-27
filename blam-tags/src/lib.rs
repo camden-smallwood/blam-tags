@@ -95,6 +95,7 @@ pub mod physics_import;
 pub mod extract;
 pub mod render_geometry;
 pub mod render_model;
+pub mod render_model_speartest;
 pub mod monolithic;
 pub mod render_import;
 pub mod render_method;

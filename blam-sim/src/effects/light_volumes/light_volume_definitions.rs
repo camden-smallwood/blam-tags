@@ -238,7 +238,8 @@ fn read_light_volume(cx: &BuildContext<'_>, at: usize, element: TagStruct<'_>) -
             | GameId::Halo3Odst
             | GameId::HaloReach
             | GameId::CampaignEvolved
-            | GameId::Halo5,
+            | GameId::Halo5
+            | GameId::HaloCeSpeartest,
         )
         | None => false,
     };

@@ -75,13 +75,16 @@ pub fn tag_ref_path(s: &TagStruct<'_>, path: &str) -> Option<String> {
 /// resolver appends the group extension without stripping, producing
 /// on-disk files like `..._1.bitmap.decal_system`. Using
 /// `Path::set_extension` here would strip the `.bitmap` portion and
-/// miss those files.
+/// miss those files. An empty `ext` adds nothing: the 1999 tools' files have
+/// no extension.
 pub fn resolve_tag_path(tags_root: &Path, rel: &str, ext: &str) -> PathBuf {
     let rel_path: PathBuf = rel.split('\\').collect();
     let p = tags_root.join(&rel_path);
     let mut s = p.into_os_string();
-    s.push(".");
-    s.push(ext);
+    if !ext.is_empty() {
+        s.push(".");
+        s.push(ext);
+    }
     PathBuf::from(s)
 }
 

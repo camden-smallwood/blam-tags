@@ -115,7 +115,7 @@ const PLAIN_STRIDE: usize = 88;
 /// The vertices an object of the game is drawn with.
 fn object_layout(game: GameId) -> LevelVertexLayout {
     match game {
-        GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::CampaignEvolved | GameId::Halo5 => {
+        GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => {
             LevelVertexLayout::Skinned
         }
         GameId::HaloReach => LevelVertexLayout::ReachSkinned,

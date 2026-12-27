@@ -47,7 +47,8 @@ impl ObjectFunctions {
             | GameId::Halo4
             | GameId::Halo2Amp
             | GameId::CampaignEvolved
-            | GameId::Halo5 => NamedObjectFunctions::read(object, model, game).map(Self::Named),
+            | GameId::Halo5
+            | GameId::HaloCeSpeartest => NamedObjectFunctions::read(object, model, game).map(Self::Named),
         }
     }
 

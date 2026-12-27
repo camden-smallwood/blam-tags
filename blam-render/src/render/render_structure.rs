@@ -117,7 +117,7 @@ impl SceneOrigins {
                 }
                 GameId::Halo3Odst => Some(u32::from(cluster)),
                 GameId::HaloCe | GameId::Halo2 | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp
-                | GameId::CampaignEvolved | GameId::Halo5 => None,
+                | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => None,
             },
             InstanceOrigin::Layer { .. } => None,
         }
@@ -446,7 +446,7 @@ fn collect_placements<'a>(
             GameId::Halo3 | GameId::Halo3Odst => structure_part_cubemap(assembled.and_then(|bsp| bsp.cubemaps.as_ref()), info, cluster),
             GameId::HaloReach => reach.and_then(|bsp| bsp.cubemaps.cluster_image(usize::from(cluster))),
             GameId::Halo4 | GameId::Halo2Amp => halo4.and_then(|bsp| bsp.cubemaps.cluster_image(usize::from(cluster))),
-            GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => None,
+            GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => None,
         };
         placements.push(Placement {
             bsp, mesh, geometry, owner: Owner::Cluster(cluster), attachment: Some(cluster), transform: IDENTITY_TRANSFORM,
@@ -469,7 +469,7 @@ fn collect_placements<'a>(
             // (0x140C22810 -> 0x140C9A500), which `MaterialSubmitDynamicCubemap`
             // (0x140C259C0) binds; NONE leaves the material's binding.
             GameId::Halo4 | GameId::Halo2Amp => info.cubemap_index.and_then(|index| u16::try_from(index).ok()),
-            GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => None,
+            GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => None,
         };
         let attachment = first_bucket[at].or_else(|| {
             level.collision.cluster_at(BspMask::single(index), info.world_sphere_center)
@@ -513,7 +513,7 @@ fn fade_of(level: &LoadedLevel, bsp: &LoadedBsp, at: usize, info: &InstanceInfo)
                 FadeRange::default()
             }
         }
-        GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => FadeRange::default(),
+        GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => FadeRange::default(),
     }
 }
 
@@ -645,7 +645,7 @@ fn renderable(game: GameId, part: &RenderMeshPart) -> bool {
         GameId::Halo2 => part.part_type != GeometryPartType::OpaqueNotDrawn,
         // c_structure_renderer::render_cluster_mesh_part leaves these for water.
         GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach => !part.flags.is_water_surface,
-        GameId::HaloCe | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => true,
+        GameId::HaloCe | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => true,
     }
 }
 
@@ -840,7 +840,7 @@ fn surface_inputs(
             inputs.lightmap = lightmap.and_then(|lightmap| halo2_lightmap_pages(cx, lightmap));
             None
         }
-        GameId::HaloCe | GameId::CampaignEvolved | GameId::Halo5 => None,
+        GameId::HaloCe | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => None,
     };
     inputs.constants.extend(constants);
     if let Some(rules) = gen3 {
@@ -873,7 +873,7 @@ pub fn structure_piece_lights(cx: &LoadCx<'_>, scene: &Scene, origins: &SceneOri
             let Halo4LightingRows { rows, bsps } = halo4_piece_lights(cx, level, origins);
             (rows, bsps, sky_follows(cx, level, scene))
         }
-        GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => return PieceLights::default(),
+        GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => return PieceLights::default(),
     };
     PieceLights::new(rows, bsps, skies)
 }

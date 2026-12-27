@@ -788,7 +788,7 @@ fn read_classes(tags: &Tags, sound_globals: Option<&TagStruct<'_>>, game: GameId
     match game {
         GameId::HaloCe => Ok(halo1_classes()),
         GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp => read_tag_classes(tags, sound_globals, game, h2_remastered),
-        GameId::CampaignEvolved | GameId::Halo5 => {
+        GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => {
             let mut classes = SoundClasses::empty(game);
             classes.notes.push(format!("no sound classes for {game:?}"));
             Ok(classes)

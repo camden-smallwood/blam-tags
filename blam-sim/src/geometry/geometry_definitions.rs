@@ -216,7 +216,7 @@ pub fn level_geometry(
 fn source_of(game: GameId, validity: &LightmapValidity) -> GeometrySource {
     match game {
         // One tag holds the meshes and the lightmap.
-        GameId::HaloCe | GameId::CampaignEvolved | GameId::Halo5 => GeometrySource::Structure,
+        GameId::HaloCe | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => GeometrySource::Structure,
         // By the checksum alone, with bitmaps or without (M `0x410320`).
         GameId::Halo2 if validity.checksum => GeometrySource::LightmapCopy,
         GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp if validity.per_pixel_valid(game) => {
@@ -279,7 +279,7 @@ fn vertex_light_offsets(
 ) -> Result<Box<[Option<u32>]>, StructureError> {
     let by_offset = match game {
         GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp => source != GeometrySource::Structure,
-        GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::CampaignEvolved | GameId::Halo5 => false,
+        GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => false,
     };
     if !by_offset {
         return Ok(vec![None; owners.len()].into());

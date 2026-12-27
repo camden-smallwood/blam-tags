@@ -162,7 +162,7 @@ impl ImposterForm {
         match game {
             GameId::HaloReach => Some(Self::Reach),
             GameId::Halo4 | GameId::Halo2Amp => Some(Self::Halo4),
-            GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::CampaignEvolved | GameId::Halo5 => None,
+            GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => None,
         }
     }
 

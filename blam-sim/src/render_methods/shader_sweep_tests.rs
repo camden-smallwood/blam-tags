@@ -642,7 +642,7 @@ fn every_shader_of_the_kit_translates() {
             GameId::Halo3 | GameId::Halo3Odst => Some(Gen3Dialect::Halo3),
             GameId::HaloReach => Some(Gen3Dialect::Reach),
             GameId::Halo4 | GameId::Halo2Amp => Some(Gen3Dialect::Halo4),
-            GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => None,
+            GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => None,
         };
         if let Some(dialect) = dialect {
             sweep_engine_shaders(&mut sweep, dialect, &mut found);

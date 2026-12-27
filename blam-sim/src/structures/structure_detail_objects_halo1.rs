@@ -194,7 +194,8 @@ impl DetailObjects {
             | GameId::HaloReach
             | GameId::Halo4
             | GameId::CampaignEvolved
-            | GameId::Halo5 => Self::default(),
+            | GameId::Halo5
+            | GameId::HaloCeSpeartest => Self::default(),
         }
     }
 

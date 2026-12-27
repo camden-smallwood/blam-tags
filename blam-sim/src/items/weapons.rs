@@ -71,7 +71,7 @@ impl WeaponDefinition {
             GameId::HaloCe => "hud interface",
             GameId::Halo2 => "new hud interface",
             GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::CampaignEvolved => "chud interface",
-            GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 => "hud screen reference",
+            GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 | GameId::HaloCeSpeartest => "hud screen reference",
         };
         let triggers = if ce {
             holder.elements("triggers").into_iter().map(|row| WeaponTrigger {

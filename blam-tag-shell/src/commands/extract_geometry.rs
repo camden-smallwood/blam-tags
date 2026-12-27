@@ -31,7 +31,7 @@ use anyhow::{Context, Result};
 use blam_tags::{AssFile, JmsFile, TagFieldData, TagFile};
 
 use crate::context::{CliContext, CtxResolver};
-use blam_tags::extract::geometry::jms_summary;
+use blam_tags::extract::geometry::{jms_summary, own_jms_version, render_jms_files, RenderJms, RenderJmsFiles};
 use blam_tags::paths::{tag_ref_path, tag_stem};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -68,9 +68,25 @@ pub fn run(
     output: Option<&str>,
     flat: bool,
     force: Option<Force>,
+    jms_version: Option<u16>,
 ) -> Result<()> {
     let loaded = ctx.loaded("extract-geometry")?;
     let group = loaded.tag.header.group_tag.to_be_bytes();
+    let speartest = loaded.tag.speartest_name().is_some();
+
+    // One version of a render model for another game's tools, and every
+    // Speartest one, whose tool takes a file for each permutation.
+    if matches!(&group, b"mode" | b"mod2") && (jms_version.is_some() || speartest) {
+        reject_hlmt_only_args(kinds, force, "render model")?;
+        let version = jms_version.unwrap_or_else(|| own_jms_version(&loaded.tag));
+        return run_render_version(ctx, version, output, flat);
+    }
+    if jms_version.is_some() {
+        anyhow::bail!("`--jms-version` takes a render model tag (gbxmodel, render_model, Speartest models)");
+    }
+    if speartest {
+        anyhow::bail!("only a Speartest tag of the `models` group can be extracted as geometry so far");
+    }
 
     match &group {
         b"hlmt" => run_hlmt(ctx, kinds, output, flat, force),
@@ -428,6 +444,42 @@ fn run_gbxmodel(ctx: &CliContext, output: Option<&str>, flat: bool) -> Result<()
     let jms = JmsFile::from_gbxmodel(&loaded.tag).context("build gbxmodel JMS")?;
     let stem = tag_stem(&loaded.path, "gbxmodel");
     emit_jms(&jms, game, &stem, Kind::Render, "render: JMS", output, flat)
+}
+
+/// A render model at one JMS version: a file per permutation up to 8200, one
+/// file from 8205 on (`blam_tags::extract::geometry::render_jms_files`).
+fn run_render_version(ctx: &CliContext, version: u16, output: Option<&str>, flat: bool) -> Result<()> {
+    let loaded = ctx.loaded("extract-geometry")?;
+    let stem = loaded.tag.speartest_name().unwrap_or_else(|| tag_stem(&loaded.path, "render_model"));
+    let RenderJmsFiles { files, warnings } = render_jms_files(&loaded.tag, version).context("build render JMS")?;
+    if files.is_empty() {
+        anyhow::bail!("{stem} has no region permutations to extract");
+    }
+    let out_root = output.map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    let mut written = HashSet::new();
+    for RenderJms { permutation, jms } in &files {
+        let path = match permutation {
+            None => output_path_for(&out_root, &stem, Kind::Render, flat, "jms"),
+            // Tool reads every file in the folder as a permutation of one model.
+            Some(name) => {
+                let name = blam_tags::extract::sanitize_file_stem(name).unwrap_or_else(|| "base".to_owned());
+                if flat {
+                    out_root.join(format!("{stem}.{name}.jms"))
+                } else {
+                    out_root.join(&stem).join("models").join(format!("{name}.jms"))
+                }
+            }
+        };
+        if !written.insert(path.to_string_lossy().to_lowercase()) {
+            anyhow::bail!("two permutations of {stem} would both be written to {}", path.display());
+        }
+        write_to(&path, |w| Ok(jms.write(w, version)?))?;
+        println!("{}: [render: JMS {version}] {}", path.display(), jms_summary(jms));
+    }
+    for warning in warnings {
+        eprintln!("warning: {warning}");
+    }
+    Ok(())
 }
 
 /// Direct `mode` input → render JMS. H2/H3 store render geometry in a

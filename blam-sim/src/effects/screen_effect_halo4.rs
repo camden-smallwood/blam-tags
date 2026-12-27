@@ -51,7 +51,7 @@ const GRADING_FIELD: &str = "color grading look-up-texture";
 pub(super) fn is_its(game: Option<GameId>) -> bool {
     match game {
         Some(GameId::Halo4 | GameId::Halo2Amp) => true,
-        Some(GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::CampaignEvolved | GameId::Halo5) | None => false,
+        Some(GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest) | None => false,
     }
 }
 

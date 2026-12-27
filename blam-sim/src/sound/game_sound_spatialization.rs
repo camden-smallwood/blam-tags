@@ -634,7 +634,7 @@ pub fn distance_gain_with(game: GameId, distance: f32, bounds: &DistanceBounds, 
             let attack = finite_or_zero(envelope.attack);
             if attack > 0.0 { fancy_distance_attenuation(finite_or_zero(envelope.dont_play), attack, min, max, d) } else { simple_distance_attenuation(min, max, d) }
         }
-        GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => {
+        GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => {
             let resolved = DistanceBounds { minimum: min, maximum: max, ..*bounds };
             envelope_gain(&envelope_points(&resolved, envelope, inverted), d)
         }
@@ -1536,7 +1536,7 @@ fn listener_basis(listener: &ListenerState) -> ([f32; 3], [f32; 3], [f32; 3]) {
 pub(crate) fn is_reach_family(game: GameId) -> bool {
     match game {
         GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst => false,
-        GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => true,
+        GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => true,
     }
 }
 

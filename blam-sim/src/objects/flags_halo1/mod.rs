@@ -18,6 +18,8 @@ use std::sync::Arc;
 pub(crate) mod geometry;
 
 pub(crate) const SETTLE: f32 = 5.0;
+/// World units a tick, each tick, of the 1999 build (0x4B9C34).
+pub(crate) const SPEARTEST_GRAVITY: f32 = 0.003_565_179_2;
 const NEIGHBOURS: [(isize, isize); 3] = [(-1, 0), (0, 1), (0, -1)];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -25,12 +27,30 @@ pub struct CeFlagShape {
     pub width: u16,
     pub height: u16,
     pub cell: [f32; 2],
-    pub physics: Arc<PointPhysicsDefinition>,
+    pub physics: FlagPhysics,
     pub wind_noise: f32,
     pub attachments: Vec<(i32, String)>,
     pub attached_edge: AttachedEdge,
     pub trailing_edge: TrailingEdge,
     pub shaders: [Option<TagReference>; 2],
+}
+
+/// What moves a point of a flag before its neighbours pull it back.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FlagPhysics {
+    Points(Arc<PointPhysicsDefinition>),
+    /// The 1999 build's own (`blambeta.exe` 0x443BF0), a tick at a time.
+    Speartest { air_friction: f32 },
+}
+
+impl CeFlagShape {
+    /// `seconds` as [`RunningFlag::update`] counts time.
+    pub(crate) fn time(&self, seconds: f64) -> f32 {
+        match self.physics {
+            FlagPhysics::Points(_) => seconds as f32,
+            FlagPhysics::Speartest { .. } => (seconds * crate::game::game_rules::HALO1_TICK_RATE as f64) as f32,
+        }
+    }
 }
 
 ce_options! {
@@ -120,21 +140,35 @@ impl RunningFlag {
         let rest: [f32; 3] = NEIGHBOURS.map(|(dx, dy)| {
             ((dx as f32 * flag.cell[0]).powi(2) + (dy as f32 * flag.cell[1]).powi(2)).sqrt()
         });
-        let noise = flag.physics.air_friction * flag.wind_noise * 0.0004;
         let constants = PhysicsConstants::of(blam_tags::game::GameId::HaloCe);
         for x in 0..width {
             for y in 0..height {
                 let index = x * height + y;
-                // `flag_update` (HCEX) draws each point's push with
-                // `seed_random_direction3d`.
-                let force = self.random.direction3d().map(|axis| axis * noise);
                 let FlagPoint {
                     place: old,
                     mut velocity,
                 } = self.points[index];
                 let mut place = old;
-                flag.physics.push(&mut velocity, force, POINT_RADIUS, around.medium(place), constants, dt);
-                step_point(&flag.physics, &mut place, &mut velocity, around, constants, time, dt);
+                match &flag.physics {
+                    FlagPhysics::Points(physics) => {
+                        // `flag_update` (HCEX) draws each point's push with
+                        // `seed_random_direction3d`.
+                        let noise = physics.air_friction * flag.wind_noise * 0.0004;
+                        let force = self.random.direction3d().map(|axis| axis * noise);
+                        physics.push(&mut velocity, force, POINT_RADIUS, around.medium(place), constants, dt);
+                        step_point(physics, &mut place, &mut velocity, around, constants, time, dt);
+                    }
+                    // Toward the wind, which without weather is its noise, and
+                    // down at twice the usual weight.
+                    FlagPhysics::Speartest { air_friction } => {
+                        let share = (air_friction * dt).min(1.0);
+                        for axis in &mut velocity {
+                            *axis += (self.random.range(-flag.wind_noise, flag.wind_noise) - *axis) * share;
+                        }
+                        velocity[2] -= 2.0 * SPEARTEST_GRAVITY * dt;
+                        place = std::array::from_fn(|axis| place[axis] + velocity[axis] * dt);
+                    }
+                }
                 if x != 0 || pinned[y].is_none() {
                     let mut total = 0.0;
                     let mut sum = [0.0f32; 3];

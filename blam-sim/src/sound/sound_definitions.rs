@@ -835,7 +835,7 @@ fn read_sound(root: &TagStruct<'_>, context: &ReadContext<'_>) -> Result<SoundDe
         GameId::Halo2 => sound_definitions_halo2::read(root, context)?,
         GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach => read_gen3(root, context)?,
         GameId::Halo4 | GameId::Halo2Amp => read_events(root, context),
-        GameId::CampaignEvolved | GameId::Halo5 => {
+        GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => {
             let mut definition = SoundDefinition::empty(context.path, context.game);
             definition.notes.push(format!("UnsupportedVersion: sound {}: no sound reader for {:?}", context.path, context.game));
             definition
@@ -892,7 +892,7 @@ struct LoadInputs {
 /// also writes here, are [`crate::sound::sound_pitch_ranges::runtime_bend`].
 fn sound_postprocess(definition: &mut SoundDefinition, load: LoadInputs) {
     match definition.game {
-        GameId::HaloCe | GameId::CampaignEvolved | GameId::Halo5 => {}
+        GameId::HaloCe | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => {}
         GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst => sort_bend_bounds(definition),
         GameId::HaloReach => {
             sort_bend_bounds(definition);
@@ -1173,7 +1173,7 @@ pub(crate) fn read_admission_inputs(root: &TagStruct<'_>, game: GameId, definiti
     definition.compression = match game {
         GameId::Halo3 | GameId::Halo3Odst => enum_name(root, "compression").and_then(|name| compression_index(&name)),
         GameId::HaloReach => reach_compression(root),
-        GameId::HaloCe | GameId::Halo2 | GameId::Halo2Amp | GameId::Halo4 | GameId::CampaignEvolved | GameId::Halo5 => None,
+        GameId::HaloCe | GameId::Halo2 | GameId::Halo2Amp | GameId::Halo4 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => None,
     };
     definition.sub_priority = number(root, "sub priority").filter(|v| v.is_finite()).unwrap_or(0.0);
     definition.ce_44khz = game == GameId::HaloCe && enum_name(root, "sample rate").is_some_and(|name| blam_tags::option_display_name(name.trim()).eq_ignore_ascii_case("44khz"));

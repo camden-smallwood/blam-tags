@@ -680,6 +680,7 @@ impl ModelAnimationGraph {
     pub fn read(root: TagStruct<'_>, game: GameId) -> Result<Self, AnimationError> {
         let variations = match game {
             GameId::HaloCe => return super::classic::read_graph(root),
+            GameId::HaloCeSpeartest => return super::classic::read_speartest_graph(root),
             GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst => Variations::Stored,
             GameId::HaloReach | GameId::CampaignEvolved => Variations::Named,
             GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 => Variations::NamedAndSummed,

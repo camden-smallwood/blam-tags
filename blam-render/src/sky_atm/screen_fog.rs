@@ -48,7 +48,7 @@ impl ScreenFog {
                 reach::load(cx.materials()?, sink, Arc::new(level.clone())).map(Some).map_err(LoadError::Failed)
             }
             GameId::Halo4 | GameId::Halo2Amp => halo4::H4ScreenFog::load(cx, sink).map(|fog| fog.map(Self::Halo4)),
-            GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::CampaignEvolved | GameId::Halo5 => Ok(None),
+            GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => Ok(None),
         }
     }
 

@@ -26,7 +26,8 @@ pub fn has_four_levels(game: Option<GameId>) -> bool {
             | GameId::Halo3
             | GameId::Halo3Odst
             | GameId::CampaignEvolved
-            | GameId::Halo5,
+            | GameId::Halo5
+            | GameId::HaloCeSpeartest,
         )
         | None => false,
     }

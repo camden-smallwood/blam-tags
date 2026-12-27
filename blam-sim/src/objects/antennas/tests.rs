@@ -67,7 +67,7 @@ fn reach_antenna(widths: [Option<f32>; 2]) -> AntennaDefinition {
         spring: Some(AntennaSpring { strength: 0.1, length: 0.4, physics: None }),
         fade_pixels: 100.0,
         shader: None,
-        classic: false,
+        classic: false, speartest: None,
         chained: false,
         total_length: 0.4,
         constants: PhysicsConstants::of(GameId::HaloReach),

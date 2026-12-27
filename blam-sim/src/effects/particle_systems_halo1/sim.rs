@@ -621,7 +621,7 @@ fn new_particles(kind: &ParticleType, run: &mut RunningType, from: Making<'_>, t
 
 /// `randomize_particle_variables`: scale, rates and alpha at random, the
 /// color's channels together.
-fn randomize(state: &CeParticleState, random: &mut CeRandom) -> ParticleVariables {
+pub(crate) fn randomize(state: &CeParticleState, random: &mut CeRandom) -> ParticleVariables {
     let together = random.range(0.0, 1.0);
     let animation = random.range(state.animation_rate[0], state.animation_rate[1]);
     let rotation = random.range(state.rotation_rate[0], state.rotation_rate[1]);

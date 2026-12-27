@@ -66,6 +66,7 @@ use crate::render::render_frame_ids::TargetId;
 use crate::render::render_mesh::{MeshDesc, MeshPart, PartKind};
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_sort::SortKey;
+use crate::render::render_speartest::SpeartestSprite;
 use crate::render::render_stages::TargetRef;
 use crate::render::screen_postprocess_halo2::{BlobRecipe, BlobValues, BlobVertex, H2BlobMaterial, kit_vertex};
 use crate::render::views::render_view_frame::GameView;
@@ -171,8 +172,13 @@ impl QuadRecord {
             FlareMath::Halo1 => Self::HALO1_FLARE,
             FlareMath::Halo2 => Self::HALO2_FLARE,
             FlareMath::Later => Self::LATER_FLARE,
+            FlareMath::Speartest => 0,
         };
+        let mut uv = if head_down { [0.0, 1.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0, 1.0] };
         if let Some(reflection) = definition.reflections.get(usize::from(sprite.reflection)) {
+            if let Some(frame) = &reflection.frame {
+                uv = frame.uv;
+            }
             if reflection.flags.radius_by_occlusion {
                 kind |= Self::GROWS;
                 if definition.rules.radius_scalings > 1 {
@@ -193,7 +199,7 @@ impl QuadRecord {
             rotation,
             half,
             registration,
-            uv: if head_down { [0.0, 1.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0, 1.0] },
+            uv,
             color: [red, green, blue, sprite.alpha],
             tint,
             axis: [0.0; 3],
@@ -911,6 +917,8 @@ enum QuadShader {
     },
     /// A built-in pixel shader of Halo 2.
     Blob { library: Arc<Library>, role: Role, vertex: Box<BlobVertexShader>, values: BlobValues },
+    /// The 1999 Halo CE, which has no shaders.
+    Speartest,
 }
 
 /// The kit's shaders for the quads of one load, each made once.
@@ -946,7 +954,8 @@ impl QuadShader {
             GameId::HaloCe => Self::halo1(build, look).map(Some),
             GameId::Halo2 => H2BlobMaterial::library_of(build.tags).map(|library| Self::halo2(build, look, library)).transpose(),
             GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp => Self::later(build, look).map(Some),
-            GameId::CampaignEvolved | GameId::Halo5 => Err(format!("{}: no shader is known for its antennas and flares", build.game)),
+            GameId::HaloCeSpeartest if matches!(look, QuadLook::Flare { .. } | QuadLook::Halo1 { .. } | QuadLook::Halo1Plain { .. } | QuadLook::Antenna) => Ok(Some(Self::Speartest)),
+            GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => Err(format!("{}: no shader is known for its antennas and flares", build.game)),
         }
     }
 
@@ -1039,6 +1048,7 @@ impl QuadShader {
                 };
                 H2BlobMaterial::new(library, *role, recipe)?
             }
+            Self::Speartest => Arc::new(SpeartestSprite::new(look, layout, state, image.clone())),
         };
         Ok(QuadSource { look, image, second, passes, registers })
     }

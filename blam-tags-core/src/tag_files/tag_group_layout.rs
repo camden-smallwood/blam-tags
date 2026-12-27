@@ -296,6 +296,11 @@ pub struct TagLayout {
     /// the walk that measures inline structs. Computed where the layout is
     /// built from `struct_tags`, which nothing changes afterwards.
     pub has_versioned_structs: bool,
+    /// The classic engine whose tags these definitions describe, from the
+    /// `_meta.json` beside them: a Speartest tag's file header is Halo CE's,
+    /// so only this says how its body is read (`engine_of`). `None`
+    /// for an MCC game's definitions and a layout read from a tag.
+    pub classic_engine: Option<ClassicEngine>,
     /// What was worked out from the fields above, as it was asked for: names,
     /// child slots, plans, adjusted forms. A copy starts without it, so a
     /// layout that is to be changed is copied first ([`Self::adjusted`]).
@@ -481,6 +486,15 @@ impl TagLayout {
     /// question and kept.
     pub(crate) fn plan(&self, struct_index: usize, reader: std::any::TypeId, fields: &'static [Want]) -> Arc<ReadPlan> {
         self.tables.plan(self, struct_index, reader, fields)
+    }
+
+    /// The engine of a tag read through this layout, whose file header says
+    /// `stored`.
+    pub(crate) fn engine_of(&self, stored: ClassicEngine) -> ClassicEngine {
+        match (stored, self.classic_engine) {
+            (ClassicEngine::HaloCe, Some(ClassicEngine::HaloCeSpeartest)) => ClassicEngine::HaloCeSpeartest,
+            _ => stored,
+        }
     }
 
     /// `base` changed by `make`, made once for each `key` and kept on `base`
@@ -778,6 +792,7 @@ impl TagLayout {
             // MCC tags are single-version (no on-disk FieldSet selection).
             struct_version_table: Vec::new(),
             has_versioned_structs: false,
+            classic_engine: None,
             tables: LayoutTables::default(),
         };
 

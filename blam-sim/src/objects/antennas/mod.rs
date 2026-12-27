@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use blam_tags::bitmap::{BitmapHeader, PastEnd};
+use blam_tags::bitmap::{BitmapHeader, PastEnd, speartest_sprite_scale};
 use blam_tags::game::GameId;
 use blam_tags::math::real_math::{BoundingSphere, Plane, SphereTest, UNSET, cross, length as vector_length, minus, nonzero_unit, rotate_about_axis_first, sphere_test};
 use blam_tags::{TagLoadError, TagStruct};
@@ -24,6 +24,7 @@ use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
 
 mod antenna_halo1;
 mod antenna_reach;
+mod antenna_speartest;
 pub(crate) mod spring;
 #[cfg(test)]
 mod antenna_halo1_tests;
@@ -41,6 +42,8 @@ pub struct AntennaDefinition {
     pub fade_pixels: f32,
     pub shader: Option<Arc<SpriteShader>>,
     classic: bool,
+    /// The 1999 Halo CE's: its links are moved by numbers of their own.
+    speartest: Option<antenna_speartest::ChainForces>,
     /// Its links move on their own (Halo CE; Halo 2 from two vertices on,
     /// 0xA66C90), and sleep while nobody draws them.
     chained: bool,
@@ -72,12 +75,13 @@ impl RuntimeTag for AntennaDefinition {
         let root = tag.root();
         let game = cx.game().unwrap_or(GameId::HaloReach);
         let (classic, wide) = match game {
-            GameId::HaloCe => (true, false),
+            GameId::HaloCe | GameId::HaloCeSpeartest => (true, false),
             GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst => (false, false),
             GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => (false, true),
         };
-        let trim = if wide { antenna_reach::REACH_ANTENNA_TRIM } else { ANTENNA_TRIM };
-        let bitmap = reference(root, "bitmaps");
+        let speartest = (game == GameId::HaloCeSpeartest).then(|| antenna_speartest::ChainForces::read(&root));
+        let trim = if speartest.is_some() { 0.0 } else if wide { antenna_reach::REACH_ANTENNA_TRIM } else { ANTENNA_TRIM };
+        let bitmap = reference(root, if speartest.is_some() { "texture" } else { "bitmaps" });
         let header = bitmap.as_ref().and_then(|bitmap| cx.noted(cx.runtime::<BitmapHeader>(bitmap, &())));
         let real = |name| root.read_real(name).unwrap_or(0.0);
         let listed = root.elements("vertices");
@@ -98,8 +102,14 @@ impl RuntimeTag for AntennaDefinition {
         });
         let fade_pixels = antenna_halo1::ANTENNA_FADE_PIXELS;
         let (falloff, cutoff) = (real("falloff pixels"), real("cutoff pixels"));
-        let fade = if !classic && falloff == cutoff { 1.0 } else { (fade_pixels - cutoff) / (falloff - cutoff) };
+        // The 1999 build's goes by the distance, view by view.
+        let fade = if speartest.is_some() || !classic && falloff == cutoff { 1.0 } else { (fade_pixels - cutoff) / (falloff - cutoff) };
         let fade = if fade >= 0.0 { fade.min(1.0) } else { 0.0 };
+        // The length of a link is that of its sprite, whose image has a scale.
+        let sprite_scale = match (&speartest, &bitmap) {
+            (Some(_), Some(bitmap)) => cx.noted(cx.tag(bitmap)).and_then(|tag| speartest_sprite_scale(&tag.root())).unwrap_or(1.0),
+            _ => 1.0,
+        };
         let count = listed.len();
         let mut hermite_t = 0.0;
         let vertices = listed.into_iter().enumerate().map(|(index, vertex)| {
@@ -122,7 +132,7 @@ impl RuntimeTag for AntennaDefinition {
                 color: [red, green, blue, if classic { alpha * fade } else if has_curve { alpha } else { fade }],
                 rect: sprite.map_or([0.0; 4], |sprite| sprite.rect),
                 registration: sprite.map_or([0.0; 2], |sprite| sprite.registration),
-                scale: sprite.map_or(0.0, |sprite| length / sprite.covered),
+                scale: sprite.map_or(0.0, |sprite| length / sprite.covered * sprite_scale),
                 covered: sprite.map_or(0.0, |sprite| sprite.covered),
                 hermite_t,
                 width: if wide { sprite.map(|sprite| real("texel to world width scale") * sprite.width) } else { None },
@@ -133,7 +143,7 @@ impl RuntimeTag for AntennaDefinition {
         Ok(Self {
             tag: own_reference(cx),
             marker: root.read_string_id("attachment marker name").or_else(|| root.read_string("attachment marker name")).unwrap_or_default(),
-            bitmap, vertices, curve, spring, fade_pixels, shader: None, classic, chained,
+            bitmap, vertices, curve, spring, fade_pixels, shader: None, classic, speartest, chained,
             constants: PhysicsConstants::of(game), total_length: total,
         })
     }
@@ -153,7 +163,7 @@ impl RuntimeTag for AntennaDefinition {
         shader && self.tag == old.tag && self.marker == old.marker && self.bitmap == old.bitmap
             && self.vertices == old.vertices && self.curve == old.curve && self.spring == old.spring
             && self.fade_pixels == old.fade_pixels && self.classic == old.classic
-            && self.chained == old.chained
+            && self.chained == old.chained && self.speartest == old.speartest
             && self.total_length == old.total_length && self.constants == old.constants
     }
 }
@@ -306,6 +316,17 @@ impl AntennaWorld {
                 }
                 let planes = frustums.get_or_insert_with(|| cx.moment.eyes.iter().map(View::frustum).collect::<Vec<_>>());
                 let visible = run.posed.shown && carrier_in_view(planes, cx.states, run.posed.carried.at.object);
+                if let Some(forces) = &def.speartest {
+                    // 0x442DF0 a tick, 0x442D70 before it is drawn again.
+                    let ticks = if step.ticks() > 0 && run.sleep.tick() { step.ticks() } else { 0 };
+                    for _ in 0..ticks {
+                        run.chain.step_speartest(def, forces, origin, forward, 1.0);
+                    }
+                    if run.sleep.wake(visible) {
+                        run.chain.step_speartest(def, forces, origin, forward, 5.0);
+                    }
+                    continue;
+                }
                 if step.ticks() > 0 && run.sleep.tick() {
                     let dt = step.seconds().min(1.0 / 15.0) as f32;
                     run.chain.step(def, origin, forward, cx.around, cx.moment.time, dt);
@@ -369,6 +390,13 @@ fn rest_chain(mut origin: [f32; 3], mut forward: [f32; 3], vertices: &[AntennaVe
 
 impl AntennaDefinition {
     fn quads(&self, points: &[[f32; 3]], view: &ViewFrame, out: &mut Vec<VolumeQuad>) {
+        let left = match (&self.speartest, points.first()) {
+            (Some(forces), Some(&marker)) => forces.left(vector_length(minus(marker, view.eye))),
+            _ => 1.0,
+        };
+        if left <= 0.0 {
+            return;
+        }
         for (vertex, pair) in self.vertices.iter().zip(points.windows(2)) {
             let [start, end] = [pair[0], pair[1]];
             let offset = minus(end, start);
@@ -383,9 +411,9 @@ impl AntennaDefinition {
                 }
                 (cross(minus(start, view.eye), link), [length / vertex.covered, width], BUILD_SPRITE_ORDER, vertex.color.map(|value| value.clamp(0.0, 1.0)))
             } else {
-                let sight = if self.classic { minus(view.eye, start) } else { view.forward };
+                let sight = if self.speartest.is_some() { minus(start, view.eye) } else if self.classic { minus(view.eye, start) } else { view.forward };
                 let scale = if self.curve.is_some() { length / vertex.covered } else { vertex.scale };
-                (cross(link, sight), [scale; 2], STRIP_ORDER, vertex.color)
+                (cross(link, sight), [scale; 2], STRIP_ORDER, [vertex.color[0], vertex.color[1], vertex.color[2], vertex.color[3] * left])
             };
             let across = across.map(|axis| axis / vector_length(across).max(UNSET));
             let corners = sprite_corners(start, link, across, vertex, scales, order)

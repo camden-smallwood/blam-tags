@@ -463,7 +463,7 @@ fn census(var: &str, game: GameId) -> Option<KitResult> {
         let (lightmap, lightmap_group) = match game {
             GameId::HaloCe => (Some(&job.sbsp), None),
             GameId::Halo2 => (job.lightmap.as_ref().filter(|lightmap| tags.exists(*lightmap)), Some("scenario_structure_lightmap")),
-            GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => {
+            GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => {
                 if let Some(sldt) = &job.lightmap
                     && lightmap_refs.as_ref().is_none_or(|(read, _)| read != sldt)
                 {

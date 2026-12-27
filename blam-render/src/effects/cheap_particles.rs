@@ -73,7 +73,7 @@ impl CheapParticles {
         let row = match cx.known_game()? {
             GameId::HaloReach => REACH_CHEAP_PARTICLES,
             GameId::Halo4 | GameId::Halo2Amp => HALO4_CHEAP_PARTICLES,
-            GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::CampaignEvolved | GameId::Halo5 => return Ok(None),
+            GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => return Ok(None),
         };
         let Some(shader) = Self::shader(cx, row)? else { return Ok(None) };
         let Some(image) = read_image(cx, library.render.as_ref().map(|image| &image.bitmap), TextureKind::D2Array)? else { return Ok(None) };

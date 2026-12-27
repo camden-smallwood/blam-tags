@@ -186,7 +186,7 @@ impl LevelWind {
                     ..Self::default()
                 }
             }
-            GameId::CampaignEvolved | GameId::Halo5 => Self::default(),
+            GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => Self::default(),
         }
     }
 

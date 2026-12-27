@@ -19,7 +19,7 @@ fn segment(offset: [f32; 3], image: u16) -> AntennaVertex {
 fn quads(vertices: Vec<AntennaVertex>) -> Vec<VolumeQuad> {
     let antenna = AntennaDefinition {
         tag: TagReference::default(), marker: String::new(), bitmap: None, vertices,
-        curve: None, spring: None, fade_pixels: 100.0, shader: None, classic: true, chained: true, total_length: 0.1,
+        curve: None, spring: None, fade_pixels: 100.0, shader: None, classic: true, speartest: None, chained: true, total_length: 0.1,
         constants: PhysicsConstants::of(GameId::HaloCe),
     };
     let mut points = Vec::new();

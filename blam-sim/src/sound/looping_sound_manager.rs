@@ -466,7 +466,7 @@ pub fn detail_stop(game: GameId, flags: &DetailFlags, fade_out_s: f32, loop_dele
                 DetailStop::Tracked
             }
         }
-        GameId::Halo2Amp | GameId::Halo4 | GameId::Halo5 => {
+        GameId::Halo2Amp | GameId::Halo4 | GameId::Halo5 | GameId::HaloCeSpeartest => {
             if loop_deleted {
                 DetailStop::Cut
             } else {
@@ -2683,7 +2683,7 @@ impl LoopingSoundController {
         match self.definition.game {
             GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst => self.promote_next_linked(t),
             GameId::HaloReach => self.promote_same_definition(t, lost),
-            GameId::HaloCe | GameId::Halo2Amp | GameId::Halo4 | GameId::CampaignEvolved | GameId::Halo5 => false,
+            GameId::HaloCe | GameId::Halo2Amp | GameId::Halo4 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => false,
         }
     }
 
@@ -3763,7 +3763,7 @@ impl LoopingSoundController {
         let fade_ms = match self.definition.game {
             GameId::HaloReach => REACH_REENTRY_FADE_MS,
             GameId::HaloCe => HALO1_LOOP_COMMAND_FADE_IN_MS,
-            GameId::Halo2 | GameId::Halo2Amp | GameId::Halo3 | GameId::Halo3Odst | GameId::Halo4 | GameId::CampaignEvolved | GameId::Halo5 => LOOP_COMPONENT_FADE_BACK_IN_MS,
+            GameId::Halo2 | GameId::Halo2Amp | GameId::Halo3 | GameId::Halo3Odst | GameId::Halo4 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => LOOP_COMPONENT_FADE_BACK_IN_MS,
         };
         self.resume_track_with(t, fade_ms, ctx, out);
     }

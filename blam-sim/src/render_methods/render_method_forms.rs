@@ -55,7 +55,7 @@ fn dialect(game: Option<GameId>) -> Gen3Dialect {
         Some(GameId::HaloReach) => Gen3Dialect::Reach,
         Some(GameId::Halo4 | GameId::Halo2Amp) => Gen3Dialect::Halo4,
         Some(
-            GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::CampaignEvolved | GameId::Halo5,
+            GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest,
         )
         | None => Gen3Dialect::Halo3,
     }

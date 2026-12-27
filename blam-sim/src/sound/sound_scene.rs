@@ -1363,7 +1363,7 @@ impl<'a> Preparation<'a> {
                 });
                 PlanWeather::Reach(rows.collect::<Vec<_>>().into())
             }
-            GameId::HaloCe | GameId::Halo3 | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => PlanWeather::None,
+            GameId::HaloCe | GameId::Halo3 | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => PlanWeather::None,
         }
     }
 

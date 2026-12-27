@@ -494,7 +494,8 @@ pub fn ambience_targets_with_propagation(
             | GameId::Halo4
             | GameId::Halo2Amp
             | GameId::CampaignEvolved
-            | GameId::Halo5 => b.scales.map_or(1.0, |[interior, portal, _]| if own { interior } else { portal }),
+            | GameId::Halo5
+            | GameId::HaloCeSpeartest => b.scales.map_or(1.0, |[interior, portal, _]| if own { interior } else { portal }),
         };
         // Halo CE has no interpolation: its winning background is swapped.
         let interpolation_s = if game == GameId::HaloCe { 0.0 } else { interpolation_seconds(b.interpolation_speed) };
@@ -762,7 +763,7 @@ impl RoomSlots {
             // `0x4537A0` with that update's time: the same advance as
             // ODST's, without the fixed period.
             GameId::Halo2 => self.step_odst(targets, dt),
-            GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => self.step(targets, dt),
+            GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => self.step(targets, dt),
         }
         self.slots != before
     }

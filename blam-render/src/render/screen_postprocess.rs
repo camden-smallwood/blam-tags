@@ -783,7 +783,7 @@ fn screen_entries(game: GameId) -> Option<&'static [EntrySpec]> {
     static METHOD: LazyLock<[EntrySpec; 1]> = LazyLock::new(|| entry(ShaderEntry::Method { entry: "default", own_albedo: false }));
     static TECHNIQUE: LazyLock<[EntrySpec; 1]> = LazyLock::new(|| entry(ShaderEntry::Technique { name: "_default", vertex_from: None }));
     match game {
-        GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => None,
+        GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => None,
         GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach => Some(METHOD.as_slice()),
         GameId::Halo4 | GameId::Halo2Amp => Some(TECHNIQUE.as_slice()),
     }

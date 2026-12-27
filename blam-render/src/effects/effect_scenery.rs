@@ -82,7 +82,7 @@ fn distortion_rules(game: GameId) -> Option<DistortionRules> {
         // Reach's distortion accumulation is centered at 0.5.
         GameId::HaloReach => (Rg16Unorm, false),
         GameId::Halo4 | GameId::Halo2Amp => return Some(DistortionRules::HALO4),
-        GameId::HaloCe | GameId::Halo2 | GameId::Halo5 | GameId::CampaignEvolved => return None,
+        GameId::HaloCe | GameId::Halo2 | GameId::Halo5 | GameId::HaloCeSpeartest | GameId::CampaignEvolved => return None,
     };
     Some(DistortionRules { size: TargetSize::Divided(2), format, signed })
 }

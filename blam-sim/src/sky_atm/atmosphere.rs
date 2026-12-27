@@ -576,7 +576,8 @@ pub fn setting_weights(level: &LoadedLevel, at: [f32; 3], cluster: Option<Cluste
                 | GameId::Halo4
                 | GameId::Halo2Amp
                 | GameId::CampaignEvolved
-                | GameId::Halo5 => weather_of(start).map(|row| (row, 1.0)).into_iter().collect(),
+                | GameId::Halo5
+                | GameId::HaloCeSpeartest => weather_of(start).map(|row| (row, 1.0)).into_iter().collect(),
             };
         }
         SettingBlend::Portals => {

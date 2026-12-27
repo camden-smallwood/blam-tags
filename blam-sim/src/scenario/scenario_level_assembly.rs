@@ -277,7 +277,7 @@ impl LevelAssembly {
             GameId::Halo3Odst => GameAssembly::Odst(Box::new(odst_level_assembly(&mut job, !throttled)?)),
             GameId::HaloReach => GameAssembly::Reach(Box::new(reach_level_assembly(&mut job, cubemaps, !throttled)?)),
             GameId::Halo4 | GameId::Halo2Amp => GameAssembly::Halo4(Box::new(halo4_level_assembly(&mut job, cubemaps, !throttled)?)),
-            GameId::CampaignEvolved | GameId::Halo5 => GameAssembly::None,
+            GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => GameAssembly::None,
         };
 
         let skies = match &own {

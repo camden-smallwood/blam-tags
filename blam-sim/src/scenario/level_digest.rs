@@ -129,7 +129,7 @@ impl Part<'_> {
                     d.count(references.len());
                     references.iter().for_each(|r| d.reference(r.as_ref()));
                 }
-                GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => {}
+                GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => {}
             },
         }
         d.0.finish()
@@ -224,7 +224,7 @@ fn halo2_fog_palette(d: &mut Digest, layers: &ScenarioLayers) {
                 d.text(&entry);
             }
         }
-        GameId::HaloCe | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => {}
+        GameId::HaloCe | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => {}
     }
 }
 
@@ -243,7 +243,7 @@ fn halo4_decal_extras(d: &mut Digest, layers: &ScenarioLayers) {
                 }
             }
         }
-        GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::CampaignEvolved | GameId::Halo5 => {}
+        GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => {}
     }
 }
 
@@ -255,7 +255,7 @@ fn dumplings(d: &mut Digest, layers: &ScenarioLayers) {
     let (blocks, moved): (&[(&str, &str)], bool) = match layers.game() {
         GameId::HaloReach => (&[("atmosphere dumplings", "atmosphere"), ("weather dumplings", "weather")], false),
         GameId::Halo4 | GameId::Halo2Amp => (&[("atmosphere dumplings", "atmosphere")], true),
-        GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::CampaignEvolved | GameId::Halo5 => return,
+        GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => return,
     };
     for &(block, index) in blocks {
         for layer in layers.sources(Category::Dumplings) {
@@ -298,7 +298,7 @@ fn chocolate_mountains(d: &mut Digest, layers: &ScenarioLayers) {
                 d.reference(picked.and_then(|row| reference(*row, "chocalate mountain")).as_ref());
             }
         }
-        GameId::HaloCe | GameId::Halo2 | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => {}
+        GameId::HaloCe | GameId::Halo2 | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => {}
     }
 }
 

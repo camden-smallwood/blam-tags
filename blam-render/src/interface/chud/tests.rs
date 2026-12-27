@@ -381,7 +381,7 @@ fn each_games_hud_draws() {
                 let globals = tags.runtime::<HudGlobals>((b"chgd", GLOBALS_PATH), &HudSkin(0)).expect("the HUD globals");
                 (hud, HudGlobals::clone(&globals))
             }
-            GameId::Halo2Amp | GameId::Halo4 | GameId::CampaignEvolved | GameId::Halo5 => continue,
+            GameId::Halo2Amp | GameId::Halo4 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => continue,
         };
         let scene = scene_of(&kit, &library, &hud, &globals);
         let lit = lit_pixels(&gpu, &scene);

@@ -47,3 +47,4 @@ pub mod lights_halo1;
 pub mod flags_halo1;
 pub mod objects_halo1;
 pub mod object_definitions_halo1;
+pub mod object_definitions_speartest;

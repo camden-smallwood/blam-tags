@@ -57,7 +57,7 @@ fn probe_kind(game: GameId) -> Option<ProbeKind> {
     match game {
         GameId::HaloReach => Some(ProbeKind::Reach),
         GameId::Halo4 | GameId::Halo2Amp => Some(ProbeKind::Halo4),
-        GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::CampaignEvolved | GameId::Halo5 => None,
+        GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => None,
     }
 }
 

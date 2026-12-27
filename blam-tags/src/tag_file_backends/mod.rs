@@ -358,11 +358,25 @@ impl TagSource {
         }
     }
 
+    /// Whether the tags are laid out as the 1999 Halo CE tools keep them: a
+    /// tag is known by its group and name, and its file is
+    /// `<group name>\<name>`, without an extension.
+    fn has_group_folders(&self) -> bool {
+        self.game() == Some(GameId::HaloCeSpeartest)
+    }
+
+    /// The path of `tag`'s file under the tags folder, and its extension.
+    fn file_name<'a>(&self, tag: &'a TagFileName) -> (String, &'a str) {
+        let name = spelled_name(tag);
+        if self.has_group_folders() { (format!("{}\\{name}", tag.group_name), "") } else { (name, &tag.group_name) }
+    }
+
     /// The file of the tag `tag`, found as
     /// [`single_tag_file_backend::find_tag_file`] finds it. `None` for a tag
     /// that is not there, or a source whose tags are not files.
     fn tag_file(&self, tag: &TagFileName) -> Option<PathBuf> {
-        single_tag_file_backend::find_tag_file(&self.tag_files_root()?, &spelled_name(tag), &tag.group_name)
+        let (name, extension) = self.file_name(tag);
+        single_tag_file_backend::find_tag_file(&self.tag_files_root()?, &name, extension)
     }
 
     /// The file to read the tag `tag` from: the one that is there, else the
@@ -502,7 +516,8 @@ impl TagFilesBackend for TagSource {
                 let Some(root) = self.tag_files_root() else {
                     return TagVersion::Missing;
                 };
-                single_tag_file_backend::loose_tag_version(&root, &spelled_name(tag), &tag.group_name)
+                let (name, extension) = self.file_name(tag);
+                single_tag_file_backend::loose_tag_version(&root, &name, extension)
             }
             TagSource::MonolithicCache { cache, .. } => match cache.find_tag(tag.group_tag, &spelled_name(tag)) {
                 Some(_) => TagVersion::Packed(cache.mount_id()),
@@ -535,7 +550,8 @@ impl TagFilesBackend for TagSource {
     /// The path the name spells, unchecked: asked on every load, so no disk
     /// access; a read finds the file in another letter case.
     fn tag_file_path(&self, tag: &TagFileName) -> Option<PathBuf> {
-        Some(crate::paths::resolve_tag_path(&self.tag_files_root()?, &spelled_name(tag), &tag.group_name))
+        let (name, extension) = self.file_name(tag);
+        Some(crate::paths::resolve_tag_path(&self.tag_files_root()?, &name, extension))
     }
 
     fn tag_file_name_from_path(&self, path: &Path) -> Option<TagFileName> {
@@ -543,10 +559,18 @@ impl TagFilesBackend for TagSource {
             return None;
         };
         let relative = path.strip_prefix(root).ok()?;
-        let extension = relative.extension()?.to_str()?.to_owned();
-        let name = crate::paths::relative_tag_path(&relative.with_extension(""));
-        let group_tag = single_tag_file_backend::game_group_names(definitions_root, (*game)?).ok()?.group_tag_for(&extension)?;
-        Some(TagFileName { group_tag, group_name: extension, name })
+        let (group_name, name) = if self.has_group_folders() {
+            let mut folders = relative.components();
+            (folders.next()?.as_os_str().to_str()?.to_owned(), crate::paths::relative_tag_path(folders.as_path()))
+        } else {
+            let extension = relative.extension()?.to_str()?.to_owned();
+            (extension, crate::paths::relative_tag_path(&relative.with_extension("")))
+        };
+        if name.is_empty() {
+            return None;
+        }
+        let group_tag = single_tag_file_backend::game_group_names(definitions_root, (*game)?).ok()?.group_tag_for(&group_name)?;
+        Some(TagFileName { group_tag, group_name, name })
     }
 
     fn supports_direct_ranges(&self) -> bool {

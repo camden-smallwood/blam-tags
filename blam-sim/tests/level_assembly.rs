@@ -165,7 +165,7 @@ fn check(row: &Row, loaded: &LoadedLevel) {
         GameId::Halo3Odst => matches!(assembly.own, GameAssembly::Odst(_)),
         GameId::HaloReach => matches!(assembly.own, GameAssembly::Reach(_)),
         GameId::Halo4 | GameId::Halo2Amp => matches!(assembly.own, GameAssembly::Halo4(_)),
-        GameId::CampaignEvolved | GameId::Halo5 => matches!(assembly.own, GameAssembly::None),
+        GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => matches!(assembly.own, GameAssembly::None),
     };
     assert!(own, "{name}: another game's part");
 
@@ -178,7 +178,7 @@ fn check(row: &Row, loaded: &LoadedLevel) {
     check_decorators(name, loaded, &assembly.decorators);
     match row.game {
         GameId::HaloCe | GameId::Halo2 => assert!(assembly.decals.meshes.is_empty(), "{name}: the classic decals are in the game's own part"),
-        GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => {}
+        GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => {}
     }
     for thing in &assembly.attached {
         assert!(loaded.active.contains(thing.bsp) && (thing.flag as usize) < loaded.scenario.cutscene_flags.len(), "{name}: {thing:?}");
@@ -252,7 +252,7 @@ fn plant_position(game: GameId, bytes: &[u8], block: &DecoratorBlock) -> [f32; 3
     let shares: [f32; 3] = match game {
         GameId::Halo3 | GameId::Halo3Odst => std::array::from_fn(|axis| f32::from(u16::from_le_bytes([bytes[2 * axis], bytes[2 * axis + 1]])) / 65535.0),
         GameId::HaloReach | GameId::Halo4 => unpack_uhend3n(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
-        GameId::HaloCe | GameId::Halo2 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => panic!("{game:?} packs no plants"),
+        GameId::HaloCe | GameId::Halo2 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => panic!("{game:?} packs no plants"),
     };
     std::array::from_fn(|axis| block.bounds_min[axis] + shares[axis] * block.bounds_size[axis])
 }
@@ -264,7 +264,7 @@ fn check_decorators(name: &str, level: &Level, decorators: &PlacedDecorators) {
     let sorted_by_mesh = match game {
         GameId::Halo3 | GameId::Halo3Odst => true,
         GameId::HaloReach | GameId::Halo4 => false,
-        GameId::HaloCe | GameId::Halo2 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => {
+        GameId::HaloCe | GameId::Halo2 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => {
             assert!(decorators.sets.is_empty() && decorators.bsps.is_empty(), "{name}: a game without common decorators");
             return;
         }

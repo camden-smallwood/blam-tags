@@ -37,12 +37,13 @@ pub enum Look {
 
 /// The loader of a game's worlds. `game` `None`: a tag of no known game. That,
 /// Campaign Evolved and Halo 5 have no frame of their own and get the plain
-/// one, whatever `look` says.
+/// one, whatever `look` says. So do the 1999 Halo CE tools, whose own look the
+/// plain frame draws.
 pub fn game_load(game: Option<GameId>, look: Look) -> &'static dyn GameLoad {
     let plain = &render_plain_frame::PLAIN_LOAD;
     let Some(game) = game else { return plain };
     match (look, game) {
-        (Look::Plain, _) | (Look::Game, GameId::CampaignEvolved | GameId::Halo5) => plain,
+        (Look::Plain, _) | (Look::Game, GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest) => plain,
         (Look::Game, GameId::HaloCe) => &render_player_view_halo1_load::HALO1_LOAD,
         (Look::Game, GameId::Halo2) => &render_player_view_halo2_load::HALO2_LOAD,
         (Look::Game, GameId::Halo3) => &render_player_view_load::HALO3_LOAD,

@@ -101,7 +101,7 @@ impl BloomRules {
             GameId::HaloReach => Some(&Self::REACH),
             GameId::Halo4 => Some(&Self::HALO4),
             GameId::Halo2Amp => Some(&Self::H2A),
-            GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => None,
+            GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => None,
         }
     }
 }

@@ -256,7 +256,7 @@ fn the_word_mutation_reaches_the_last_word_and_the_tail() {
 
 #[test]
 fn mutated_synthetic_tags_never_crash_the_readers() {
-    let games: [&'static str; 8] = [
+    let games: [&'static str; 9] = [
         "haloce_mcc",
         "halo2_mcc",
         "halo3_mcc",
@@ -265,6 +265,7 @@ fn mutated_synthetic_tags_never_crash_the_readers() {
         "halo4_mcc",
         "halo2amp_mcc",
         "haloce_evolved",
+        "haloce_speartest",
     ];
     // A new definitions folder gets no fuzzing unless it is listed here.
     let mut listed: Vec<String> = games.iter().map(|g| (*g).to_owned()).collect();

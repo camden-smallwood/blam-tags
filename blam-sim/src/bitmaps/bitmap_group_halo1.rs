@@ -118,6 +118,9 @@ pub struct CeSpriteSheet {
     pub sequences: Vec<Vec<CeSpriteFrame>>,
     /// The first of each of `sizes`.
     pub image_widths: Vec<f32>,
+    /// The 1999 Halo CE: a sprite is as high as its image's height makes it,
+    /// where the later game takes the width for both.
+    pub by_height: bool,
 }
 
 /// `None` when the bitmap cannot be loaded, which is noted.
@@ -133,6 +136,7 @@ pub fn read_sprite_sheet(
         sizes,
         sequences,
         image_widths,
+        by_height: false,
     })
 }
 
@@ -210,13 +214,15 @@ impl CeSpriteSheet {
             .ok()
             .and_then(|at| self.sequences.get(at))
             .and_then(|frames| frames.get(sprite))?;
-        let size = self.sizes.get(frame.image).map_or(1.0, |size| size[0]) * scale;
+        let [wide, high] = self.sizes.get(frame.image).copied().unwrap_or([1.0; 2]);
+        let high = if self.by_height { high / wide } else { 1.0 };
+        let size = wide * scale;
         let [left, right, top, bottom] = frame.rect;
         let center_uv = [left + frame.registration[0], top + frame.registration[1]];
         let (sine, cosine) = rotation.sin_cos();
         let corner = |u: f32, v: f32| {
             let x0 = u - center_uv[0];
-            let y0 = center_uv[1] - v;
+            let y0 = (center_uv[1] - v) * high;
             let mut x = x0 * cosine - y0 * sine;
             let y = y0 * cosine + x0 * sine;
             if mirror {

@@ -346,7 +346,7 @@ impl ShieldLayout {
             GameId::Halo3 | GameId::Halo3Odst => Some(Self::Halo3),
             GameId::HaloReach | GameId::CampaignEvolved => Some(Self::Reach),
             GameId::Halo4 | GameId::Halo2Amp => Some(Self::Halo4),
-            GameId::HaloCe | GameId::Halo2 | GameId::Halo5 => None,
+            GameId::HaloCe | GameId::Halo2 | GameId::Halo5 | GameId::HaloCeSpeartest => None,
         }
     }
 }
@@ -760,7 +760,7 @@ pub fn shield_impact_of(model: &TagStruct<'_>, game: GameId) -> Option<TagRefere
     };
     let model_override = reference(model, "shield impact parameter override");
     match game {
-        GameId::HaloCe | GameId::Halo2 | GameId::Halo5 => return None,
+        GameId::HaloCe | GameId::Halo2 | GameId::Halo5 | GameId::HaloCeSpeartest => return None,
         GameId::Halo3 | GameId::Halo3Odst => {
             return Some(model_override.unwrap_or_else(|| TagReference { group: Some(u32::from_be_bytes(*b"shit")), path: GLOBAL_SHIELD_IMPACT.to_owned() }));
         }

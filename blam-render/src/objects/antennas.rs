@@ -29,6 +29,7 @@ use blam_tags::math::real_math::{BoundingSphere, dot, minus, nonzero_unit};
 use blam_tags::render_method::AlphaBlendMode;
 use blam_tags_definitions::runtime::TagReference;
 
+use crate::cache::texture_table::TextureTable;
 use crate::effects::effect_feed::{
     CornerRecord, DefinitionId, EffectDraw, EffectFeed, EffectLayer, EffectMaterial, EffectRecords, EffectView, FeedPart, RecordKind,
 };
@@ -71,17 +72,24 @@ pub fn antenna_layer(cx: &LoadCx<'_>, sink: &mut SceneSink) -> Option<EffectLaye
     let mut pictures = Pictures::new(cx);
     let mut unfogged = Vec::new();
     for widget in widgets {
-        let (look, quads) = match &**widget {
-            // `glow_render` draws through `global_shader_effect_additive`.
-            WidgetDefinition::Glow(glow) => (&glow.look, sprite_look(&glow.look)),
-            WidgetDefinition::Lightning(lightning) => (&lightning.look, sprite_look(&lightning.look)),
-            // `rasterizer_widget_begin(5, 1)`: added by the map's alpha.
-            WidgetDefinition::LightVolume(volume) => (&volume.look, QuadLook::Halo1Plain { additive: true }),
-        };
-        if matches!(quads, QuadLook::Halo1Plain { .. }) && !pictures.has(&DefinitionId::of(look)) {
-            unfogged.push(DefinitionId::of(look));
+        for look in widget.looks() {
+            let quads = match &**widget {
+                // `glow_render` draws through `global_shader_effect_additive`.
+                WidgetDefinition::Glow(_) | WidgetDefinition::Lightning(_) | WidgetDefinition::Emitter(_) | WidgetDefinition::ParticleSystem(_) => sprite_look(look),
+                WidgetDefinition::Contrail(contrail) if contrail.adds_by_alpha => QuadLook::Halo1Plain { additive: true },
+                WidgetDefinition::Contrail(_) => sprite_look(look),
+                // `rasterizer_widget_begin(5, 1)`: added by the map's alpha.
+                WidgetDefinition::LightVolume(_) => QuadLook::Halo1Plain { additive: true },
+            };
+            if matches!(quads, QuadLook::Halo1Plain { .. }) && !pictures.has(&DefinitionId::of(look)) {
+                unfogged.push(DefinitionId::of(look));
+            }
+            if matches!(&**widget, WidgetDefinition::Contrail(_)) && look.bitmap.path.is_empty() {
+                pictures.add_plain(cx, DefinitionId::of(look), quads, &mut looks);
+            } else {
+                pictures.add(cx, DefinitionId::of(look), &look.bitmap, quads, sprite_sampler(look), &mut looks);
+            }
         }
-        pictures.add(cx, DefinitionId::of(look), &look.bitmap, quads, sprite_sampler(look), &mut looks);
     }
     if !pictures.looks.is_empty() {
         feeds.push(Box::new(WidgetFeed { pictures, unfogged }));
@@ -103,7 +111,8 @@ fn sorts_by_image(game: GameId) -> bool {
         | GameId::HaloReach
         | GameId::Halo4
         | GameId::CampaignEvolved
-        | GameId::Halo5 => false,
+        | GameId::Halo5
+        | GameId::HaloCeSpeartest => false,
     }
 }
 
@@ -113,7 +122,7 @@ fn sorts_by_image(game: GameId) -> bool {
 fn antenna_look(game: GameId) -> (QuadLook, SamplerState) {
     let later = |filter| (QuadLook::Widget(AlphaBlendMode::AlphaBlend), SamplerState { filter, ..SamplerState::bilinear_clamp() });
     match game {
-        GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => (QuadLook::Antenna, SamplerState::wrap()),
+        GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => (QuadLook::Antenna, SamplerState::wrap()),
         GameId::Halo3 | GameId::Halo3Odst => later(Filter::Bilinear),
         GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp => later(Filter::Trilinear),
     }
@@ -140,7 +149,8 @@ struct Looks<'a> {
 /// The bitmaps that a feed draws with, to turn the image number of a quad into
 /// the material made for it.
 struct Pictures {
-    looks: Vec<(DefinitionId, Arc<BitmapHeader>)>,
+    /// Without a bitmap, a look has one white image.
+    looks: Vec<(DefinitionId, Option<Arc<BitmapHeader>>)>,
     past_end: PastEnd,
 }
 
@@ -181,7 +191,19 @@ impl Pictures {
             materials.push((look.clone(), EffectMaterial::Quads(source)));
         }
         out.made.extend(materials);
-        self.looks.push((look, header));
+        self.looks.push((look, Some(header)));
+    }
+
+    /// Lists the material of a look that has no bitmap and shows its colors.
+    fn add_plain(&mut self, cx: &LoadCx<'_>, look: DefinitionId, quads: QuadLook, out: &mut Looks<'_>) {
+        if self.has(&look) {
+            return;
+        }
+        let white = TextureTable::constant(TextureKind::D2, [255; 4], SamplerState::LINEAR_CLAMP);
+        cx.sink.texture(&white, TextureKind::D2);
+        let Some(source) = out.shaders.source(quads, white, None) else { return };
+        out.made.push((look.clone(), EffectMaterial::Quads(source)));
+        self.looks.push((look, None));
     }
 
     /// Which of the look's materials an image number of its quads means: a
@@ -189,6 +211,7 @@ impl Pictures {
     /// ([`BitmapHeader::image`]). `None`: nothing is drawn.
     fn element(&self, look: &DefinitionId, number: u16) -> Option<u16> {
         let (_, header) = self.looks.iter().find(|(known, _)| known == look)?;
+        let Some(header) = header else { return Some(0) };
         let (image, _) = header.image(u32::from(number), self.past_end)?;
         u16::try_from(image).ok()
     }
@@ -356,8 +379,10 @@ fn draw(view: &EffectView<'_>, part: &FeedPart, corners: impl Iterator<Item = Co
 fn sprite_corners(sprite: &CeSprite, eye: [f32; 3], fog: Option<&FogVertexConstants>) -> [CornerRecord; 4] {
     let place = middle(sprite.corners.iter().map(|&[x, y, z, _, _]| [x, y, z]));
     let share = facing_share(sprite.look.fades, sprite.normal, minus(place, eye));
-    sprite.corners.map(|[x, y, z, u, v]| {
-        let [red, green, blue, alpha] = sprite.color;
+    let right = sprite.right_color.unwrap_or(sprite.color);
+    let colors = [sprite.color, right, sprite.color, right];
+    std::array::from_fn(|at| {
+        let ([x, y, z, u, v], [red, green, blue, alpha]) = (sprite.corners[at], colors[at]);
         let left = fog.map_or(1.0, |fog| vertex_fog_survival(fog, [x, y, z]));
         corner([x, y, z], [u, v], [red, green, blue, alpha * left], share)
     })
@@ -420,6 +445,7 @@ mod tests {
         let sprite = CeSprite {
             corners: [[60.0, 0.0, 0.0, 0.0, 0.0]; 4],
             color: [1.0, 0.5, 0.25, 0.8],
+            right_color: None,
             normal: [0.0; 3],
             center: [60.0, 0.0, 0.0],
             image: 0,
@@ -478,7 +504,7 @@ mod tests {
         let [drawn, unknown] = [Arc::new(1u8), Arc::new(1u8)].map(|definition| DefinitionId::of(&definition));
         let header = Arc::new(BitmapHeader { images: vec![BitmapImageDef::default(); 3], ..BitmapHeader::default() });
         let element = |past_end, number: i16| {
-            let pictures = Pictures { looks: vec![(drawn.clone(), Arc::clone(&header))], past_end };
+            let pictures = Pictures { looks: vec![(drawn.clone(), Some(Arc::clone(&header)))], past_end };
             assert_eq!(pictures.element(&unknown, 0), None, "no material was made for it");
             pictures.element(&drawn, number as u16)
         };

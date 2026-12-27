@@ -30,6 +30,7 @@ use crate::models::render_models::{game_of, particle_model_geometry, render_mode
 use crate::objects::object_attachments::{CarriedThings, carried};
 use crate::objects::object_definitions::{ModelPermutation, ModelRegion, ObjectDefinition, ObjectModel, ObjectRole, no_model_reason};
 use crate::objects::object_placement::{LevelObjects, MadeObject, ObjectIndex, ObjectOrigin, ObjectPicks, opened_object};
+use crate::objects::object_definitions_speartest::{is_part_group, object_of_part};
 use crate::tag_files::{TagKit, Tags};
 use crate::units::units::{UnitHolds, kit_equippables};
 
@@ -52,6 +53,9 @@ pub struct ObjectLoadSettings {
 /// scenario is a level: neither is opened here.
 pub fn load_object(tag: &TagReference, settings: &ObjectLoadSettings, tags: &Tags) -> Result<LoadedObject, TagLoadError> {
     let key = tags.key(tag)?;
+    if tags.game() == Some(GameId::HaloCeSpeartest) && is_part_group(key.group) {
+        return load_object(&object_of_part(&key, tags)?, settings, tags);
+    }
     if is_object_family_group(tags, key.group) || key.group == u32::from_be_bytes(*b"hlmt") {
         let (definition, objects, carried) = opened(tag, settings, tags)?;
         return Ok(with_animations(&definition, objects, carried, tags));
@@ -194,10 +198,14 @@ fn render_model_object(
 ) -> Result<LoadedObject, TagLoadError> {
     let raw = tags.raw(tag)?;
     let game = game_of(&raw, tags.game());
-    if matches!(game, Some(GameId::HaloCe | GameId::Halo2)) {
+    if matches!(game, Some(GameId::HaloCe | GameId::Halo2 | GameId::HaloCeSpeartest)) {
         let mesh = render_model_geometry(tag, detail_level, tags)?;
         let mut opened = LoadedObject::mesh_with_tags(key, mesh, tags);
         opened.render_mesh_source = Some(tag.clone());
+        if game == Some(GameId::HaloCeSpeartest) {
+            opened.chain = opened.clips.namesake_chain(tag);
+            opened.entries = opened.chain.as_ref().map(|chain| chain.entries()).unwrap_or_default().into();
+        }
         return Ok(opened);
     }
     let model = tags.runtime::<ObjectModel>(tag, &())?;

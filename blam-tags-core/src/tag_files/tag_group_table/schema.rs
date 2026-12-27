@@ -624,6 +624,7 @@ struct DefinitionsDir<'a> {
     dir: &'a Path,
     tag_index: serde_json::Map<String, serde_json::Value>,
     game: Option<crate::game::GameId>,
+    classic_engine: Option<crate::tag_files::tag_files_dx9::ClassicEngine>,
     roots: std::cell::RefCell<HashMap<String, Option<GroupRoot>>>,
 }
 
@@ -646,12 +647,10 @@ impl<'a> DefinitionsDir<'a> {
             .and_then(|index| index.as_object())
             .cloned()
             .unwrap_or_default();
-        let game = meta
-            .as_ref()
-            .and_then(|meta| meta.get("game"))
-            .and_then(|game| game.as_str())
-            .and_then(crate::game::GameId::from_id);
-        Self { dir, tag_index, game, roots: Default::default() }
+        let id = meta.as_ref().and_then(|meta| meta.get("game")).and_then(|game| game.as_str());
+        let game = id.and_then(crate::game::GameId::from_id);
+        let classic_engine = id.and_then(crate::tag_files::tag_files_dx9::ClassicEngine::of_definitions);
+        Self { dir, tag_index, game, classic_engine, roots: Default::default() }
     }
 
     /// The parsed definition of `group_tag`, or `None` when the index doesn't
@@ -684,7 +683,7 @@ impl<'a> DefinitionsDir<'a> {
     /// `_meta.json` is missing or names a game [`crate::game::GameId`] does
     /// not know (Halo 5 among them).
     fn is_classic(&self) -> bool {
-        self.game.is_some_and(crate::game::GameId::is_classic)
+        self.classic_engine.is_some()
     }
 
     /// Which `blay` payload version the engine of this profile writes.
@@ -1392,6 +1391,7 @@ fn build_layout_from_schema(
         struct_version_table,
         tmpl_holes: Vec::new(),
         has_versioned_structs,
+        classic_engine: defs.classic_engine,
         tables: Default::default(),
     };
     result.header = result.counted_header();

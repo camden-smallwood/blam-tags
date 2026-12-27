@@ -50,7 +50,7 @@ impl RenderRules {
             Some(GameId::Halo3Odst) => &ODST,
             Some(GameId::HaloReach) => &REACH,
             Some(GameId::Halo4) => &HALO4,
-            Some(GameId::CampaignEvolved | GameId::Halo5) | None => &PLAIN,
+            Some(GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest) | None => &PLAIN,
         }
     }
 }

@@ -300,7 +300,8 @@ fn read_policies(cx: &LoadCx<'_>, objects: &LevelObjects) -> Result<HashMap<TagR
         | GameId::HaloReach
         | GameId::Halo4
         | GameId::CampaignEvolved
-        | GameId::Halo5 => return Ok(HashMap::new()),
+        | GameId::Halo5
+        | GameId::HaloCeSpeartest => return Ok(HashMap::new()),
     }
     let tags = cx.tags;
     let read = cx.map(&objects.definitions, |definition| Ok(model_policy(tags, &definition.tag)))?;

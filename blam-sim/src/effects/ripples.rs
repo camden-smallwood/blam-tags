@@ -176,7 +176,8 @@ impl RippleRules {
             | GameId::Halo3
             | GameId::Halo3Odst
             | GameId::CampaignEvolved
-            | GameId::Halo5 => Self::Halo3,
+            | GameId::Halo5
+            | GameId::HaloCeSpeartest => Self::Halo3,
         }
     }
 

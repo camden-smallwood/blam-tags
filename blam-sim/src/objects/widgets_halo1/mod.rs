@@ -7,6 +7,7 @@ use blam_tags_definitions::runtime::TagReference;
 
 use crate::effects::classic_effects::{CeSprite, CeSpriteLook, Screen};
 use crate::effects::effect_world::{PartKey, WorldStep};
+use crate::effects::lens_flares_speartest::Rhythm;
 use crate::effects::sort_bias::SortBias;
 use crate::game::world_clock::Discontinuity;
 use crate::math::random_math_halo1::CeRandom;
@@ -23,12 +24,21 @@ use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
 use crate::tag_files::tag_options_halo1::FadeMode;
 
+mod contrail_speartest;
+mod emitter_speartest;
+mod particle_system_speartest;
 mod light_volume;
 mod lightning;
 mod glow;
+pub use contrail_speartest::SpeartestContrail;
+pub use particle_system_speartest::SpeartestParticleSystem;
+pub use emitter_speartest::{EmitterLocation, EmitterPart, SpeartestEmitter};
 pub use glow::{Boundary, CeGlowDefinition, Driven, GlowFlags, NormalDistribution, TrailingDistribution};
 pub use light_volume::{CeLightVolumeDefinition, LightVolumeFrame};
 pub use lightning::{CeLightningDefinition, CeLightningMarker};
+use contrail_speartest::RunningContrail;
+use emitter_speartest::RunningEmitter;
+use particle_system_speartest::RunningParticleSystem;
 use glow::{GlowPool, PosedMarker, RunningGlow, MOST_MARKERS};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -36,6 +46,54 @@ pub enum WidgetDefinition {
     Glow(CeGlowDefinition),
     LightVolume(CeLightVolumeDefinition),
     Lightning(CeLightningDefinition),
+    /// The 1999 Halo CE.
+    Emitter(SpeartestEmitter),
+    /// The 1999 Halo CE.
+    Contrail(SpeartestContrail),
+    /// The 1999 Halo CE.
+    ParticleSystem(SpeartestParticleSystem),
+}
+
+/// How an attachment of the 1999 Halo CE plays its contrail or its particle
+/// system.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AttachedEffect {
+    pub marker: String,
+    pub rhythm: Rhythm,
+    /// The density at a magnitude of 0 and of 1.
+    pub scale: [f32; 2],
+}
+
+impl AttachedEffect {
+    /// `None` while the attachment is off.
+    fn scale(&self, object: ObjectIndex, time: f64) -> Option<f32> {
+        let [low, high] = self.scale;
+        self.rhythm.magnitude(object, time).map(|magnitude| low + (high - low) * magnitude)
+    }
+}
+
+/// How the 1999 Halo CE blends a sprite of `mode`. `None`: as no sprite of the
+/// kit does, but one ([`SpeartestContrail::adds_by_alpha`]).
+fn speartest_blend(mode: &str) -> Option<FramebufferBlend> {
+    match mode {
+        "add" => Some(FramebufferBlend::Add),
+        "alpha blend" => Some(FramebufferBlend::AlphaBlend),
+        _ => None,
+    }
+}
+
+impl WidgetDefinition {
+    /// What its sprites are drawn with.
+    pub fn looks(&self) -> Vec<&Arc<CeSpriteLook>> {
+        match self {
+            Self::Glow(glow) => vec![&glow.look],
+            Self::LightVolume(volume) => vec![&volume.look],
+            Self::Lightning(lightning) => vec![&lightning.look],
+            Self::Emitter(emitter) => emitter.looks().collect(),
+            Self::Contrail(contrail) => vec![&contrail.look],
+            Self::ParticleSystem(system) => system.looks().collect(),
+        }
+    }
 }
 
 impl RuntimeTag for WidgetDefinition {
@@ -49,6 +107,9 @@ impl RuntimeTag for WidgetDefinition {
             b"glw!" => glow::read_glow(cx, root).map(Self::Glow),
             b"mgs2" => light_volume::read_light_volume(cx, root).map(Self::LightVolume),
             b"elec" => lightning::read_lightning(root).map(Self::Lightning),
+            b"effe" => emitter_speartest::read(cx, &root).map(Self::Emitter),
+            b"cont" => contrail_speartest::read(cx, &root).map(Self::Contrail),
+            b"pctl" => particle_system_speartest::read(cx, &root).map(Self::ParticleSystem),
             _ => None,
         };
         result.ok_or_else(|| TagLoadError::NotUsable {
@@ -63,6 +124,9 @@ impl RuntimeTag for WidgetDefinition {
             Self::LightVolume(volume) => volume.marker.capacity(),
             Self::Lightning(lightning) => lightning.markers.capacity() * size_of::<CeLightningMarker>()
                 + lightning.markers.iter().map(|marker| marker.marker.capacity()).sum::<usize>(),
+            Self::Emitter(emitter) => emitter.locations.iter().map(|location| location.marker.capacity() + location.parts.capacity() * size_of::<EmitterPart>()).sum(),
+            Self::Contrail(contrail) => contrail.heap_bytes(),
+            Self::ParticleSystem(system) => system.heap_bytes(),
         }
     }
 
@@ -72,12 +136,17 @@ impl RuntimeTag for WidgetDefinition {
 }
 
 fn additive(bitmap: TagReference, clamp: bool) -> Arc<CeSpriteLook> {
+    blended(bitmap, FramebufferBlend::Add, clamp)
+}
+
+fn blended(bitmap: TagReference, blend: FramebufferBlend, clamp: bool) -> Arc<CeSpriteLook> {
     CeSpriteLook {
-        bitmap, blend: FramebufferBlend::Add, nonlinear_tint: false, clamp, point_sampled: false,
+        bitmap, blend, nonlinear_tint: false, clamp, point_sampled: false,
         fades: FadeMode::None, sort: SortBias::default(), secondary: None,
     }.shared()
 }
 
+#[derive(Clone, Copy)]
 struct SpriteAt<'a> {
     view: &'a ViewFrame,
     look: &'a Arc<CeSpriteLook>,
@@ -91,7 +160,7 @@ struct SpriteAt<'a> {
 impl SpriteAt<'_> {
     fn quad(&self, corners: [[f32; 5]; 4], color: [f32; 4]) -> CeSprite {
         CeSprite {
-            corners, color, normal: [0.0; 3], center: self.center, image: self.image,
+            corners, color, right_color: None, normal: [0.0; 3], center: self.center, image: self.image,
             look: Arc::clone(self.look), key: self.key, cluster: self.cluster, object: self.object, first_person: false,
             shader: None,
         }
@@ -114,6 +183,11 @@ struct WidgetRun {
     frames: Vec<[f32; 12]>,
     glow_frames: [PosedMarker; MOST_MARKERS],
     glow: RunningGlow,
+    emitter: RunningEmitter,
+    contrail: RunningContrail,
+    system: RunningParticleSystem,
+    /// The emitter's location each of `markers` is of.
+    locations: Vec<u16>,
     random: CeRandom,
     bolt_seed: u32,
     outputs: [f32; 4],
@@ -144,7 +218,8 @@ impl CeWidgets {
             self.parts.insert(key, WidgetRun {
                 posed: PosedWidget::new(widget), drawn: false, permutations: None, markers: Vec::new(), frames: Vec::new(),
                 glow_frames: [PosedMarker::default(); MOST_MARKERS], glow: RunningGlow::new(key.slot),
-                bolt_seed: random.bits(), random,
+                emitter: RunningEmitter::default(), contrail: RunningContrail::default(), system: RunningParticleSystem::default(),
+                locations: Vec::new(), bolt_seed: random.bits(), random,
                 outputs: [0.0; 4], active: [false; 4], colors: [[1.0; 3]; 4],
             });
         }
@@ -157,6 +232,8 @@ impl CeWidgets {
             for (&key, run) in &mut self.parts {
                 run.glow.release(&mut self.glow);
                 run.glow = RunningGlow::new(key.slot);
+                run.emitter.clear();
+                (run.contrail, run.system) = Default::default();
                 run.random = CeRandom::for_slot(key.slot as usize);
                 run.bolt_seed = run.random.bits();
             }
@@ -195,6 +272,7 @@ impl CeWidgets {
         // object no view draws stands still.
         for _ in step.each_tick() {
             for run in self.parts.values_mut() {
+                let object = run.posed.carried.at.object;
                 match &*run.posed.carried.definition {
                     WidgetDefinition::Glow(_) if !run.drawn => {}
                     WidgetDefinition::Glow(glow) => {
@@ -204,6 +282,12 @@ impl CeWidgets {
                     WidgetDefinition::Lightning(_) => {
                         run.bolt_seed = run.random.bits();
                     }
+                    WidgetDefinition::Emitter(emitter) => {
+                        let markers: Vec<_> = run.locations.iter().copied().zip(run.frames.iter().copied()).collect();
+                        run.emitter.tick(emitter, &markers, object, cx.moment.time, &mut run.random);
+                    }
+                    WidgetDefinition::Contrail(contrail) => run.contrail.tick(contrail, &run.frames, object, cx.moment.time, &mut run.random),
+                    WidgetDefinition::ParticleSystem(system) => run.system.tick(system, &run.frames, object, cx.moment.time, &mut run.random),
                     WidgetDefinition::LightVolume(_) => {}
                 }
             }
@@ -214,6 +298,10 @@ impl CeWidgets {
         self.parts.values().any(|run| run.posed.shown && match &*run.posed.carried.definition {
             WidgetDefinition::Glow(glow) => glow.particle_count > 0 || glow.generation > 0.01,
             WidgetDefinition::Lightning(_) => true,
+            WidgetDefinition::Emitter(emitter) => emitter.rhythm.is_some_and(|rhythm| rhythm.plays()),
+            WidgetDefinition::Contrail(SpeartestContrail { attached, .. }) | WidgetDefinition::ParticleSystem(SpeartestParticleSystem { attached, .. }) => {
+                attached.as_ref().is_some_and(|attached| attached.rhythm.plays())
+            }
             WidgetDefinition::LightVolume(_) => false,
         })
     }
@@ -231,6 +319,16 @@ impl CeWidgets {
                 WidgetDefinition::Glow(glow) => (&glow.look, glow.image),
                 WidgetDefinition::LightVolume(volume) => (&volume.look, volume.image),
                 WidgetDefinition::Lightning(lightning) => (&lightning.look, lightning.image),
+                // Each part has its own.
+                WidgetDefinition::Emitter(emitter) => match emitter.looks().next() {
+                    Some(look) => (look, 0),
+                    None => continue,
+                },
+                WidgetDefinition::Contrail(contrail) => (&contrail.look, contrail.image),
+                WidgetDefinition::ParticleSystem(system) => match system.looks().next() {
+                    Some(look) => (look, 0),
+                    None => continue,
+                },
             };
             let center = run.posed.origin();
             let sprite = SpriteAt { view: &screen.frame, look, image, key, center, cluster: run.posed.cluster, object: Some(run.posed.carried.at.object) };
@@ -245,6 +343,9 @@ impl CeWidgets {
                     lightning.quads(&run.outputs, &run.colors, &run.frames, run.bolt_seed, &sprite, out);
                 }
                 WidgetDefinition::Lightning(_) => {}
+                WidgetDefinition::Emitter(emitter) => run.emitter.quads(emitter, &screen, &sprite, out),
+                WidgetDefinition::Contrail(contrail) => run.contrail.quads(contrail, &sprite, out),
+                WidgetDefinition::ParticleSystem(system) => run.system.quads(system, &screen, &sprite, out),
             }
             // A light volume keeps its marker's point (Halo CE Sapien 0x738685,
             // stored at 0x7387A8), a lightning strip the middle of its points'
@@ -288,6 +389,22 @@ impl WidgetRun {
             match &*self.posed.carried.definition {
                 WidgetDefinition::Glow(glow) => self.markers.extend(find(&glow.marker, glow.most_markers, MarkerFallback::Origin)),
                 WidgetDefinition::LightVolume(_) => {}
+                WidgetDefinition::Contrail(SpeartestContrail { attached, .. }) => {
+                    let marker = attached.as_ref().map_or("", |attached| &attached.marker);
+                    self.markers.extend(find(marker, contrail_speartest::MOST_LINES, MarkerFallback::None));
+                }
+                WidgetDefinition::ParticleSystem(SpeartestParticleSystem { attached, .. }) => {
+                    let marker = attached.as_ref().map_or("", |attached| &attached.marker);
+                    self.markers.extend(find(marker, particle_system_speartest::MOST_MARKERS, MarkerFallback::None));
+                }
+                WidgetDefinition::Emitter(emitter) => {
+                    self.locations.clear();
+                    for (at, location) in (0u16..).zip(&emitter.locations) {
+                        let found = find(&location.marker, u8::MAX, MarkerFallback::None);
+                        self.locations.extend(found.iter().map(|_| at));
+                        self.markers.extend(found);
+                    }
+                }
                 WidgetDefinition::Lightning(lightning) => {
                     for (index, marker) in lightning.markers.iter().enumerate() {
                         let missing = if index == 0 { MarkerFallback::None } else { MarkerFallback::Origin };

@@ -50,6 +50,19 @@ impl BitmapRules {
         signed_g8b8: false,
     };
 
+    /// The 1999 Halo CE. Its cards read no sRGB texture and got the stored
+    /// levels; what a missing bitmap shows is our own answer.
+    pub const SPEARTEST: Self = Self {
+        missing: MissingBitmap::White,
+        past_end: PastEnd::Last,
+        chain: ChainRule::Stored,
+        srgb: SrgbFormats::None,
+        luminance_as_red: false,
+        upload: UploadFormats::AsStored,
+        filters: None,
+        signed_g8b8: false,
+    };
+
     /// A missing bitmap: 0x56ACF0.
     pub const HALO2: Self = Self {
         missing: INVALID,

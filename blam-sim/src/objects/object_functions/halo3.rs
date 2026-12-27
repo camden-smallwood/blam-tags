@@ -62,7 +62,7 @@ impl Exporters {
             GameId::HaloCe | GameId::Halo3 | GameId::Halo3Odst => Self::Halo3,
             GameId::Halo2 => Self::Halo2,
             GameId::HaloReach | GameId::CampaignEvolved => Self::Reach,
-            GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 => Self::Halo4,
+            GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 | GameId::HaloCeSpeartest => Self::Halo4,
         }
     }
 

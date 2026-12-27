@@ -763,7 +763,7 @@ impl RuntimeTag for CameraFxTag {
             GameId::HaloReach => {
                 super::camera_fx_settings_reach::postprocess(&mut settings);
             }
-            GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::Halo5 | GameId::CampaignEvolved => {
+            GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::Halo5 | GameId::HaloCeSpeartest | GameId::CampaignEvolved => {
                 camera_fx_settings_postprocess(&mut settings);
             }
         }

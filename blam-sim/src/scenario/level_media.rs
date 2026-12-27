@@ -71,7 +71,7 @@ impl LevelMedia {
                 };
                 Self { bsps: bsps.iter().filter_map(clusters).collect() }
             }
-            GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => Self::default(),
+            GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => Self::default(),
         }
     }
 

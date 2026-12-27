@@ -70,7 +70,8 @@ impl RuntimeTag for TrailDefinition {
                     | GameId::HaloReach
                     | GameId::Halo4
                     | GameId::CampaignEvolved
-                    | GameId::Halo5,
+                    | GameId::Halo5
+                    | GameId::HaloCeSpeartest,
                 )
                 | None => read_contrail_halo2(cx).map(Self::Classic),
             },

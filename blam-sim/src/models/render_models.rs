@@ -492,16 +492,25 @@ pub fn render_model_geometry(
     if loaded.batches.is_empty() {
         return Err(not_usable(file.key(), "This render tag has no previewable draw batches.", tags));
     }
+    if game == Some(GameId::HaloCeSpeartest) {
+        // The materials are in the model, by the same numbers.
+        for (index, material) in (0..).zip(&mut loaded.materials) {
+            material.shader_path.clone_from(&tag.path);
+            material.shader_group = file.key().group;
+            material.in_model = Some(index);
+        }
+    }
     if has_model_errors(&file.root()) {
         loaded.error_sources.push(ModelErrorSource { tag: tag.clone(), layer: RenderModelLayer::Render });
     }
     Ok(LoadedRenderModel { detail_levels, game, generation: Some(Game::of(&file)), ..loaded })
 }
 
-/// The game a tag of `kit` is drawn by: Halo CE's and Halo 2's tags say it
+/// The game a tag of `kit` is drawn by: Halo CE's (1999 and MCC) and Halo 2's tags say it
 /// themselves; a later tag is its kit's.
 pub(crate) fn game_of(tag: &TagFile, kit: Option<GameId>) -> Option<GameId> {
     match Game::of(tag) {
+        Game::Halo1 if tag.speartest_name().is_some() => Some(GameId::HaloCeSpeartest),
         Game::Halo1 => Some(GameId::HaloCe),
         Game::Halo2 => Some(GameId::Halo2),
         Game::Halo3 => kit,

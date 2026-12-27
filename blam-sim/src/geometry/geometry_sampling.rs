@@ -320,9 +320,9 @@ impl StoredTexelLevel {
             PixelEncoding::Tiled(tiling) => {
                 (level.format, TagBytes::of(tiling.linear_level(&bytes, level.level).map_err(|error| error.to_string())?))
             }
-            // Made again from the artist's picture: there is no block of the
-            // stored format to keep.
-            PixelEncoding::Plate { .. } => {
+            // The first has no block a reader knows, the second is made again
+            // from the artist's picture: either is kept decoded.
+            PixelEncoding::BigEndian(_) | PixelEncoding::Plate { .. } => {
                 let mut texels = decode_level(level, &bytes).map_err(|error| error.to_string())?.rgba;
                 texels.as_chunks_mut::<4>().0.iter_mut().for_each(|[red, _, blue, _]| std::mem::swap(red, blue));
                 (BitmapFormat::A8r8g8b8, TagBytes::of(texels))
@@ -581,7 +581,7 @@ impl SampleRules {
             // Reach 0x1405275D0.
             GameId::HaloReach | GameId::CampaignEvolved => (MaterialRule::FirstTriangle, InstanceTexcoords::ByInstance),
             // H4 0x140597140.
-            GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 => (MaterialRule::MaterialInPartOrder, InstanceTexcoords::ByInstance),
+            GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 | GameId::HaloCeSpeartest => (MaterialRule::MaterialInPartOrder, InstanceTexcoords::ByInstance),
         };
         Self { material, texcoords }
     }
@@ -1017,7 +1017,8 @@ const fn skies_have_probes(game: GameId) -> bool {
         | GameId::CampaignEvolved
         | GameId::Halo4
         | GameId::Halo2Amp
-        | GameId::Halo5 => false,
+        | GameId::Halo5
+        | GameId::HaloCeSpeartest => false,
     }
 }
 
@@ -1028,7 +1029,7 @@ const fn skies_have_probes(game: GameId) -> bool {
 const fn surfaces_have_diffuse_maps(game: GameId) -> bool {
     match game {
         GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::CampaignEvolved => true,
-        GameId::HaloCe | GameId::Halo2 | GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 => false,
+        GameId::HaloCe | GameId::Halo2 | GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 | GameId::HaloCeSpeartest => false,
     }
 }
 

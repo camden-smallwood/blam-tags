@@ -123,7 +123,7 @@ impl ScenarioFlags {
                 survival: set("survival"),
                 ..Self::default()
             },
-            GameId::CampaignEvolved | GameId::Halo5 => Self::default(),
+            GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => Self::default(),
         }
     }
 }
@@ -219,7 +219,7 @@ fn structure_designs(layers: &ScenarioLayers, tags: &Tags) -> Vec<StructureDesig
             }
             designs
         }
-        GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => Vec::new(),
+        GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => Vec::new(),
     }
 }
 
@@ -232,7 +232,7 @@ fn interpolators(root: TagStruct<'_>, game: GameId, tags: &Tags) -> Vec<(Functio
             let Some(named) = reference(root, "interpolators") else { return Vec::new() };
             tags.noted(tags.tag(&named)).map_or_else(Vec::new, |tag| start_values(tag.root()))
         }
-        GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => Vec::new(),
+        GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => Vec::new(),
     }
 }
 

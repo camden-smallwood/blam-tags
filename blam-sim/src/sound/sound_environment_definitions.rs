@@ -705,7 +705,8 @@ pub fn ambience_gain(game: GameId, cutoff: f32, distance: f32) -> f32 {
         | GameId::Halo4
         | GameId::Halo2Amp
         | GameId::CampaignEvolved
-        | GameId::Halo5 => (1.0 - distance / cutoff.max(0.001)).clamp(0.0, 1.0),
+        | GameId::Halo5
+        | GameId::HaloCeSpeartest => (1.0 - distance / cutoff.max(0.001)).clamp(0.0, 1.0),
     };
     AMBIENCE_FLOOR + (1.0 - AMBIENCE_FLOOR) * t * t * (3.0 - 2.0 * t)
 }
@@ -1104,7 +1105,7 @@ impl EnvironmentPlan {
                 plan.join_acoustics(level);
                 resample_transitions(&mut plan, |p| level.cluster_at(p).map(|c| (u16::from(c.bsp), c.cluster)));
             }
-            GameId::CampaignEvolved | GameId::Halo5 => {
+            GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => {
                 plan.notes.push(format!("{game:?}: no environment reader; the listener stays dry"));
                 return plan;
             }
@@ -1437,7 +1438,7 @@ impl EnvironmentPlan {
                 Some(self.halo2_label_palettes.iter().find(|(b, _)| *b == bsp).map_or((0, whole), |(_, palettes)| palettes[slot]))
             }
             Some(GameId::Halo3 | GameId::Halo3Odst) => Some(self.label_palettes.iter().find(|(b, _, _)| *b == bsp).map_or((0, whole), |&(_, base, count)| (base, count))),
-            Some(GameId::HaloCe | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5) | None => None,
+            Some(GameId::HaloCe | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest) | None => None,
         }
     }
 

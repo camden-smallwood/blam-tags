@@ -416,6 +416,12 @@ enum Commands {
         /// sbsp inputs (those always emit ASS).
         #[arg(long, value_enum)]
         force: Option<commands::extract_geometry::Force>,
+        /// Render model tags only. JMS version to write, for another game's
+        /// tools: 8197 or 8198 (1999 Halo CE), 8199 or 8200 (Halo CE),
+        /// 8210 (Halo 2) or 8213 (Halo 3 on). Up to 8200 each permutation
+        /// is its own file.
+        #[arg(long, value_parser = clap::value_parser!(u16).range(8197..=8213))]
+        jms_version: Option<u16>,
     },
 
     /// Write the bytes of a single `tag_data` field to a file
@@ -490,6 +496,11 @@ enum Commands {
         /// Output format
         #[arg(long, value_enum, default_value_t = commands::extract_animation::Format::Jma)]
         format: commands::extract_animation::Format,
+        /// Halo CE animations only. JMA version to write, for another game's
+        /// tools: 16390 (1999 Halo CE), 16391 or 16392 (Halo CE), or 16394
+        /// (Halo 2 on).
+        #[arg(long, value_parser = parse_jma_version)]
+        jma_version: Option<u16>,
     },
 
     /// Attach an empty dependency-list stream to a tag
@@ -951,9 +962,9 @@ pub(crate) fn dispatch(ctx: &mut CliContext, cmd: Commands, reload_tag: bool) ->
             commands::extract_bitmap::run(ctx, output.as_deref(), &format)
         }
 
-        Commands::ExtractGeometry { file, kinds, output, flat, force } => {
+        Commands::ExtractGeometry { file, kinds, output, flat, force, jms_version } => {
             ensure_loaded(ctx, &file, reload_tag)?;
-            commands::extract_geometry::run(ctx, &kinds, output.as_deref(), flat, force)
+            commands::extract_geometry::run(ctx, &kinds, output.as_deref(), flat, force, jms_version)
         }
 
         Commands::ExtractData { file, path, output } => {
@@ -971,9 +982,9 @@ pub(crate) fn dispatch(ctx: &mut CliContext, cmd: Commands, reload_tag: bool) ->
             commands::list_animations::run(ctx, json)
         }
 
-        Commands::ExtractAnimation { file, anim, output, flat, format } => {
+        Commands::ExtractAnimation { file, anim, output, flat, format, jma_version } => {
             ensure_loaded(ctx, &file, reload_tag)?;
-            commands::extract_animation::run(ctx, anim.as_deref(), output.as_deref(), flat, format)
+            commands::extract_animation::run(ctx, anim.as_deref(), output.as_deref(), flat, format, jma_version)
         }
 
         Commands::AddDependencyList { file, output } => {
@@ -1047,6 +1058,14 @@ pub(crate) fn dispatch(ctx: &mut CliContext, cmd: Commands, reload_tag: bool) ->
         Commands::CollisionBspTest(a) => {
             commands::collision_bsp_test::run(&a.input, a.rays, a.verbose)
         }
+    }
+}
+
+/// A JMA version whose layout [`blam_tags::Pose::write_jma`] writes.
+fn parse_jma_version(text: &str) -> Result<u16, String> {
+    match text.parse() {
+        Ok(version @ (16390..=16392 | 16394)) => Ok(version),
+        _ => Err("must be 16390, 16391, 16392 or 16394".to_owned()),
     }
 }
 

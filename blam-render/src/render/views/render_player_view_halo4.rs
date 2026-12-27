@@ -168,7 +168,8 @@ impl Differences {
             | GameId::Halo3Odst
             | GameId::HaloReach
             | GameId::CampaignEvolved
-            | GameId::Halo5 => &HALO4,
+            | GameId::Halo5
+            | GameId::HaloCeSpeartest => &HALO4,
         }
     }
 }

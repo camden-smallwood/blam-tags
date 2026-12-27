@@ -95,7 +95,8 @@ impl RuntimeTag for CollisionModel {
                 | GameId::HaloReach
                 | GameId::Halo4
                 | GameId::CampaignEvolved
-                | GameId::Halo5),
+                | GameId::Halo5
+                | GameId::HaloCeSpeartest),
             ) => Ok(read_collision_model(tag.root(), game, cx)),
             None => Err(TagLoadError::NotUsable { file: format!("{}.collision_model", cx.key().name), why: "the kit's game is not known".into() }),
         }
@@ -353,7 +354,7 @@ fn collision_of(definition: &ObjectDefinition, tags: &Tags) -> Option<Arc<Collis
 fn has_fixed_body(definition: &ObjectDefinition, tags: &Tags) -> bool {
     match definition.game {
         GameId::Halo4 | GameId::Halo2Amp => {}
-        GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::CampaignEvolved | GameId::Halo5 => return false,
+        GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => return false,
     }
     let Some(physics) = definition.physics.as_ref().and_then(|physics| tags.noted(tags.tag(physics))) else { return false };
     physics.root().elements("rigid bodies").iter().any(|body| body.option("motion type") == "fixed")
@@ -380,7 +381,7 @@ fn place(objects: &LevelObjects, states: &ObjectStates, known: &[Option<KnownDef
     let drawn = match definition.game {
         GameId::HaloCe => drawn_by_number(collision, &row.permutations),
         GameId::Halo2 | GameId::Halo2Amp | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach
-        | GameId::Halo4 | GameId::CampaignEvolved | GameId::Halo5 => collision.drawn_by_name(render?, &row.permutations),
+        | GameId::Halo4 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => collision.drawn_by_name(render?, &row.permutations),
     };
     // An object without a render model has its own place and no other node.
     let nodes = render.map_or(1, |render| render.nodes.len());

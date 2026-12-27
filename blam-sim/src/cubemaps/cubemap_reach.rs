@@ -125,7 +125,7 @@ impl ReachClusterCubemaps {
         let cubemaps = level.scenario.cubemaps.as_slice();
         let sole_image_is_shared = match level.scenario.game {
             GameId::Halo4 | GameId::Halo2Amp => true,
-            GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::CampaignEvolved | GameId::Halo5 => false,
+            GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => false,
         };
         // Reach names its bitmap `cubemap bitmap group reference`, Halo 4
         // `bsp specific cubemap`.

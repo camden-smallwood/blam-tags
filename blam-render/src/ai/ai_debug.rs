@@ -401,7 +401,7 @@ pub fn draw_squads(input: &AiInput<'_>, out: &mut OverlayOut) -> usize {
     match input.game {
         GameId::HaloCe => point_markers(input, out, SubjectBlockId::EncounterSquadStartingLocation, STARTING_POINT_COLOR, true),
         GameId::Halo2 | GameId::Halo3 => point_markers(input, out, SubjectBlockId::SquadStartingLocation, STARTING_POINT_COLOR, true),
-        GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => {
+        GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => {
             point_markers(input, out, SubjectBlockId::SquadSpawnPoint, STARTING_POINT_COLOR, true)
                 + point_markers(input, out, SubjectBlockId::SquadSpawnFormation, SPAWN_FORMATION_COLOR, true)
         }
@@ -420,7 +420,7 @@ pub fn draw_squad_names(input: &AiInput<'_>, out: &mut OverlayOut) -> usize {
     let id = match input.game {
         GameId::Halo2 | GameId::Halo3 => SubjectBlockId::SquadStartingLocation,
         GameId::HaloCe => return 0,
-        GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => {
+        GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => {
             SubjectBlockId::SquadSpawnPoint
         }
     };

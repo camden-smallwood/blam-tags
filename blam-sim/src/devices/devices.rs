@@ -314,7 +314,8 @@ fn transition_rate(game: GameId, seconds: f32) -> f32 {
         | GameId::HaloReach
         | GameId::Halo4
         | GameId::CampaignEvolved
-        | GameId::Halo5 => 1.0 / seconds.max(1.0 / 30.0),
+        | GameId::Halo5
+        | GameId::HaloCeSpeartest => 1.0 / seconds.max(1.0 / 30.0),
     }
 }
 
@@ -338,7 +339,8 @@ fn acceleration_rate(game: GameId, seconds: f32) -> f32 {
         | GameId::HaloReach
         | GameId::Halo4
         | GameId::CampaignEvolved
-        | GameId::Halo5 => 1.0 / seconds.max(1.0 / 900.0),
+        | GameId::Halo5
+        | GameId::HaloCeSpeartest => 1.0 / seconds.max(1.0 / 900.0),
     }
 }
 

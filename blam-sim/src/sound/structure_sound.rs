@@ -155,7 +155,7 @@ impl StructureSound {
                 out.instances = Some(instance_membership(root));
             }
             GameId::Halo4 | GameId::Halo2Amp => out.read_acoustics(root, &clusters, cx),
-            GameId::CampaignEvolved | GameId::Halo5 => return out,
+            GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => return out,
         }
         out.silent_portals = root.elements("cluster portals").iter().map(|p| p.has_flag("flags", "no one can hear through this")).collect();
         out
@@ -365,7 +365,7 @@ impl ScenarioAcoustics {
                 out.read_children(layers, tags);
                 out.sound_banks = sound_banks(&scenario.root(), tags);
             }
-            GameId::HaloCe | GameId::CampaignEvolved | GameId::Halo5 => {}
+            GameId::HaloCe | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => {}
         }
         if SoundRules::of(layers.game()).room_propagation {
             out.zone_sets = zone_sets(&scenario.root());

@@ -54,7 +54,7 @@ fn round_trip_game(game: &str, minimum_elements: usize) {
 }
 
 /// The games the tests below cover, one test each.
-const ROUND_TRIP_GAMES: [&str; 8] = [
+const ROUND_TRIP_GAMES: [&str; 9] = [
     "haloce_mcc",
     "halo2_mcc",
     "halo3_mcc",
@@ -63,6 +63,7 @@ const ROUND_TRIP_GAMES: [&str; 8] = [
     "halo4_mcc",
     "halo2amp_mcc",
     "haloce_evolved",
+    "haloce_speartest",
 ];
 
 /// A new definitions folder gets no round trip unless it has a test here.
@@ -111,6 +112,11 @@ fn halo_2_anniversary_groups_round_trip() {
 #[test]
 fn campaign_evolved_groups_round_trip() {
     round_trip_game("haloce_evolved", 4000);
+}
+
+#[test]
+fn speartest_groups_round_trip() {
+    round_trip_game("haloce_speartest", 200);
 }
 
 /// The round trip notices a value that changed without changing the shape:

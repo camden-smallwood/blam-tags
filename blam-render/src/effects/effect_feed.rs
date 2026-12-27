@@ -389,10 +389,9 @@ impl EffectLayer {
         self.looks.get(&draw.look)?.get(usize::from(draw.element))
     }
 
-    fn gather<G: FeatureGame>(&self, cx: &FrameContext<'_>) -> (EffectRecords, Arc<EffectViewTerms>) {
-        let terms = Arc::new(G::effect_terms(cx));
+    fn gather(&self, cx: &FrameContext<'_>, terms: &EffectViewTerms) -> EffectRecords {
         let draws = |object: ObjectIndex| cx.visible.set.instances.iter().chain(&cx.visible.set.with_sky).any(|&(slot, _)| cx.world.instance(slot).object == Some(object));
-        let view = EffectView { view: &cx.input.view, terms: &terms, sim: cx.sim, objects: cx.world.objects, visible: cx.visible, draws: &draws };
+        let view = EffectView { view: &cx.input.view, terms, sim: cx.sim, objects: cx.world.objects, visible: cx.visible, draws: &draws };
         let frustum = view.view.frustum();
         let seen = |part: &FeedPart| {
             if !self.looks.contains_key(&part.look) {
@@ -424,7 +423,7 @@ impl EffectLayer {
         for feed in &self.feeds {
             feed.gather(&view, &seen, &mut records);
         }
-        (records, terms)
+        records
     }
 
     fn pack(&self, gathered: EffectRecords, terms: Arc<EffectViewTerms>) -> Option<Arc<EffectStage>> {
@@ -467,11 +466,19 @@ impl EffectLayer {
     }
 
     fn stages<G: FeatureGame>(&self, cx: &FrameContext<'_>, out: &mut StageList<G>, more: impl FnOnce(&EffectStage, &mut StageList<G>)) {
-        let (records, terms) = self.gather::<G>(cx);
+        let terms = Arc::new(G::effect_terms(cx));
+        let records = self.gather(cx, &terms);
         if let Some(effects) = self.pack(records, terms) {
             more(&effects, out);
             out.push(G::TRANSPARENTS, color_stage(cx.world.assets.game, effects));
         }
+    }
+
+    /// Of a view with no fog and no light of its own: the 1999 Halo CE's.
+    pub(crate) fn plain_stage(&self, cx: &FrameContext<'_>) -> Option<StageDesc> {
+        let terms = Arc::new(EffectViewTerms::default());
+        let effects = self.pack(self.gather(cx, &terms), terms)?;
+        Some(color_stage(cx.world.assets.game, effects))
     }
 
     fn instances(&self) -> impl Iterator<Item = u32> + '_ {
@@ -498,7 +505,7 @@ fn color_stage(game: Option<GameId>, effects: Arc<EffectStage>) -> StageDesc {
     let color = match game {
         Some(GameId::Halo3 | GameId::Halo3Odst) => vec![TargetRef::Hdr, TargetRef::Frame(TargetId::Dark)],
         Some(GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp) => vec![TargetRef::Hdr],
-        Some(GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5) | None => vec![TargetRef::Ldr],
+        Some(GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest) | None => vec![TargetRef::Ldr],
     };
     let targets = TargetSet { color, depth: Some(TargetRef::Depth), inputs: Vec::new() };
     let stage = if game == Some(GameId::Halo2) {

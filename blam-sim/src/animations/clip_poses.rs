@@ -58,6 +58,16 @@ impl ObjectClips {
         tags.noted(result)
     }
 
+    /// The animations of `model`, a `mode` tag of the 1999 Halo CE tools, by its
+    /// name. `None` where the kit has none for it, or they are not this model's.
+    pub fn namesake_chain(&self, model: &blam_tags_definitions::runtime::TagReference) -> Option<Arc<AnimationGraphChain>> {
+        let tags = self.job.active().unwrap_or_else(|| self.kit.tags());
+        match tags.runtime::<NamesakeGraph>(model, &()) {
+            Err(TagLoadError::NotFound { .. }) => None,
+            result => tags.noted(result.map(|form| Arc::clone(&form.0))),
+        }
+    }
+
     /// The exact chain is a versioned form. An old and an edited graph may
     /// both be open, and cannot share a cache entry by path alone.
     pub fn get(&self, chain: &Arc<AnimationGraphChain>, clip: ClipRef) -> Option<Arc<ClipPose>> {
@@ -164,6 +174,35 @@ impl RuntimeTag for ModelGraph {
     }
 }
 
+/// Whether `game` is one of Halo CE's: its objects name their animation graph,
+/// and a graph has no nodes but those of the model.
+fn names_graph_itself(game: GameId) -> bool {
+    matches!(game, GameId::HaloCe | GameId::HaloCeSpeartest)
+}
+
+/// The graph of a model of the 1999 Halo CE tools opened alone. Nothing in the
+/// tag names it: the tools' own convention is the model's name.
+struct NamesakeGraph(Arc<AnimationGraphChain>);
+
+impl RuntimeTag for NamesakeGraph {
+    type Params = ();
+    const LAYER: u8 = layer::MODEL + 1;
+
+    fn build(cx: &BuildContext<'_>, (): &()) -> Result<Self, TagLoadError> {
+        let name = cx.key().name.to_string();
+        let own = blam_tags::TagReferenceAt { group: cx.key().group, name: &name };
+        bind(cx, blam_tags::TagReferenceAt { group: u32::from_be_bytes(*b"antr"), ..own }, Some(own)).map(Self)
+    }
+
+    fn heap_bytes(&self) -> usize {
+        0
+    }
+
+    fn same(&self, old: &Self) -> bool {
+        self.0.same_binding(&old.0)
+    }
+}
+
 struct ObjectGraph(Arc<AnimationGraphChain>);
 
 impl RuntimeTag for ObjectGraph {
@@ -173,7 +212,7 @@ impl RuntimeTag for ObjectGraph {
     fn build(cx: &BuildContext<'_>, (): &()) -> Result<Self, TagLoadError> {
         let own = cx.own()?;
         let object = object_struct(own.root(), 0).ok_or(TagLoadError::NoReference)?;
-        if cx.game() == Some(GameId::HaloCe) {
+        if cx.game().is_some_and(names_graph_itself) {
             let graph = object.reference("animation graph").ok_or(TagLoadError::NoReference)?;
             return bind(cx, graph, object.reference("model")).map(Self);
         }
@@ -203,7 +242,7 @@ fn bind<'a>(
     if matches!(bound.game(), GameId::Halo4 | GameId::Halo2Amp) {
         bound.bind_render(Tags::key(cx, render)?);
     }
-    if bound.game() == GameId::HaloCe {
+    if names_graph_itself(bound.game()) {
         let tag = cx.skim(render)?;
         bound.ce_model_checksum = tag.root().read_int_any("node list checksum").and_then(|sum| i32::try_from(sum).ok());
     }
@@ -364,7 +403,7 @@ fn read(kit: &TagKit, chain: &AnimationGraphChain, clip: ClipRef) -> Result<(Ani
     let graph = &chain.graphs[usize::from(clip.graph)];
     let mut decoded = graph.decode(usize::from(clip.clip), bytes.as_deref().unwrap_or_default())
         .map_err(|error| format!("{}: {error}", entry.name))?;
-    if chain.game() == GameId::HaloCe { animation_data_halo1::invert_clip(&mut decoded); }
+    if names_graph_itself(chain.game()) { animation_data_halo1::invert_clip(&mut decoded); }
     let factor = chain.translation_scale(clip);
     if factor != 1.0 {
         scale_translations(&mut decoded, if entry.world_relative { 4 } else { graph.nodes.len() }, factor);
@@ -401,7 +440,7 @@ fn build(clips: &ObjectClips, chain: &Arc<AnimationGraphChain>, clip: ClipRef) -
     if skeleton.is_empty() { return Err(format!("{}: the graph has no skeleton", entry.name)); }
     let (mut decoded, bytes) = read(&clips.kit, chain, clip)?;
     let defaults = defaults(chain, graph, &skeleton);
-    let ce = chain.game() == GameId::HaloCe;
+    let ce = names_graph_itself(chain.game());
     let object_space = entry.kind == AnimationType::Overlay && matches!(chain.game(), GameId::Halo4 | GameId::Halo2Amp);
     let mut offset_base = None;
     let pose = match entry.kind {
@@ -550,7 +589,7 @@ fn determinant(matrix: &Matrix4) -> f32 {
 }
 
 fn skeleton(chain: &AnimationGraphChain, graph: &ModelAnimationGraph, clip: ClipRef) -> Result<Skeleton, String> {
-    if chain.game() == GameId::HaloCe {
+    if names_graph_itself(chain.game()) {
         animation_data_halo1::skeleton(chain, graph, clip)
     } else {
         Ok(graph.nodes.clone())
@@ -562,7 +601,7 @@ fn defaults(chain: &AnimationGraphChain, graph: &ModelAnimationGraph, skeleton: 
         graph.rest.iter().rev().find(|(name, _)| *name == node.name).map(|(_, rest)| *rest).unwrap_or_default()
     }).collect();
     let mut locals = match chain.game() {
-        GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst => graph_defaults,
+        GameId::HaloCe | GameId::HaloCeSpeartest | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst => graph_defaults,
         GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => {
             skeleton.object_to_local(&graph_defaults)
         }

@@ -61,7 +61,7 @@ impl PatchyFog {
             GameId::Halo3 | GameId::Halo3Odst => level.assembly.halo3().and_then(|own| own.patchy.as_ref()),
             GameId::HaloReach => level.assembly.reach().and_then(|own| own.patchy.as_ref()),
             GameId::Halo4 | GameId::Halo2Amp => return H4PatchyDraw::load(cx, sink).map(|own| own.map(Self::Halo4)),
-            GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => return Ok(None),
+            GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => return Ok(None),
         };
         let Some(globals) = globals else { return Ok(None) };
         let Some(bitmap) = globals.fog_bitmap.as_ref() else { return Ok(None) };

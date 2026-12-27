@@ -57,7 +57,8 @@ impl PhysicsConstants {
             | GameId::HaloReach
             | GameId::Halo4
             | GameId::CampaignEvolved
-            | GameId::Halo5 => &Self::LATER,
+            | GameId::Halo5
+            | GameId::HaloCeSpeartest => &Self::LATER,
         }
     }
 

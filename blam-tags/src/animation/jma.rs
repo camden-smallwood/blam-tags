@@ -240,8 +240,17 @@ impl Pose {
             writeln!(writer, "{node_list_checksum}")?;
         }
 
-        // Skeleton.
+        // Skeleton. 16390 has none, and 16391 a value per node that its
+        // readers ignore: there a node is its place in the model's list.
         for node in &skeleton.nodes {
+            match version {
+                ..=16390 => continue,
+                16391 => {
+                    writeln!(writer, "0")?;
+                    continue;
+                }
+                _ => {}
+            }
             writeln!(writer, "{}", node.name)?;
             if absolute {
                 writeln!(writer, "{}", node.parent)?;

@@ -220,7 +220,7 @@ fn definition_sound(tags: &Tags, path: &str, warnings: &mut Vec<String>) -> Defi
         // H3/ODST/Reach and H4/H2AMP: the second of the four trailing words
         // is stored as integer bits, including H4's +472 (0x1406E9BA0).
         Some(GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp) => Some(f32::from_bits(root.int("YJNXHAWAO2") as u32)),
-        Some(GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5) | None => None,
+        Some(GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest) | None => None,
     }.filter(|maximum| maximum.is_finite() && *maximum > 0.0);
     for attachment in find_block_elements(&root, "attachments", 2).unwrap_or_default() {
         out.loops.extend(refs_of_group(&attachment, *b"lsnd", "sound_looping"));
@@ -247,7 +247,7 @@ pub fn resolve_scenery_distances(data: &mut SoundData, tags: &Tags, tables: &Sou
         for path in &scenery.loops {
             let resolved = *loops.entry(path.to_ascii_lowercase()).or_insert_with(|| match tags.runtime::<LoopingSoundDefinition>((b"lsnd", path.as_str()), &()) {
                 Ok(looping) if wwise => Some((wwise_definition_distances(&looping, &sound), None)),
-                Ok(looping) if matches!(game, GameId::HaloCe | GameId::CampaignEvolved | GameId::Halo5) => loop_distance_bounds(game, &looping, &sound, &class).map(|b| ((b.minimum, b.maximum), None)),
+                Ok(looping) if matches!(game, GameId::HaloCe | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest) => loop_distance_bounds(game, &looping, &sound, &class).map(|b| ((b.minimum, b.maximum), None)),
                 Ok(looping) => {
                     let bounds = if game == GameId::Halo2 {
                         // Halo 2 0x6CC9C0 reads the two runtime floats inside
@@ -297,7 +297,7 @@ fn legacy_definition_cone(game: GameId, looping: &LoopingSoundDefinition, tags: 
         GameId::Halo2 => root.field("flags").and_then(|field| field.flag_bits()).unwrap_or(0) & 0x4000 != 0,
         GameId::Halo3 | GameId::Halo3Odst => playback.int("internal flags") & 0x10 != 0,
         GameId::HaloReach => playback.int("internal flags") & 1 != 0,
-        GameId::HaloCe | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => return None,
+        GameId::HaloCe | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => return None,
     };
     if blocked {
         return None;
@@ -310,7 +310,7 @@ fn legacy_definition_cone(game: GameId, looping: &LoopingSoundDefinition, tags: 
 pub(crate) fn loaded_bounding_radius(game: GameId) -> Option<f32> {
     match game {
         GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp => Some(1.0),
-        GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::CampaignEvolved | GameId::Halo5 => None,
+        GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => None,
     }
 }
 
@@ -412,7 +412,7 @@ pub fn read_sound(level: &Level, table: &SubjectTable, tags: &Tags) -> SoundData
                 distance_source,
                 override_bounds: over,
                 loops: read.loops,
-                definition_cone: (!matches!(table.game, GameId::HaloCe | GameId::CampaignEvolved | GameId::Halo5)).then_some([std::f32::consts::PI; 2]),
+                definition_cone: (!matches!(table.game, GameId::HaloCe | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest)).then_some([std::f32::consts::PI; 2]),
                 stored_maximum: read.stored_maximum,
             });
         }

@@ -141,7 +141,8 @@ impl FlareWorld {
 
     /// Whether time alone can change a submitted flare.
     pub(crate) fn moves(&self) -> bool {
-        self.rows.iter().any(|flare| {
+        // A light that flickers is no row while it is off.
+        self.attachments.iter().any(|(_, flare)| flare.definition.attached.is_some_and(|light| light.animates())) || self.rows.iter().any(|flare| {
             let definition = &flare.definition;
             matches!(flare.source, FlareSourceKind::Effect | FlareSourceKind::Projectile)
                 || definition.animates()
@@ -155,12 +156,16 @@ fn attachment(key: PartKey, flare: &Carried<LensFlareDefinition>, cx: &WorldStep
         return None;
     }
     let now = cx.states.now(flare);
+    let mut input = attachment_input(&now, flare.definition.rules.math);
+    if let Some(light) = &flare.definition.attached {
+        input = light.lit(input, flare.at.object, cx.moment.time)?;
+    }
     Some(RunningFlare {
         key,
         definition: Arc::clone(&flare.definition),
         object: Some(flare.at.object),
         cluster: object.cluster,
-        input: attachment_input(&now, flare.definition.rules.math),
+        input,
         source: FlareSourceKind::Attachment,
         first_person_only: flare.definition.flags.first_person_only,
     })
@@ -240,7 +245,7 @@ fn effect_flare(
     let duration = part.run.times.duration(part.event);
     let mut color = now.change_color.unwrap_or([1.0; 3]);
     let age = match definition.rules.math {
-        FlareMath::Halo1 => 0.0,
+        FlareMath::Halo1 | FlareMath::Speartest => 0.0,
         FlareMath::Halo2 => {
             scale *= halo2_event_dimming(definition.falloff, duration, progress);
             0.0

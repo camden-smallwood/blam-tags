@@ -331,7 +331,7 @@ impl RuntimeTag for CheapLightDefinition {
                 CheapFalloff::BeginRatio(root.real("Falloff Begin Ratio").clamp(0.0, 1.0)),
                 ["near fade distance", "far fade begin", "far fade cutoff"].map(|name| root.real(name)),
             ),
-            Some(GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::Halo5) | None => {
+            Some(GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::Halo5 | GameId::HaloCeSpeartest) | None => {
                 return Err(unusable("the kit's game has no cheap lights".to_owned()));
             }
         };

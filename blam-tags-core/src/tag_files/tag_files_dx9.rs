@@ -68,6 +68,17 @@ pub enum ClassicEngine {
     /// Halo 1 / Halo: Combat Evolved (Anniversary). Big-endian signature
     /// words, inline 32-byte strings, no string_id table.
     HaloCe,
+    /// Halo: Combat Evolved as its 1999 tools ("Speartest") wrote it. The
+    /// file header is Halo CE's, so the bytes do not tell them apart: the
+    /// definitions do ([`TagLayout::classic_engine`]). It differs in the body:
+    ///
+    /// - a block's inline count is 16 bits; the 16 behind it are another
+    ///   runtime word (often below the count), kept as read.
+    /// - a tag reference is 40 inline bytes and nothing trailing: the group,
+    ///   the tag's name in 32 NUL-padded bytes, and a runtime index. A tag is
+    ///   known by its group and name; there are no paths.
+    /// - bytes a longer earlier save left behind the body stay in the file.
+    HaloCeSpeartest,
     /// Halo 2 V1 (`ambl`). 12-byte block/struct headers, 32-byte inline
     /// `old_string_id`, `useless_pad` occupies its real length.
     Halo2V1,
@@ -82,12 +93,25 @@ pub enum ClassicEngine {
     Halo2V4,
 }
 
+/// The definitions folder (and `_meta.json` game) of the 1999 Halo CE tools'
+/// tags ([`ClassicEngine::HaloCeSpeartest`]). It names a form of Halo CE's
+/// tags, as the older Halo 2 forms are forms of Halo 2's, so it is no
+/// [`GameId`](crate::game::GameId).
+pub const SPEARTEST_DEFINITIONS: &str = "haloce_speartest";
+
 impl ClassicEngine {
+    /// The engine the tags of a definitions folder are written in; `None` for
+    /// a game whose tags are not classic.
+    pub fn of_definitions(game: &str) -> Option<ClassicEngine> {
+        crate::game::GameId::from_id(game)?.classic_engine()
+    }
+
     /// A stable name for the engine, for output kept as data (bindings,
     /// reports). It does not follow a rename of the variant.
     pub const fn as_str(self) -> &'static str {
         match self {
             ClassicEngine::HaloCe => "HaloCe",
+            ClassicEngine::HaloCeSpeartest => "HaloCeSpeartest",
             ClassicEngine::Halo2V1 => "Halo2V1",
             ClassicEngine::Halo2V2 => "Halo2V2",
             ClassicEngine::Halo2V3 => "Halo2V3",
@@ -101,14 +125,35 @@ impl ClassicEngine {
     /// **H2 is little-endian** (x86).
     pub fn body_endian(self) -> Endian {
         match self {
-            ClassicEngine::HaloCe => Endian::Be,
+            ClassicEngine::HaloCe | ClassicEngine::HaloCeSpeartest => Endian::Be,
             _ => Endian::Le,
+        }
+    }
+
+    /// Whether a tag reference holds its tag's name inline, in
+    /// [`INLINE_NAME`] bytes behind the group.
+    fn inline_references(self) -> bool {
+        matches!(self, ClassicEngine::HaloCeSpeartest)
+    }
+
+    /// The element count in a block's inline words.
+    fn block_count(self, raw: &[u8], at: usize, endian: Endian) -> Result<usize, OutOfBounds> {
+        match self {
+            ClassicEngine::HaloCeSpeartest => slice::u16_at(raw, at, endian).map(usize::from),
+            _ => slice::u32_at(raw, at, endian).map(|count| count as usize),
+        }
+    }
+
+    fn put_block_count(self, raw: &mut [u8], at: usize, count: usize, endian: Endian) {
+        match self {
+            ClassicEngine::HaloCeSpeartest => slice::put_u16(raw, at, count as u16, endian),
+            _ => slice::put_u32(raw, at, count as u32, endian),
         }
     }
 
     /// Any of the four Halo 2 variants (i.e. not Halo CE).
     pub fn is_halo2(self) -> bool {
-        !matches!(self, ClassicEngine::HaloCe)
+        !matches!(self, ClassicEngine::HaloCe | ClassicEngine::HaloCeSpeartest)
     }
 
     /// Block/struct headers are the 12-byte legacy form (`4s2hi`:
@@ -294,6 +339,84 @@ impl ClassicHeader {
 
 /// The size of the header in front of a classic tag's body.
 const HEADER_SIZE: usize = 64;
+
+/// The width of a tag's name in a Speartest reference and file header, with
+/// its NUL.
+const INLINE_NAME: usize = 32;
+/// Where a Speartest file header holds the tag's name.
+const HEADER_NAME: Range<usize> = 4..4 + INLINE_NAME;
+
+/// The payload of an inline (Speartest) reference: the group, and the name
+/// with its NUL if it has one.
+fn inline_reference(raw: &[u8], at: usize) -> Result<Vec<u8>, OutOfBounds> {
+    let field = slice::bytes(raw, at, 4 + INLINE_NAME)?;
+    let mut payload = field[..4].to_vec();
+    let name = field[4..].split(|&byte| byte == 0).next().unwrap_or_default();
+    if payload != [0xFF; 4] && !name.is_empty() {
+        payload.extend_from_slice(name);
+        payload.push(0);
+    }
+    Ok(payload)
+}
+
+/// The name a Speartest tag saved at `path` has: the file's, as every tag
+/// those tools wrote. An error if it does not fit the header.
+pub(crate) fn speartest_name(path: &std::path::Path) -> io::Result<[u8; INLINE_NAME]> {
+    let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    if name.is_empty() || name.len() >= INLINE_NAME {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("a Speartest tag's name is 1 to {} bytes, and {name:?} is {}", INLINE_NAME - 1, name.len()),
+        ));
+    }
+    let mut bytes = [0; INLINE_NAME];
+    bytes[..name.len()].copy_from_slice(name.as_bytes());
+    Ok(bytes)
+}
+
+/// The tag's name in a Speartest file header.
+pub(crate) fn header_name(header: &[u8]) -> Option<String> {
+    let name = header.get(HEADER_NAME)?.split(|&byte| byte == 0).next()?;
+    Some(String::from_utf8_lossy(name).into_owned())
+}
+
+/// Put a tag's name in a Speartest file header.
+pub(crate) fn set_header_name(file: &mut [u8], name: &[u8; INLINE_NAME]) {
+    if let Some(at) = file.get_mut(HEADER_NAME) {
+        at.copy_from_slice(name);
+    }
+}
+
+/// What of an edited Speartest tag its file cannot hold: a reference to a name
+/// that does not fit its 32 bytes, or a block of more elements than 16 bits
+/// count. Everything else a classic tag can hold is written as it is.
+pub(crate) fn check_speartest(layout: &TagLayout, block: &TagBlockData) -> io::Result<()> {
+    fn check_struct(layout: &TagLayout, element: &TagStructData) -> io::Result<()> {
+        element.sub_chunks.iter().try_for_each(|entry| match &entry.content {
+            TagSubChunkContent::TagReference(p) if p.len() > 4 + INLINE_NAME => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "a Speartest reference holds a name of up to {} bytes, and {:?} is {}",
+                    INLINE_NAME - 1,
+                    String::from_utf8_lossy(&p[4..p.len() - 1]),
+                    p.len() - 5
+                ),
+            )),
+            TagSubChunkContent::Block(block) => check_speartest(layout, block),
+            TagSubChunkContent::Struct(child) => check_struct(layout, child),
+            TagSubChunkContent::Array(elements) => elements.iter().try_for_each(|child| check_struct(layout, child)),
+            _ => Ok(()),
+        })
+    }
+    if block.elements.len() > usize::from(u16::MAX) {
+        let name = layout.get_string(layout.block_layouts[block.block_index as usize].name_offset).unwrap_or("?");
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("a Speartest block holds up to {} elements, and {name:?} has {}", u16::MAX, block.elements.len()),
+        ));
+    }
+    block.elements.iter().try_for_each(|element| check_struct(layout, element))
+}
 
 /// A forward-only cursor over the classic tag body. A bitmap skim has two
 /// buffers separated by the omitted root data; only `data_payload` may advance
@@ -789,11 +912,13 @@ pub fn read_classic_tag_file_input<L: Into<Arc<TagLayout>>>(
     layout: L,
 ) -> Result<TagFile, ClassicError> {
     let (header, engine) = ClassicHeader::parse(bytes.as_ref()).ok_or(ClassicError::NotClassic)?;
+    let layout = layout.into();
+    let engine = layout.engine_of(engine);
     let file = classic_file_bytes(bytes)?;
     let header_bytes = file.get(..HEADER_SIZE).ok_or(ClassicError::ShortHeader)?.to_vec();
     // The layout at the widths this engine actually uses, before anything
     // reads a field through it.
-    let layout = layout_for_tag(layout.into(), &header, engine, &file);
+    let layout = layout_for_tag(layout, &header, engine, &file);
     let root = read_classic_body(Cursor::new(&file, HEADER_SIZE), &layout, engine)?;
     classic_tag(&header, engine, header_bytes, layout, root, file.len())
 }
@@ -809,6 +934,7 @@ pub fn skim_classic_bitmap(
     layout: Arc<TagLayout>,
 ) -> io::Result<Option<SkimmedFile>> {
     let Some((header, engine)) = ClassicHeader::parse(header_bytes) else { return Ok(None) };
+    let engine = layout.engine_of(engine);
     if header.group_tag != *b"bitm" || header.version != 7
         || !matches!(engine, ClassicEngine::HaloCe | ClassicEngine::Halo2V4)
         || file_len > u64::from(u32::MAX)
@@ -992,7 +1118,7 @@ impl From<crate::tag_files::tag_group_table::TagSchemaError> for NewClassicTagEr
 fn new_classic_header(group_tag: u32, group_version: u16, engine: ClassicEngine) -> Vec<u8> {
     let mut header = vec![0u8; 64];
     match engine {
-        ClassicEngine::HaloCe => {
+        ClassicEngine::HaloCe | ClassicEngine::HaloCeSpeartest => {
             header[36..40].copy_from_slice(&group_tag.to_be_bytes());
             header[44..48].copy_from_slice(&64u32.to_be_bytes());
             header[56..58].copy_from_slice(&group_version.to_be_bytes());
@@ -1022,7 +1148,7 @@ impl TagFile {
         schema_path: P,
         engine: ClassicEngine,
     ) -> Result<Self, NewClassicTagError> {
-        if !matches!(engine, ClassicEngine::HaloCe | ClassicEngine::Halo2V4) {
+        if !matches!(engine, ClassicEngine::HaloCe | ClassicEngine::HaloCeSpeartest | ClassicEngine::Halo2V4) {
             return Err(NewClassicTagError::LegacyEngine(engine));
         }
         // A classic tag has no `blay`, so the cached build's layout serves as
@@ -1075,21 +1201,37 @@ pub fn classic_checksum(body: &[u8]) -> u32 {
 /// The checksum is recomputed from the body, except the "unchecksummed"
 /// `0xFFFFFFFF` sentinel (some HEK tags) is preserved so an unmodified
 /// tag round-trips byte-exact.
+///
+/// A Speartest header differs: its tool continues the checksum from the value
+/// the last save left (guerillabeta 0x467B00), so it tells the file's history
+/// rather than its body, and loading does not compare it (0x46AD80). It is kept
+/// as read, and is the body's CRC, as a first save makes it, in a new tag. The
+/// header also holds the body's size at 48 and, for `objects`, the group its
+/// `type` names at 52 (0x43D560), both of which an edit can change.
 pub(crate) fn write_classic_tag(file: &TagFile, engine: ClassicEngine, header: &[u8]) -> Vec<u8> {
     let stream = file.main_stream();
     let mut out = file.output_buffer();
     out.extend_from_slice(header);
     write_classic_body(&stream.layout, &stream.data, engine, &mut out);
-    let checksum = if file.header.checksum == 0xFFFF_FFFF {
-        0xFFFF_FFFF
+    let speartest = matches!(engine, ClassicEngine::HaloCeSpeartest);
+    let checksum = if file.header.checksum == 0xFFFF_FFFF || (speartest && file.header.checksum != 0) {
+        file.header.checksum
     } else {
         classic_checksum(&out[header.len()..])
     };
     let checksum_bytes = match engine {
-        ClassicEngine::HaloCe => checksum.to_be_bytes(),
+        ClassicEngine::HaloCe | ClassicEngine::HaloCeSpeartest => checksum.to_be_bytes(),
         _ => checksum.to_le_bytes(),
     };
     out[40..44].copy_from_slice(&checksum_bytes);
+    if speartest {
+        let size = (out.len() - header.len()) as u32;
+        out[48..52].copy_from_slice(&size.to_be_bytes());
+        if file.header.group_tag == u32::from_be_bytes(*b"obje") {
+            // The root's first field.
+            out.copy_within(header.len()..header.len() + 4, 52);
+        }
+    }
     out
 }
 
@@ -1123,10 +1265,11 @@ fn read_h2_block_header(
 /// negative value sign-extends to ~1.8e19) and/or a zero `element_size`;
 /// either lets the subsequent `cur.take` pass while
 /// `Vec::with_capacity(count)` allocates gigabytes from one tag. We reject
-/// a nonzero count with a zero element size and use a checked multiply;
-/// the `take` that follows then bounds `count` by the remaining bytes.
+/// a count above one with a zero element size (a single empty element is a
+/// Speartest `objects.placeholders` tag, whose group has no fields) and use a
+/// checked multiply; the `take` that follows then bounds `count` by the remaining bytes.
 fn checked_block_extent(count: usize, elem_size: usize) -> Result<usize, ClassicError> {
-    if elem_size == 0 && count != 0 {
+    if elem_size == 0 && count > 1 {
         return Err(ClassicError::CorruptBlockHeader { count, elem_size });
     }
     count
@@ -1194,11 +1337,12 @@ fn read_classic_body(
     // no layout field references (e.g. multi-MB ambience-sound audio).
     // Both we and HABT read only the fixed structure (the trailing is
     // loaded by offset/cache, not via a tag field); preserve it verbatim
-    // for a byte-exact round-trip. Halo CE has no such appendage, so any
-    // CE trailing is a real desync and still errors.
+    // for a byte-exact round-trip. A Speartest tag can end in what a longer
+    // earlier save left. Halo CE has no such appendage, so any CE trailing is
+    // a real desync and still errors.
     let body_size = cur.len();
     let trailing = if cur.pos() != body_size {
-        if !engine.is_halo2() {
+        if engine == ClassicEngine::HaloCe {
             return Err(ClassicError::TrailingBytes { consumed: cur.pos(), total: body_size });
         }
         let at = cur.pos();
@@ -1374,7 +1518,7 @@ fn decode_struct_trailing(
             TagFieldType::Block => {
                 // An empty block has no on-disk presence (no H2 header, no
                 // elements).
-                let count = slice::u32_at(raw, *off, endian)? as usize;
+                let count = engine.block_count(raw, *off, endian)?;
                 let content = if count == 0 {
                     TagSubChunkContent::EmptyBlock { block_index: field.definition, flags: 0 }
                 } else {
@@ -1387,6 +1531,12 @@ fn decode_struct_trailing(
                 entries.push(TagSubChunkEntry {
                     field_index: Some(fi as u32),
                     content: TagSubChunkContent::Data(cur.data_payload(len)?),
+                });
+            }
+            TagFieldType::TagReference if engine.inline_references() => {
+                entries.push(TagSubChunkEntry {
+                    field_index: Some(fi as u32),
+                    content: TagSubChunkContent::TagReference(inline_reference(raw, *off)?),
                 });
             }
             TagFieldType::TagReference => {
@@ -1616,17 +1766,31 @@ fn sync_fixed_counts(
                 // non-zero state gates the empty-block decode), so sync it.
                 // So must that of a block with no header: it was made here.
                 if !engine.is_halo2() || is_structurally_dirty(b) || block_header(b).is_none() {
-                    slice::put_u32(raw, *off, b.elements.len() as u32, endian);
+                    engine.put_block_count(raw, *off, b.elements.len(), endian);
                 }
             }
             // Nothing is written for it, so the word must say so. It is zero
             // already in a block read this way.
             (TagFieldType::Block, Some(TagSubChunkContent::EmptyBlock { .. })) => {
-                slice::put_u32(raw, *off, 0, endian);
+                engine.put_block_count(raw, *off, 0, endian);
             }
             (TagFieldType::Data, Some(TagSubChunkContent::Data(blob))) => {
                 // size(i32) + 4 runtime words; rewrite only the size.
                 slice::put_u32(raw, *off, blob.len() as u32, endian);
+            }
+            (TagFieldType::TagReference, Some(TagSubChunkContent::TagReference(p))) if engine.inline_references() => {
+                // Only a changed reference is written, so the runtime index of
+                // the others stays. An edit to null has no payload at all.
+                if inline_reference(raw, *off).is_ok_and(|held| held != *p) {
+                    let (group, name) = p.split_at_checked(4).unwrap_or((&[0xFF; 4], &[]));
+                    let field = &mut raw[*off..*off + 8 + INLINE_NAME];
+                    field[..4].copy_from_slice(group);
+                    field[4..4 + INLINE_NAME].fill(0);
+                    // `check_speartest` refused a longer name before this.
+                    let len = name.len().min(INLINE_NAME - 1);
+                    field[4..4 + len].copy_from_slice(&name[..len]);
+                    field[4 + INLINE_NAME..].fill(0xFF);
+                }
             }
             (TagFieldType::TagReference, Some(TagSubChunkContent::TagReference(p))) => {
                 // 16-byte inline header: group(4) + ptr(4) + length(4) +
@@ -1740,7 +1904,7 @@ fn encode_struct_trailing(
                         // encodes as a canonical null. Emitting its NUL here
                         // would put a byte on disk that the decoder does not
                         // read, desyncing everything after it.
-                        if reference_path_is_written(p) {
+                        if !engine.inline_references() && reference_path_is_written(p) {
                             out.extend_from_slice(&p[4..]);
                         }
                     }

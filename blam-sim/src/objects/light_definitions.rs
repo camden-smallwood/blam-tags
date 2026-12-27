@@ -74,7 +74,7 @@ impl RuntimeTag for LightDefinition {
             Some(GameId::Halo3 | GameId::Halo3Odst) => H3LightDefinition::read(cx).map(Self::Halo3),
             Some(GameId::HaloReach | GameId::CampaignEvolved) => ReachLightDefinition::read(cx).map(Self::Reach),
             Some(GameId::Halo4 | GameId::Halo2Amp) => H4LightDefinition::read(cx).map(Self::Halo4),
-            Some(GameId::Halo5) | None => {
+            Some(GameId::Halo5 | GameId::HaloCeSpeartest) | None => {
                 Err(TagLoadError::NotUsable { file: format!("{}.light", cx.key().name), why: "no game whose lights are known has this layout".into() })
             }
         }

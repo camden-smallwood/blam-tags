@@ -166,7 +166,7 @@ impl PictureEnd {
         let blur = BlurShaders::of(game).map(|shaders| ScreenBlur::load(cx, sink, shaders)).transpose()?.flatten();
         let composite = match game {
             GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach => Composite::load(cx, sink, game)?,
-            GameId::HaloCe | GameId::Halo2 | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => None,
+            GameId::HaloCe | GameId::Halo2 | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => None,
         };
         let h4 = matches!(game, GameId::Halo4 | GameId::Halo2Amp).then(|| LaterPicture::load(cx, sink)).transpose()?;
         let zoom = BloomRules::of(game).map(|_| ScreenPass::new("picture scale", 1, 1, ZOOM_TEXT));
@@ -817,7 +817,7 @@ impl BlurShaders {
             GameId::Halo3Odst => Some(&Self::ODST),
             GameId::HaloReach => Some(&Self::REACH),
             GameId::Halo4 | GameId::Halo2Amp => Some(&Self::HALO4),
-            GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::CampaignEvolved | GameId::Halo5 => None,
+            GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => None,
         }
     }
 

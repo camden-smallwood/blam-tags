@@ -99,7 +99,7 @@ fn a_sideways_sprite_0_seen_from_behind_draws_nothing_as_in_the_game() {
         bitmap: TagReference { group: None, path: String::new() },
         sizes: vec![[16.0, 16.0]],
         sequences: vec![vec![frame], vec![frame; 4]],
-        image_widths: vec![16.0],
+        image_widths: vec![16.0], by_height: false,
     };
     let count = sheet.count(1);
     let at = sideways_sprite(count, 0.0, 0, -0.5);

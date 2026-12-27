@@ -17,7 +17,7 @@ fn finish(tag: &mut TagFile, game: GameId, present: impl Fn(TagReferenceAt<'_>) 
         GameId::Halo3 | GameId::Halo3Odst => (1.0 / 60.0, false),
         GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp => (1.0 / 60.0, true),
         GameId::HaloCe => return finish_ce(tag),
-        GameId::CampaignEvolved | GameId::Halo5 => return,
+        GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => return,
     };
     let bakes = crate::game::game_rules::GameRules::of(Some(game)).effects.bakes_event_durations;
     let root = tag.root();

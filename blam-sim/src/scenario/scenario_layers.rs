@@ -333,7 +333,7 @@ impl ScenarioLayers {
         let slots = match self.game {
             GameId::Halo2 => flat_slots(tags, root),
             GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach => split_slots(tags, root, self.game),
-            GameId::HaloCe | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => Vec::new(),
+            GameId::HaloCe | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => Vec::new(),
         };
         let bsps: Vec<Option<TagReference>> = if self.rules.layers == LayerRule::ResourcesAndBspLayers {
             root.elements("structure bsps").into_iter().map(|bsp| reference(bsp, "structure bsp")).collect()

@@ -121,7 +121,7 @@ impl ObjectDistances {
             }
             GameId::HaloReach => Self::Reach(ReachModelLod::read(model, bounds.radius, LodRule::Reach)),
             GameId::Halo4 | GameId::Halo2Amp => Self::Reach(ReachModelLod::read(model, bounds.radius, LodRule::Halo4)),
-            GameId::CampaignEvolved | GameId::Halo5 => Self::None,
+            GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => Self::None,
         }
     }
 

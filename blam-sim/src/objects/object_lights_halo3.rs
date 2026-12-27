@@ -81,7 +81,8 @@ impl H3LightDefinition {
             | GameId::HaloReach
             | GameId::Halo4
             | GameId::CampaignEvolved
-            | GameId::Halo5 => false,
+            | GameId::Halo5
+            | GameId::HaloCeSpeartest => false,
         };
         let frustum = root.option("type") == "frustum";
         let gel = root

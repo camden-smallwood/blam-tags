@@ -550,7 +550,7 @@ fn own_shield(tags: &Tags, game: GameId, definition: &ObjectDefinition) -> Optio
         }
         GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp => impact_of(tags, game, &model_tag(tags, definition)?).map(Source::Own),
         // Halo 2 can have several ([`own_shields`]).
-        GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => None,
+        GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => None,
     }
 }
 
@@ -997,7 +997,7 @@ impl<'a> ShieldBuilder<'a> {
             GameId::HaloReach => &ReachShieldRules,
             GameId::Halo4 | GameId::Halo2Amp => &Halo4ShieldRules,
             GameId::Halo2 => &Halo2ShieldRules,
-            GameId::CampaignEvolved | GameId::Halo5 => return None,
+            GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => return None,
         };
         let effects = matches!(cx.game, GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp);
         Some(Self {
@@ -1400,7 +1400,8 @@ fn vitality(game: GameId, run: &StartedEffect, object: ObjectIndex, states: &Obj
         | GameId::Halo3Odst
         | GameId::HaloReach
         | GameId::CampaignEvolved
-        | GameId::Halo5 => 1.0,
+        | GameId::Halo5
+        | GameId::HaloCeSpeartest => 1.0,
     }
 }
 
@@ -1546,7 +1547,7 @@ fn shield_stage(game: GameId, view: View, visible: VisibleSet, mut parts: Vec<(u
             vec![(TargetRef::Depth, Read::Material)],
         ),
         // The last three have no shield and never come here.
-        GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => {
+        GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => {
             (StageId::Shield, SHIELD, vec![TargetRef::Hdr], vec![(TargetRef::Depth, Read::Material)])
         }
     };

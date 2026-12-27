@@ -276,7 +276,7 @@ fn particle_material(build: &MaterialBuild<'_>, game: GameId, look: &ParticleLoo
     let cheap = look.cheap && match game {
         GameId::Halo3Odst => odst_particle_entry(look.cheap) == "static_default",
         GameId::HaloReach => true,
-        GameId::HaloCe | GameId::Halo2 | GameId::Halo2Amp | GameId::Halo3 | GameId::Halo4 | GameId::Halo5 | GameId::CampaignEvolved => false,
+        GameId::HaloCe | GameId::Halo2 | GameId::Halo2Amp | GameId::Halo3 | GameId::Halo4 | GameId::Halo5 | GameId::HaloCeSpeartest | GameId::CampaignEvolved => false,
     };
     let inputs = SurfaceInputs {
         storage: mesh.map(|mesh| ("mesh_vertices", mesh.vertices.clone())).into_iter().collect(),

@@ -38,7 +38,8 @@ use crate::tag_files::single_tag_file::TagFile;
 use crate::io::Endian;
 use crate::io::slice::{f32_at, i16_at, u16_at, u32_at};
 use crate::math::{RealPoint3d, RealQuaternion};
-use crate::tag_files::tag_groups::{TagField, TagStruct};
+use crate::tag_files::tag_fields::TagFieldType;
+use crate::tag_files::tag_groups::{TagBlock, TagField, TagStruct};
 
 use super::graph::{
     block_of, link, optional_index, overlay_by, read_skeleton, running_sums, screen_bounds, stored_chains, AnimationId,
@@ -85,6 +86,9 @@ pub struct CeAnimation<'a> {
     /// structured tag fields stay big-endian. Auto-detected (see
     /// [`detect_endian`]).
     endian: Endian,
+    /// Whether the blobs hold each rotation's conjugate: a Speartest tag keeps
+    /// them as its model's nodes and the JMA do.
+    conjugated: bool,
     rotation_mask: u64,
     translation_mask: u64,
     scale_mask: u64,
@@ -103,7 +107,25 @@ impl<'a> CeAnimations<'a> {
     /// tag. Returns an empty set when the tag has no `animations` block
     /// (not a CE antr, or genuinely empty).
     pub fn new(tag: &'a TagFile) -> Self {
-        Self::read(tag.root(), tag.endian)
+        let mut animations = Self::read(tag.root(), tag.endian);
+        if tag.speartest_name().is_some() {
+            animations.read_speartest_flags(tag.root());
+        }
+        animations
+    }
+
+    /// What a Speartest `antr` holds otherwise: one `node flag data` array for
+    /// the three components, four words (128 nodes) each, translation first;
+    /// and conjugated rotations. Everything else is Halo CE's uncompressed
+    /// form (`toolbeta.exe` 0x403850).
+    fn read_speartest_flags(&mut self, root: TagStruct<'a>) {
+        let Some(block) = root.field("animations").and_then(|field| field.as_block()) else { return };
+        for (animation, element) in self.animations.iter_mut().zip(block.iter()) {
+            animation.conjugated = true;
+            animation.translation_mask = read_flag_words(&element, "node flag data", 0);
+            animation.rotation_mask = read_flag_words(&element, "node flag data", 4);
+            animation.scale_mask = read_flag_words(&element, "node flag data", 8);
+        }
     }
 
     /// `endian`: the structured-field endianness the classic decoder resolved
@@ -138,6 +160,7 @@ impl<'a> CeAnimations<'a> {
                 compressed,
                 compressed_offset,
                 endian: detect_endian(endian, compressed, frame_data, compressed_offset),
+                conjugated: false,
                 rotation_mask: read_flag_mask(&e, "node rotation flag data"),
                 translation_mask: read_flag_mask(&e, "node trans. flag data"),
                 scale_mask: read_flag_mask(&e, "node scale flag data"),
@@ -212,6 +235,10 @@ impl<'a> CeAnimation<'a> {
         // Static tracks: walk `default data` once, node-major, appending the
         // components whose flag is CLEAR (in rotation→translation→scale
         // order) — matching the engine's read order.
+        let read_quat = |data: &[u8], off: &mut usize, endian| {
+            let rotation = read_quat(data, off, endian);
+            if self.conjugated { rotation.conjugate() } else { rotation }
+        };
         let mut s_rot = Vec::new();
         let mut s_trn = Vec::new();
         let mut s_scl = Vec::new();
@@ -526,6 +553,7 @@ impl ClassicClip {
             loop_frame_index: 0,
             node_count: self.node_count,
             node_list_checksum: 0,
+            conjugated: false,
             frame_size: self.frame_size,
             compressed: self.compressed,
             compressed_offset: self.compressed_offset,
@@ -630,38 +658,7 @@ pub(super) fn read_graph(root: TagStruct<'_>) -> Result<ModelAnimationGraph, Ani
         .field("animations")
         .and_then(|field| field.as_block())
         .ok_or(AnimationError::NotAnAnimationGraph)?;
-    let animations = CeAnimations::read(root, TAG_ENDIAN);
-    let mut shared_static = SharedStatic::default();
-    let mut clips: Vec<GraphClip> = block
-        .iter()
-        .zip(animations.iter())
-        .enumerate()
-        .map(|(index, (element, animation))| {
-            let stored = ClassicClip::read(animation, &element);
-            for (unread, field, part) in [
-                (stored.default_data.is_none(), "default data", SharedStaticPart::ClassicDefaults(index)),
-                (stored.frame_info.is_none(), "frame info", SharedStaticPart::ClassicMovement(index)),
-            ] {
-                if unread && let Some(at) = element.field(field).and_then(|field| field.data_at()) {
-                    shared_static.unread.push((part, at));
-                }
-            }
-            GraphClip {
-                name: animation.name.clone().unwrap_or_default(),
-                kind: animation.kind(),
-                movement: animation.frame_info_kind(),
-                frame_count: animation.frame_count,
-                loop_frame: animation.loop_frame_index,
-                world_relative: animation.world_relative,
-                node_count: u8::try_from(animation.node_count).unwrap_or(0),
-                node_list_checksum: animation.node_list_checksum,
-                has_events: optional_index(&element, "sound").is_some(),
-                data: ClipData::of(element.field("frame data")),
-                stored: StoredClip::classic(stored),
-                ..GraphClip::default()
-            }
-        })
-        .collect();
+    let (mut clips, shared_static) = read_clips(&block, &CeAnimations::read(root, TAG_ENDIAN));
     link_variations(&root, &mut clips);
 
     let mut slots = Slots { clips: &clips, screens: Vec::new() };
@@ -695,12 +692,7 @@ pub(super) fn read_graph(root: TagStruct<'_>) -> Result<ModelAnimationGraph, Ani
     let suspensions = block_of(&root, "VEHICLES", |vehicle| block_of(vehicle, "suspension animations", suspension));
 
     let blend_screens = slots.screens;
-    for (index, screen) in blend_screens.iter().enumerate() {
-        let clip = screen.animation.and_then(AnimationId::local).and_then(|clip| clips.get_mut(clip));
-        if let Some(clip) = clip {
-            clip.blend_screen = clip.blend_screen.or(u16::try_from(index).ok());
-        }
-    }
+    name_blend_screens(&blend_screens, &mut clips);
     Ok(ModelAnimationGraph {
         nodes: read_skeleton(root),
         modes,
@@ -711,6 +703,161 @@ pub(super) fn read_graph(root: TagStruct<'_>) -> Result<ModelAnimationGraph, Ani
         shared_static,
         ..ModelAnimationGraph::default()
     })
+}
+
+/// The clips of `block`, in its order, and what a skim passed over of them.
+fn read_clips(block: &TagBlock<'_>, animations: &CeAnimations<'_>) -> (Vec<GraphClip>, SharedStatic) {
+    let mut shared_static = SharedStatic::default();
+    let clips = block
+        .iter()
+        .zip(animations.iter())
+        .enumerate()
+        .map(|(index, (element, animation))| {
+            let stored = ClassicClip::read(animation, &element);
+            for (unread, field, part) in [
+                (stored.default_data.is_none(), "default data", SharedStaticPart::ClassicDefaults(index)),
+                (stored.frame_info.is_none(), "frame info", SharedStaticPart::ClassicMovement(index)),
+            ] {
+                if unread && let Some(at) = element.field(field).and_then(|field| field.data_at()) {
+                    shared_static.unread.push((part, at));
+                }
+            }
+            GraphClip {
+                name: animation.name.clone().unwrap_or_default(),
+                kind: animation.kind(),
+                movement: animation.frame_info_kind(),
+                frame_count: animation.frame_count,
+                loop_frame: animation.loop_frame_index,
+                world_relative: animation.world_relative,
+                node_count: u8::try_from(animation.node_count).unwrap_or(0),
+                node_list_checksum: animation.node_list_checksum,
+                has_events: optional_index(&element, "sound").is_some(),
+                data: ClipData::of(element.field("frame data")),
+                stored: StoredClip::classic(stored),
+                ..GraphClip::default()
+            }
+        })
+        .collect();
+    (clips, shared_static)
+}
+
+/// The aiming screens of a weapon of the 1999 tools' `unit animations`: the
+/// first of its animations.
+const SPEARTEST_AIMS: usize = 3;
+
+/// The graph of the 1999 ("Speartest") tools in the form of [`read_graph`].
+/// Each of its lists is a run of fields where Halo CE's is a block, and an
+/// action has its field's name:
+///
+/// - a seat of `unit animations` is a mode with its `weapons`, and what the
+///   seat plays itself is under `any`. The aiming screens of a weapon are its
+///   overlays `stand`, `move` and `crouch`;
+/// - `item animations` and `vehicle animations` are the mode `any`.
+pub(super) fn read_speartest_graph(root: TagStruct<'_>) -> Result<ModelAnimationGraph, AnimationError> {
+    let block = root
+        .field("animations")
+        .and_then(|field| field.as_block())
+        .ok_or(AnimationError::NotAnAnimationGraph)?;
+    let mut animations = CeAnimations::read(root, TAG_ENDIAN);
+    animations.read_speartest_flags(root);
+    let (mut clips, shared_static) = read_clips(&block, &animations);
+    link_variations(&root, &mut clips);
+
+    let any_class = |set: GraphSet| GraphWeaponClass {
+        label: ANY.to_owned(),
+        weapon_types: vec![type_of_one_set(ANY.to_owned(), set)],
+        ..GraphWeaponClass::default()
+    };
+    let seats = block_of(&root, "unit animations", |seat| {
+        let label = text(seat, "seat label");
+        let weapons = block_of(seat, "weapons", |weapon| {
+            let name = text(weapon, "name");
+            let slots = speartest_slots(weapon, &clips);
+            let aims = slots.iter().filter(|slot| slot.0 < SPEARTEST_AIMS).map(|(_, field, animation)| {
+                let bounds = screen_bounds(format!("{label}:{name}:any:{field}"), weapon);
+                GraphBlendScreen { animation: Some(*animation), ..bounds }
+            });
+            let aims: Vec<_> = aims.collect();
+            let mut weapon_types = block_of(weapon, "weapon types", |kind| {
+                type_of_one_set(text(kind, "label"), speartest_set(&clips, speartest_slots(kind, &clips)))
+            });
+            weapon_types.push(type_of_one_set(ANY.to_owned(), speartest_set(&clips, slots)));
+            let class = GraphWeaponClass {
+                label: name,
+                weapon_types,
+                hand_marker: text(weapon, "hand grip marker name"),
+                grip_marker: text(weapon, "off hand grip marker name"),
+                ..GraphWeaponClass::default()
+            };
+            (class, aims)
+        });
+        let (mut weapon_classes, aims): (Vec<_>, Vec<_>) = weapons.into_iter().unzip();
+        weapon_classes.push(any_class(speartest_set(&clips, speartest_slots(seat, &clips))));
+        (GraphMode { label, weapon_classes, ..GraphMode::default() }, aims)
+    });
+    let (mut modes, aims): (Vec<_>, Vec<_>) = seats.into_iter().unzip();
+    let mut blend_screens: Vec<GraphBlendScreen> = aims.into_iter().flatten().flatten().collect();
+    let own = ["item animations", "vehicle animations"].into_iter()
+        .flat_map(|list| block_of(&root, list, |holder| speartest_slots(holder, &clips)))
+        .flatten()
+        .collect();
+    modes.extend(mode_of_one_set(ANY, speartest_set(&clips, own)));
+    for vehicle in root.field("vehicle animations").and_then(|field| field.as_block()).iter().flat_map(|vehicles| vehicles.iter()) {
+        let steering = AnimationId { graph: -1, index: vehicle.read_block_index("steering") };
+        if steering.local().is_some_and(|clip| clip < clips.len()) {
+            blend_screens.push(GraphBlendScreen { animation: Some(steering), ..screen_bounds("any:any:any:steering".to_owned(), &vehicle) });
+        }
+    }
+    let suspensions = block_of(&root, "vehicle animations", |vehicle| block_of(vehicle, "suspension animations", suspension));
+    name_blend_screens(&blend_screens, &mut clips);
+    Ok(ModelAnimationGraph {
+        modes,
+        clips,
+        blend_screens,
+        suspensions: suspensions.into_iter().flatten().collect(),
+        shared_static,
+        ..ModelAnimationGraph::default()
+    })
+}
+
+/// The animations that `holder` names in fields of its own: the place of each
+/// among them, its field's name and the clip. Those without a clip are left out.
+/// By place, as a weapon has two called `crouch`.
+fn speartest_slots(holder: &TagStruct<'_>, clips: &[GraphClip]) -> Vec<(usize, String, AnimationId)> {
+    holder
+        .fields()
+        .filter(|field| field.field_type() == TagFieldType::ShortBlockIndex)
+        .enumerate()
+        .filter_map(|(place, field)| {
+            let index = field.value().as_ref().and_then(super::int_value).and_then(|index| i16::try_from(index).ok())?;
+            let animation = AnimationId { graph: -1, index };
+            clips.get(animation.local()?)?;
+            Some((place, field.name().to_owned(), animation))
+        })
+        .collect()
+}
+
+fn speartest_set(clips: &[GraphClip], slots: Vec<(usize, String, AnimationId)>) -> GraphSet {
+    let mut set = GraphSet { label: ANY.to_owned(), ..GraphSet::default() };
+    for (_, label, animation) in slots {
+        let Some(clip) = animation.local().and_then(|clip| clips.get(clip)) else { continue };
+        let slot = GraphAction { label, animation, ..GraphAction::default() };
+        match clip.kind {
+            AnimationType::Overlay => set.overlays.push(slot),
+            AnimationType::Base | AnimationType::Replacement => set.actions.push(slot),
+        }
+    }
+    set
+}
+
+/// Tells each clip which of `screens` it is, the first where it is several.
+fn name_blend_screens(screens: &[GraphBlendScreen], clips: &mut [GraphClip]) {
+    for (index, screen) in screens.iter().enumerate() {
+        let clip = screen.animation.and_then(AnimationId::local).and_then(|clip| clips.get_mut(clip));
+        if let Some(clip) = clip {
+            clip.blend_screen = clip.blend_screen.or(u16::try_from(index).ok());
+        }
+    }
 }
 
 /// Join the chains of `next animation` as
@@ -1008,6 +1155,11 @@ fn decode_keyframe_track<T: Copy>(
 /// Read a CE flag array's two `long_integer`s (low dword = nodes 0–31,
 /// high dword = nodes 32–63) into a 64-bit mask.
 fn read_flag_mask(elem: &TagStruct<'_>, name: &str) -> u64 {
+    read_flag_words(elem, name, 0)
+}
+
+/// The two words of the array `name` from its element `at` on, as one mask.
+fn read_flag_words(elem: &TagStruct<'_>, name: &str, at: usize) -> u64 {
     let Some(words) = elem.field(name).and_then(|f| f.as_array()) else { return 0 };
     let word = |i: usize| -> u64 {
         words.element(i)
@@ -1015,7 +1167,7 @@ fn read_flag_mask(elem: &TagStruct<'_>, name: &str) -> u64 {
             .as_ref().and_then(super::int_value)
             .map_or(0, |v| v as u32 as u64)
     };
-    word(0) | (word(1) << 32)
+    word(at) | (word(at + 1) << 32)
 }
 
 #[inline]
@@ -1147,6 +1299,7 @@ mod tests {
             compressed: false,
             compressed_offset: 0,
             endian: Endian::Le,
+            conjugated: false,
             rotation_mask: 1,
             translation_mask: 0,
             scale_mask: 0,

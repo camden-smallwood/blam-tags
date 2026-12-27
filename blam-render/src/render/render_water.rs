@@ -76,7 +76,7 @@ impl WaterGame {
             GameId::HaloReach => Some(Self::Reach),
             GameId::Halo4 => Some(Self::Halo4),
             GameId::Halo2Amp => Some(Self::H2a),
-            GameId::HaloCe | GameId::Halo2 | GameId::Halo5 | GameId::CampaignEvolved => None,
+            GameId::HaloCe | GameId::Halo2 | GameId::Halo5 | GameId::HaloCeSpeartest | GameId::CampaignEvolved => None,
         }
     }
 

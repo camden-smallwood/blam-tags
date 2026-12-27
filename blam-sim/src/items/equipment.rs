@@ -54,7 +54,7 @@ impl EquipmentDefinition {
             GameId::HaloCe | GameId::Halo2 => return None,
             GameId::Halo3 | GameId::Halo3Odst => (false, false),
             GameId::HaloReach => (true, true),
-            GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => (false, true),
+            GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => (false, true),
         };
         let abilities = if named_abilities && !reach { object.elements("abilities") } else { vec![*object] };
         let timeout = abilities.iter().find_map(|ability| {

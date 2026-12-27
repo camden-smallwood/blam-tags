@@ -137,7 +137,7 @@ impl DeathSections {
         match game {
             GameId::Halo2 => Self::Body,
             GameId::Halo3 | GameId::Halo3Odst => Self::ShieldThenBody,
-            GameId::HaloCe | GameId::Halo2Amp | GameId::HaloReach | GameId::Halo4 | GameId::CampaignEvolved | GameId::Halo5 => Self::None,
+            GameId::HaloCe | GameId::Halo2Amp | GameId::HaloReach | GameId::Halo4 | GameId::CampaignEvolved | GameId::Halo5 | GameId::HaloCeSpeartest => Self::None,
         }
     }
 }

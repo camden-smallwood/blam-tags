@@ -794,7 +794,7 @@ pub enum WeightRule {
 impl WeightRule {
     pub fn of(game: GameId) -> Self {
         match game {
-            GameId::HaloCe => Self::AsStored,
+            GameId::HaloCe | GameId::HaloCeSpeartest => Self::AsStored,
             GameId::Halo2 => Self::FirstIsRest,
             GameId::Halo3
             | GameId::Halo3Odst

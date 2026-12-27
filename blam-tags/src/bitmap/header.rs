@@ -20,12 +20,13 @@ use crate::tag_files::tag_skim::TagDataAt;
 use crate::typed_enums::{Enum, EnumRead, Flags};
 
 use super::layout::StoredShape;
-use super::xbox360::XenonTiling;
+use super::xbox360::{EndianSwap, XenonTiling};
 use super::{
     BitmapCurve, BitmapCurveOverride, BitmapDataFlags, BitmapDicerFlags, BitmapDownsampleFilter,
     BitmapDownsampleFlags, BitmapError, BitmapForceFormat, BitmapFormat, BitmapGroupFlags,
     BitmapMoreFlags, BitmapPacker, BitmapSequence, BitmapSlicer, BitmapSwizzle, BitmapType,
-    BitmapUsage, BitmapUsageFlags, P8Palette, X360Textures, data_len, image_block,
+    BitmapUsage, BitmapUsageFlags, P8Palette, X360Textures, data_len, endian_swap_for,
+    format_name_of, image_block, picture_holder, speartest_format,
     read_sequence_block, sampled_format, x360_secondary_len, x360_surface,
 };
 
@@ -141,7 +142,8 @@ impl Default for BitmapImageDef {
 /// Where one image's pixels are, and what makes texels of them.
 #[derive(Clone, Debug)]
 pub struct StoredPixels {
-    /// [`PixelEncoding::Plain`]: the image alone, from its first byte.
+    /// [`PixelEncoding::Plain`], [`PixelEncoding::BigEndian`]: the image
+    /// alone, from its first byte.
     /// [`PixelEncoding::Tiled`]: the main buffer of its texture resource.
     /// [`PixelEncoding::Plate`]: the compressed color plate.
     pub at: TagDataAt,
@@ -154,6 +156,10 @@ pub enum PixelEncoding {
     /// The levels as a PC tag stores them, side by side
     /// ([`super::SubresourceOrder`]).
     Plain,
+    /// As [`Self::Plain`], but each texel's bytes in the largest level are the
+    /// other way round: the 1999 Halo CE tools', which turned that level alone
+    /// and left the smaller ones as the PC had them.
+    BigEndian(EndianSwap),
     /// Xbox 360: a level is found in its buffer and untiled.
     Tiled(XenonTiling),
     /// Halo 2's images rebuilt from the color plate, `sheet` (width, height).
@@ -184,7 +190,8 @@ pub enum BitmapFault {
 /// for ([`BitmapHeader::level_covering`]).
 #[derive(Clone, Debug)]
 pub struct StoredLevel {
-    /// [`PixelEncoding::Plain`]: from the first byte of the level's first face,
+    /// [`PixelEncoding::Plain`] and [`PixelEncoding::BigEndian`]: from the
+    /// first byte of the level's first face,
     /// layer or slice to the last byte of its last. They are side by side, but
     /// for an array with mips: that stores each layer's whole chain together,
     /// so the layers of a level start `(at.len() - one) / (layers - 1)` bytes
@@ -251,7 +258,8 @@ impl BitmapHeader {
     /// [`BitmapImageDef::pixels`] and leaves the others alone.
     pub fn read(root: &TagStruct<'_>, pixel_id: PixelId) -> Result<Self, BitmapError> {
         let (images, x360) = image_block(root).ok_or(BitmapError::NotABitmapTag)?;
-        let sequences = |name: &str| read_sequence_block(root.field(name).and_then(|f| f.as_block()).as_ref());
+        let (holder, _) = picture_holder(root);
+        let sequences = |name: &str| read_sequence_block(&holder, name);
         let has_side = |name: &str| root.read_int_any(name).unwrap_or(0) > 0;
         Ok(Self {
             usage: root.enum_value("Usage").and_then(EnumRead::known),
@@ -323,7 +331,7 @@ impl BitmapHeader {
         let format = image.format?;
         let place = StoredShape::of(image).level(format, level);
         let at = match &pixels.encoding {
-            PixelEncoding::Plain => {
+            PixelEncoding::Plain | PixelEncoding::BigEndian(_) => {
                 let range = if first { place.first } else { place.all };
                 if range.end > pixels.at.len() as u64 {
                     return None;
@@ -338,7 +346,10 @@ impl BitmapHeader {
         };
         Some(StoredLevel {
             at,
-            encoding: pixels.encoding.clone(),
+            encoding: match &pixels.encoding {
+                PixelEncoding::BigEndian(_) if level > 0 => PixelEncoding::Plain,
+                encoding => encoding.clone(),
+            },
             format,
             curve: image.curve.get(),
             level,
@@ -364,7 +375,9 @@ impl BitmapHeader {
 /// The elements of `images`, the block that describes the tag's images; `x360`
 /// says that it is the Xbox 360 one.
 fn read_images<'a>(root: &TagStruct<'a>, images: &TagBlock<'a>, x360: bool) -> Vec<BitmapImageDef> {
-    let blob = root.field_path("processed pixel data").and_then(|f| f.data_at());
+    let (holder, pixels) = picture_holder(root);
+    let blob = holder.field(pixels).and_then(|f| f.data_at());
+    let big_endian = speartest_format(root).is_some();
     let textures = X360Textures::of(root);
     images
         .iter()
@@ -374,7 +387,7 @@ fn read_images<'a>(root: &TagStruct<'a>, images: &TagBlock<'a>, x360: bool) -> V
             image.pixels = if x360 {
                 tiled_pixels(index, e, images, &textures)
             } else {
-                plain_pixels(&image, blob.as_ref())
+                plain_pixels(&image, blob.as_ref(), big_endian)
             };
             image
         })
@@ -389,8 +402,7 @@ fn read_image(e: &TagStruct<'_>, x360: bool) -> BitmapImageDef {
         depth: e.read_int_any("depth").unwrap_or(1).max(0) as u8,
         more_flags: e.flags_named("more flags").unwrap_or_default(),
         bitmap_type: e.enum_or_default("type"),
-        format: e
-            .read_enum_name("format")
+        format: format_name_of(e)
             .and_then(|name| BitmapFormat::from_schema_name(&name))
             .map(|format| sampled_format(format, x360)),
         flags: e.flags_named("flags").unwrap_or_default(),
@@ -413,7 +425,7 @@ fn read_image(e: &TagStruct<'_>, x360: bool) -> BitmapImageDef {
 /// A PC image's part of `processed pixel data`. How long it is follows from
 /// the image's shape and not from `pixels size`, which is stale in some MCC
 /// tags (twice as large, from a layout with split resources).
-fn plain_pixels(image: &BitmapImageDef, blob: Option<&TagDataAt>) -> Result<StoredPixels, BitmapFault> {
+fn plain_pixels(image: &BitmapImageDef, blob: Option<&TagDataAt>, big_endian: bool) -> Result<StoredPixels, BitmapFault> {
     let blob = blob.filter(|_| image.width > 0 && image.height > 0).ok_or(BitmapFault::NoPixels)?;
     let format = image.format.ok_or(BitmapFault::UnknownFormat)?;
     let shape = StoredShape::of(image);
@@ -428,7 +440,8 @@ fn plain_pixels(image: &BitmapImageDef, blob: Option<&TagDataAt>) -> Result<Stor
     if there < needed {
         return Err(BitmapFault::TooShort);
     }
-    Ok(StoredPixels { at: blob.part(offset..offset + whole.min(there)), encoding: PixelEncoding::Plain })
+    let encoding = if big_endian { PixelEncoding::BigEndian(endian_swap_for(format)) } else { PixelEncoding::Plain };
+    Ok(StoredPixels { at: blob.part(offset..offset + whole.min(there)), encoding })
 }
 
 /// An Xbox 360 image's buffers in its texture resource. The resource holds the

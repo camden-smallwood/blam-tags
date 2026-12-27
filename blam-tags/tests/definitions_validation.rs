@@ -49,6 +49,7 @@ const GAMES: &[(&str, Option<Generation>)] = &[
     ("halo5_guardians", None),
     ("haloce_evolved", Some(CAMPAIGN_EVOLVED_GENERATION)),
     ("haloce_mcc", Some((0, 0, 0))),
+    ("haloce_speartest", Some((0, 0, 0))),
     ("haloreach_mcc", Some((1, 2, u32::MAX))),
 ];
 
@@ -292,7 +293,9 @@ fn the_cross_game_group_table_is_wrong_for_these_groups_only() {
         ("haloce_mcc", "smet", "shader_transparent_meter", Some("structure_meta")),
     ];
     let mut found = BTreeSet::new();
-    for (game, _) in GAMES {
+    // Speartest's groups go by the names of their folders (`models`,
+    // `units.bipeds`), which no other game's do: the table has none of them.
+    for (game, _) in GAMES.iter().filter(|(game, _)| *game != "haloce_speartest") {
         for (tag, name) in tag_index(game) {
             let group = blam_tags::parse_group_tag(&tag).unwrap();
             let table = blam_tags::paths::group_tag_to_extension(group);

@@ -761,7 +761,7 @@ impl ClassicTrail {
             let pair = |at: usize| -> ([[f32; 5]; 2], [f32; 4]) {
                 let point = &line[at];
                 let (width, [alpha, red, green, blue]) = point_look(point, &definition.states);
-                let (across, normal) = ribbon_axes(shape, line, at, eye);
+                let (across, normal) = ribbon_axes(shape, line[at.saturating_sub(1)].place, line[at.max(1)].place, eye);
                 let fade = contrail_fade(definition.fade_mode, definition.edge_fades_slowly, normal, minus(eye, point.place));
                 // The head's pair and the tail's go clear unless flagged
                 // unfaded.
@@ -797,20 +797,20 @@ impl ClassicTrail {
     }
 }
 
-/// Which way the ribbon lies across point `at` of `line` (newest first), and
-/// the normal [`contrail_fade`] takes. It runs from the newer point to the
-/// older; the head takes its older neighbor.
-fn ribbon_axes(shape: ContrailShape, line: &VecDeque<Point>, at: usize, eye: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+/// Which way the ribbon lies across a point of a line, and the normal
+/// [`contrail_fade`] takes. It runs from the `newer` of two places to the
+/// `older`: from the point before to the point itself, and from the head to its
+/// older neighbor.
+pub(crate) fn ribbon_axes(shape: ContrailShape, newer: [f32; 3], older: [f32; 3], eye: [f32; 3]) -> ([f32; 3], [f32; 3]) {
     const UP: [f32; 3] = [0.0, 0.0, 1.0];
-    let (newer, older) = if at == 0 { (&line[0], &line[1]) } else { (&line[at - 1], &line[at]) };
-    let along = minus(older.place, newer.place);
+    let along = minus(older, newer);
     let unit = |vector: [f32; 3]| checked_unit(vector).unwrap_or(UP);
     let flat = || unit([-along[1], along[0], 0.0]);
     match shape {
         ContrailShape::Vertical => (UP, flat()),
         ContrailShape::Horizontal | ContrailShape::MediaMapped => (flat(), UP),
         ContrailShape::ViewerFacing => {
-            let across = unit(cross(minus(eye, newer.place), along));
+            let across = unit(cross(minus(eye, newer), along));
             (across, unit(cross(across, along)))
         }
         // Not drawn: `quads` leaves them out before it asks.
@@ -1046,11 +1046,11 @@ mod tests {
         // Newest first: along runs from the head at the origin to +x.
         let line = VecDeque::from([Point::new([0.0; 3], [0.0; 3], 1.0), Point::new([1.0, 0.0, 0.0], [0.0; 3], 1.0)]);
         let eye = EYE;
-        assert_eq!(ribbon_axes(ContrailShape::Horizontal, &line, 0, eye), ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]));
-        assert_eq!(ribbon_axes(ContrailShape::MediaMapped, &line, 0, eye), ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]));
-        assert_eq!(ribbon_axes(ContrailShape::Vertical, &line, 1, eye), ([0.0, 0.0, 1.0], [0.0, 1.0, 0.0]));
+        assert_eq!(ribbon_axes(ContrailShape::Horizontal, line[0].place, line[1].place, eye), ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]));
+        assert_eq!(ribbon_axes(ContrailShape::MediaMapped, line[0].place, line[1].place, eye), ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]));
+        assert_eq!(ribbon_axes(ContrailShape::Vertical, line[0].place, line[1].place, eye), ([0.0, 0.0, 1.0], [0.0, 1.0, 0.0]));
         // to the eye (0, -10, 0) crossed with (1, 0, 0) is (0, 0, 10).
-        assert_eq!(ribbon_axes(ContrailShape::ViewerFacing, &line, 0, eye).0, [0.0, 0.0, 1.0]);
+        assert_eq!(ribbon_axes(ContrailShape::ViewerFacing, line[0].place, line[1].place, eye).0, [0.0, 0.0, 1.0]);
 
         let mut definition = halo2(1.0, vec![state(100.0, 0.0), state(0.0, 0.0)]);
         definition.shape = Some(ContrailShape::Horizontal);
