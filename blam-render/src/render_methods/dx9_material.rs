@@ -1412,6 +1412,24 @@ struct Moment<'a> {
     camouflage: f32,
 }
 
+/// Has the key light of a lone object come from `toward`, none for 0. A page
+/// points at its light; both games store the way the light travels.
+fn light_from(toward: [f32; 3], halo1: &mut RenderLighting, halo2: Option<&mut Halo2RenderLighting>) {
+    let travels = toward.map(|axis| -axis);
+    let off = toward == [0.0; 3];
+    let key = &mut halo1.distant[0];
+    key.direction = travels;
+    if off {
+        key.color = [0.0; 3];
+    }
+    if let Some(light) = halo2 {
+        light.primary_direction = travels;
+        if off {
+            light.primary_color = [0.0; 3];
+        }
+    }
+}
+
 impl<'a> Moment<'a> {
     fn new(material: &Dx9Material, draw: &'a DrawContext<'a>, reads_object: bool) -> Self {
         let sky = material.place == Dx9Place::Sky && matches!(material.shader, SurfaceShader::Halo2(_));
@@ -1442,19 +1460,8 @@ impl<'a> Moment<'a> {
             // still reads the usual object lighting externs.
             h2_light = Some(render_objects_halo2::preview_light());
         }
-        if let Some(direction) = draw.frame.studio_light {
-            ce_light.distant[0].direction = direction;
-            if direction == [0.0; 3] {
-                ce_light.distant[0].color = [0.0; 3];
-            }
-            if let Some(light) = &mut h2_light {
-                // The view points toward the light; the H2 shader receives
-                // the incident vector and negates it for its dot product.
-                light.primary_direction = direction.map(|value| -value);
-                if direction == [0.0; 3] {
-                    light.primary_color = [0.0; 3];
-                }
-            }
+        if let Some(toward) = draw.frame.studio_light {
+            light_from(toward, &mut ce_light, h2_light.as_mut());
         }
         let fog = draw.frame.game.halo1().and_then(|view| match material.place {
             Dx9Place::Sky | Dx9Place::Hud => None,

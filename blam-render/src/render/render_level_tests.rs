@@ -21,7 +21,7 @@ use crate::render::render_instance::DrawableTags;
 use crate::render::render_layer_filter::Layer;
 use crate::render::render_picking::Picked;
 use crate::render::render_stages::StageKind;
-use crate::render::render_studio::Backdrop;
+use crate::render::render_studio::{Backdrop, StudioLight};
 use crate::render::views::render_view_frame::{ViewFrame, ViewInput};
 
 #[path = "render_level_guardian_edit_tests.rs"]
@@ -214,6 +214,40 @@ fn basic_object_goldens() {
     }
 }
 
+/// Light Follows Camera lights the side the camera sees, from wherever it
+/// looks: it comes from over the viewer's shoulder, not from behind the object.
+/// `BABOON_TEST_SHOT_DIR`: a folder for the pictures.
+#[test]
+fn a_light_that_follows_the_camera_lights_what_it_sees() {
+    for (game, path) in [
+        (GameId::HaloCe, r"vehicles\banshee\banshee"),
+        (GameId::HaloCe, r"vehicles\warthog\warthog"),
+        (GameId::Halo2, r"objects\vehicles\warthog\warthog"),
+    ] {
+        let Some(mut shot) = WorldShot::object(game, (b"vehi", path)) else { continue };
+        let mut around = shot.opening_camera();
+        let rules = GameRules::of(Some(game)).camera;
+        let pivot = shot.preview.world.assets.bounds.center();
+        for quarter in 0..4 {
+            let mut input = shot.input(around.view(rules, [640, 400]));
+            let mut brightness = |shot: &mut WorldShot, light: StudioLight, name: &str| {
+                Arc::make_mut(input.studio.as_mut().expect("an object's page")).light = light;
+                let picture = draw(shot, &input, path);
+                save_shot(shot, &picture, &format!("{}-{quarter}-{name}", path.rsplit('\\').next().unwrap_or(path)));
+                let object = picture.depth.iter().zip(picture.ldr.as_chunks::<4>().0).filter(|&(&depth, _)| depth > 0.0);
+                let (sum, count) = object.fold((0.0, 0.0), |(sum, count), (_, &[r, g, b, _])| (sum + f64::from(r) + f64::from(g) + f64::from(b), count + 1.0));
+                sum / f64::max(count, 1.0) / 3.0
+            };
+            let off = brightness(&mut shot, StudioLight::Off, "off");
+            let camera = brightness(&mut shot, StudioLight::Camera, "camera");
+            let default = brightness(&mut shot, StudioLight::Default, "default");
+            eprintln!("{game} {path} from side {quarter}: off {off:.1}, camera {camera:.1}, default {default:.1}");
+            assert!(camera > off * 1.5, "{game} {path} from side {quarter}: {camera} with the light, {off} without");
+            around.orbit(pivot, std::f32::consts::FRAC_PI_2, 0.0, 1.5);
+        }
+    }
+}
+
 /// The opening view of an object's page over `backdrop`, `camo` with its
 /// camouflage switched on. `BABOON_TEST_SHOT_DIR`: a folder for the pictures.
 fn over_backdrop(shot: &mut WorldShot, backdrop: Backdrop, camo: bool, name: &str) -> Picture {
@@ -222,6 +256,11 @@ fn over_backdrop(shot: &mut WorldShot, backdrop: Backdrop, camo: bool, name: &st
     page.backdrop = backdrop;
     page.switches.camo = camo;
     let picture = draw(shot, &input, name);
+    save_shot(shot, &picture, name);
+    picture
+}
+
+fn save_shot(shot: &WorldShot, picture: &Picture, name: &str) {
     if let Some(folder) = std::env::var_os("BABOON_TEST_SHOT_DIR") {
         let game = shot.preview.world.assets.game.expect("a kit's world");
         let file = std::path::Path::new(&folder).join(format!("{}-{name}.png", game.as_str()));
@@ -230,7 +269,6 @@ fn over_backdrop(shot: &mut WorldShot, backdrop: Backdrop, camo: bool, name: &st
         let opaque: Vec<u8> = rows.flat_map(|row| row.as_chunks::<4>().0.iter().flat_map(|&[r, g, b, _]| [r, g, b, 255])).collect();
         image::save_buffer(&file, &opaque, width, height, image::ExtendedColorType::Rgba8).expect("the picture is written");
     }
-    picture
 }
 
 /// A camouflaged object bends the backdrop and lets it through, instead of
