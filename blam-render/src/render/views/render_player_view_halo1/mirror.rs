@@ -407,6 +407,7 @@ pub(super) fn reflected_input(input: &ViewInput, view: View) -> ViewInput {
         overlay: Arc::default(),
         labels: None,
         hidden: Arc::clone(&input.hidden),
+        left_out: Arc::clone(&input.left_out),
         only: input.only.clone(),
         studio: input.studio.clone(),
     }

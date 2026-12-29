@@ -17,6 +17,7 @@ use blam_sim::render::render_view::{Mat4, View, mat_row};
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
 use blam_tags::math::real_math::{BoundingSphere, Plane, cross, distance, dot, length, minus, nonzero_unit, perpendicular, plane_distance, plus_scaled};
 
+use crate::render::views::render_view_frame::Out;
 use crate::rasterizer::rasterizer_states::{BlendKey, CompareKey, CullKey, PassState};
 use crate::render::render_frame_ids::StageId;
 use crate::render::render_game_frame::ViewContext;
@@ -538,18 +539,22 @@ pub(crate) fn object_shows(cx: &ViewContext<'_>, object: ObjectIndex) -> bool {
     if object.at() >= states.len() || !states.row(object).shown {
         return false;
     }
-    if cx.input.only.is_some() || cx.input.hidden.is_empty() {
+    let out = Out::of(cx.input);
+    if cx.input.only.is_some() || out.is_empty() {
         return true;
     }
     // What a variant or a unit brought along goes with it: the type that counts
     // is the placement's.
     let objects = states.objects();
-    let brought_by = |row: &&LevelObject| match row.origin {
-        ObjectOrigin::VariantChild { .. } | ObjectOrigin::Held { .. } => objects.get(row.parent?),
+    let brought_by = |&(_, row): &(ObjectIndex, &LevelObject)| match row.origin {
+        ObjectOrigin::VariantChild { .. } | ObjectOrigin::Held { .. } => {
+            let parent = row.parent?;
+            Some((parent, objects.get(parent)?))
+        }
         ObjectOrigin::Placed { .. } | ObjectOrigin::Made | ObjectOrigin::Opened | ObjectOrigin::Sky { .. } => None,
     };
-    let placement = std::iter::successors(objects.get(object), brought_by).last();
-    placement.is_none_or(|row| !matches!(row.origin, ObjectOrigin::Placed { .. }) || !cx.input.hidden.contains(&row.kind))
+    let placement = std::iter::successors(objects.get(object).map(|row| (object, row)), brought_by).last();
+    placement.is_none_or(|(at, row)| !matches!(row.origin, ObjectOrigin::Placed { .. }) || !out.leaves_out(row.kind, at))
 }
 
 #[cfg(test)]

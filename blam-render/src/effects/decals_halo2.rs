@@ -31,6 +31,7 @@
 //! - **Stages**: layer 0 in `h2 decals 0` (before self-illumination), 1 in
 //!   `h2 decals 1`, 2–6 in `h2 decals 2-6` (`render_scene` steps 6, 10, 12).
 
+use crate::render::views::render_view_frame::Out;
 use crate::rasterizer::rasterizer_vertex_definitions::position_texcoord_layout;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -438,7 +439,7 @@ fn drawn(draw: &DrawContext<'_>, clusters: &[ClusterReference], owner: Option<Ob
     let frame = draw.frame;
     let objects = draw.world.objects.objects();
     live_shown(clusters, owner, |cluster| frame.visible.clusters.contains(cluster), |owner| {
-        carrier_shown_by(&frame.hidden, frame.only.is_some(), objects, owner)
+        carrier_shown_by(Out::of_frame(frame), frame.only.is_some(), objects, owner)
     })
 }
 

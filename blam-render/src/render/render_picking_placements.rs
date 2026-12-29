@@ -229,6 +229,12 @@ impl PlacementIndex {
         self.by_subject.get(subject).map(|slot| slot.0)
     }
 
+    /// The object it was created as; `None` for a subject that is not a
+    /// created placement.
+    pub fn object_of(&self, subject: &SubjectRef) -> Option<ObjectIndex> {
+        self.created(subject)?.object
+    }
+
     /// The instances that belong to it (shadow casters included), ascending.
     pub fn instances_of(&self, subject: &SubjectRef) -> &[u32] {
         self.created(subject).map_or(&[], |row| &row.instances[..])

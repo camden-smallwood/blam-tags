@@ -158,6 +158,7 @@ impl VisibleSet {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct OccluderFilter {
     pub hidden: Arc<[ObjectType]>,
+    pub left_out: Arc<[ObjectIndex]>,
     pub only: Option<Arc<[u32]>>,
     pub layers_off: u32,
     pub all_clusters: bool,
@@ -167,6 +168,7 @@ impl From<&ViewInput> for OccluderFilter {
     fn from(input: &ViewInput) -> Self {
         Self {
             hidden: input.hidden.clone(),
+            left_out: Arc::clone(&input.left_out),
             only: input.only.clone(),
             layers_off: input.layers.off,
             all_clusters: input.all_clusters,
@@ -1398,6 +1400,7 @@ mod tests {
             overlay: Arc::default(),
             labels: None,
             hidden: Arc::default(),
+            left_out: Arc::default(),
             only: None,
             studio: None,
         }

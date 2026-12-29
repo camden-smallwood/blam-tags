@@ -634,6 +634,7 @@ impl RenderWorld {
             camouflaged: input.camouflaged(),
             only: input.only.clone(),
             hidden: Arc::clone(&input.hidden),
+            left_out: Arc::clone(&input.left_out),
             stages,
         }
     }
@@ -668,6 +669,7 @@ impl RenderWorld {
             camouflaged: false,
             only: input.only.clone(),
             hidden: Arc::clone(&input.hidden),
+            left_out: Arc::clone(&input.left_out),
             stages: FrameDesc::default(),
         }
     }
@@ -717,6 +719,7 @@ impl RenderWorld {
             overlay: Arc::clone(&input.overlay),
             labels: None,
             hidden: Arc::default(),
+            left_out: Arc::default(),
             only: None,
             studio: input.studio.clone(),
         };
@@ -769,6 +772,7 @@ impl RenderWorld {
                 camouflaged: input.camouflaged(),
                 only: None,
                 hidden: Arc::default(),
+                left_out: Arc::default(),
                 stages,
             },
             images,
@@ -1363,6 +1367,7 @@ mod tests {
             overlay: Arc::default(),
             labels: None,
             hidden: Arc::default(),
+            left_out: Arc::default(),
             only: None,
             studio: None,
         }
