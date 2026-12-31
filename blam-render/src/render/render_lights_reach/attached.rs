@@ -348,14 +348,17 @@ mod tests {
                 row(ObjectType::Biped, placed, None),
                 row(ObjectType::Weapon, ObjectOrigin::Held { hand: 0 }, Some(ObjectIndex(0))),
                 row(ObjectType::Weapon, placed, None),
+                // A placement that hangs on another (Halo 3 on) goes by itself.
+                row(ObjectType::Scenery, placed, Some(ObjectIndex(0))),
             ],
             ..LevelObjects::default()
         };
-        let hidden = |kind| [0, 1, 2].map(|object| hidden_with(Out { hidden: &[kind], left_out: &[] }, &objects, ObjectIndex(object)));
-        assert_eq!(hidden(ObjectType::Biped), [true, true, false]);
-        assert_eq!(hidden(ObjectType::Weapon), [false, false, true]);
+        let hidden = |kind| [0, 1, 2, 3].map(|object| hidden_with(Out { hidden: &[kind], left_out: &[] }, &objects, ObjectIndex(object)));
+        assert_eq!(hidden(ObjectType::Biped), [true, true, false, false]);
+        assert_eq!(hidden(ObjectType::Weapon), [false, false, true, false]);
         // Left out by itself, the biped takes the weapon it holds along.
-        let left_out = [0, 1, 2].map(|object| hidden_with(Out { hidden: &[], left_out: &[ObjectIndex(0)] }, &objects, ObjectIndex(object)));
-        assert_eq!(left_out, [true, true, false]);
+        let left_out = |objects_out: &[ObjectIndex]| [0, 1, 2, 3].map(|object| hidden_with(Out { hidden: &[], left_out: objects_out }, &objects, ObjectIndex(object)));
+        assert_eq!(left_out(&[ObjectIndex(0)]), [true, true, false, false]);
+        assert_eq!(left_out(&[ObjectIndex(3)]), [false, false, false, true]);
     }
 }
