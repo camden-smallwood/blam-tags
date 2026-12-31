@@ -159,6 +159,7 @@ fn frame(world: &RenderWorld, stages: FrameDesc) -> ViewFrame {
         camouflaged: false,
         only: None,
         hidden: Arc::default(),
+        left_out: Arc::default(),
         stages,
     }
 }

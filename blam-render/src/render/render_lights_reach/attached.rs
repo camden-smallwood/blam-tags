@@ -8,7 +8,7 @@ use std::sync::Arc;
 use blam_sim::objects::light_definitions::{LightDefinition, LitLight};
 use blam_sim::objects::light_world::RunningLight;
 use blam_sim::objects::object_lights_reach::{ReachLightMethod, ReachLitLight};
-use blam_sim::objects::object_placement::{LevelObjects, ObjectIndex, ObjectOrigin, ObjectType};
+use blam_sim::objects::object_placement::{LevelObjects, ObjectIndex, ObjectOrigin};
 use blam_sim::render::render_lights_reach::ReachLightDetails;
 use blam_sim::render::render_view::View;
 use blam_sim::structures::cluster_partitions::engine_point;
@@ -19,6 +19,7 @@ use blam_tags_definitions::runtime::TagReference;
 
 use super::programs::{DEPTH_COPY, INSIDE, LIGHT, LightRecord};
 use super::screen::GelTable;
+use crate::render::views::render_view_frame::Out;
 use crate::main::preview_load::LoadCx;
 use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_frame_slots::ReachSlot;
@@ -110,26 +111,29 @@ fn shows_color(color: [f32; 3], least: f32) -> bool {
 /// Whether what `object` carries shines in a view. The lights of a hidden type
 /// go with it; "only the selected" leaves all lights on.
 pub(crate) fn carrier_shown(input: &ViewInput, objects: &LevelObjects, object: ObjectIndex) -> bool {
-    carrier_shown_by(&input.hidden, input.only.is_some(), objects, object)
+    carrier_shown_by(Out::of(input), input.only.is_some(), objects, object)
 }
 
 /// [`carrier_shown`] by a view's `hidden` types and whether it shows only
 /// the selected, for what has no [`ViewInput`] at hand (a material's draw:
 /// `ViewFrame::hidden`).
-pub(crate) fn carrier_shown_by(hidden: &[ObjectType], only: bool, objects: &LevelObjects, object: ObjectIndex) -> bool {
-    hidden.is_empty() || only || !hidden_with(hidden, objects, object)
+pub(crate) fn carrier_shown_by(out: Out<'_>, only: bool, objects: &LevelObjects, object: ObjectIndex) -> bool {
+    out.is_empty() || only || !hidden_with(out, objects, object)
 }
 
 /// The longest chain of things that hold things.
 const LONGEST_CHAIN: usize = 16;
 
-/// Whether `object` is of a `hidden` type. For a variant's child or a held
-/// weapon the type is that of the placement it came with.
-fn hidden_with(hidden: &[ObjectType], objects: &LevelObjects, object: ObjectIndex) -> bool {
-    std::iter::successors(objects.get(object), |row| objects.get(row.parent?))
-        .take(LONGEST_CHAIN)
-        .find(|row| !matches!(row.origin, ObjectOrigin::VariantChild { .. } | ObjectOrigin::Held { .. }))
-        .is_some_and(|row| matches!(row.origin, ObjectOrigin::Placed { .. }) && hidden.contains(&row.kind))
+/// Whether `out` leaves `object` out. For a variant's child or a held
+/// weapon it is the placement it came with that counts.
+fn hidden_with(out: Out<'_>, objects: &LevelObjects, object: ObjectIndex) -> bool {
+    std::iter::successors(objects.get(object).map(|row| (object, row)), |(_, row)| {
+        let parent = row.parent?;
+        objects.get(parent).map(|row| (parent, row))
+    })
+    .take(LONGEST_CHAIN)
+    .find(|(_, row)| !matches!(row.origin, ObjectOrigin::VariantChild { .. } | ObjectOrigin::Held { .. }))
+    .is_some_and(|(at, row)| matches!(row.origin, ObjectOrigin::Placed { .. }) && out.leaves_out(row.kind, at))
 }
 
 /// Whether the `at`th cluster of the walk shows any of `sphere`.
@@ -302,7 +306,7 @@ pub(in crate::render) fn warm_shadowed_lights(cx: &FrameContext<'_>, casters: &C
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blam_sim::objects::object_placement::test_placed_object;
+    use blam_sim::objects::object_placement::{ObjectType, test_placed_object};
     use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 
     /// With no volumes a cluster shows nothing, and past the walk's end there is
@@ -347,8 +351,11 @@ mod tests {
             ],
             ..LevelObjects::default()
         };
-        let hidden = |kind| [0, 1, 2].map(|object| hidden_with(&[kind], &objects, ObjectIndex(object)));
+        let hidden = |kind| [0, 1, 2].map(|object| hidden_with(Out { hidden: &[kind], left_out: &[] }, &objects, ObjectIndex(object)));
         assert_eq!(hidden(ObjectType::Biped), [true, true, false]);
         assert_eq!(hidden(ObjectType::Weapon), [false, false, true]);
+        // Left out by itself, the biped takes the weapon it holds along.
+        let left_out = [0, 1, 2].map(|object| hidden_with(Out { hidden: &[], left_out: &[ObjectIndex(0)] }, &objects, ObjectIndex(object)));
+        assert_eq!(left_out, [true, true, false]);
     }
 }

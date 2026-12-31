@@ -246,6 +246,7 @@ impl Level {
             camouflaged: false,
             only: None,
             hidden: Arc::default(),
+            left_out: Arc::default(),
             stages: FrameDesc { stages, ..FrameDesc::default() },
         }
     }

@@ -60,6 +60,10 @@ pub struct ViewInput {
     /// Types of placed objects that are left out, with everything that hangs
     /// on them.
     pub hidden: Arc<[ObjectType]>,
+    /// Placed objects that are left out by themselves, whatever their type
+    /// (an app's hidden folders), ascending, with everything that hangs on
+    /// them: as `hidden` leaves out a type, and like it, `only` wins.
+    pub left_out: Arc<[ObjectIndex]>,
     /// "Only draw selected items": instance slots of the selected objects,
     /// ascending; `None`: all. An instance that belongs to an object
     /// (`Instance::object` is `Some`) and is not in it is out of the whole
@@ -91,7 +95,7 @@ impl ViewInput {
     /// The one test of `hidden` and `only`, for everything that gathers
     /// instances.
     pub fn shows(&self, world: WorldRef<'_>, slot: u32) -> bool {
-        if self.only.is_none() && self.hidden.is_empty() {
+        if self.only.is_none() && self.hidden.is_empty() && self.left_out.is_empty() {
             return true;
         }
         let Some(object) = world.instance(slot).object else { return true };
@@ -100,24 +104,56 @@ impl ViewInput {
 
     fn shows_object(&self, objects: &LevelObjects, object: ObjectIndex, slot: u32) -> bool {
         let Some(mut row) = objects.get(object) else { return true };
+        let mut placement = object;
         // What a variant or a unit brought along goes with it: the type that
         // counts is the placement's.
         while let ObjectOrigin::VariantChild { .. } | ObjectOrigin::Held { .. } = row.origin
-            && let Some(parent) = row.parent.and_then(|parent| objects.get(parent))
+            && let Some(at) = row.parent
+            && let Some(parent) = objects.get(at)
         {
-            row = parent;
+            (row, placement) = (parent, at);
         }
-        shows_row(row.origin, row.kind, slot, &self.hidden, self.only.as_deref())
+        let out = Out { hidden: &self.hidden, left_out: &self.left_out };
+        shows_row(row.origin, out.leaves_out(row.kind, placement), slot, self.only.as_deref())
+    }
+}
+
+/// What a view leaves out of its placed objects: [`ViewInput::hidden`]'s
+/// types and [`ViewInput::left_out`]'s objects.
+#[derive(Clone, Copy)]
+pub(crate) struct Out<'a> {
+    pub hidden: &'a [ObjectType],
+    pub left_out: &'a [ObjectIndex],
+}
+
+impl Out<'_> {
+    pub(crate) fn of(input: &ViewInput) -> Out<'_> {
+        Out { hidden: &input.hidden, left_out: &input.left_out }
+    }
+
+    pub(crate) fn of_frame(frame: &ViewFrame) -> Out<'_> {
+        Out { hidden: &frame.hidden, left_out: &frame.left_out }
+    }
+
+    /// Whether it leaves nothing out.
+    pub(crate) fn is_empty(self) -> bool {
+        self.hidden.is_empty() && self.left_out.is_empty()
+    }
+
+    /// Whether the placement `object`, of type `kind`, is left out.
+    pub(crate) fn leaves_out(self, kind: ObjectType, object: ObjectIndex) -> bool {
+        self.hidden.contains(&kind) || self.left_out.binary_search(&object).is_ok()
     }
 }
 
 /// Whether an object that came about by `origin` shows with its instance
 /// `slot`.
-fn shows_row(origin: ObjectOrigin, kind: ObjectType, slot: u32, hidden: &[ObjectType], only: Option<&[u32]>) -> bool {
+/// `left_out`: whether the placement is left out by its type or by itself.
+fn shows_row(origin: ObjectOrigin, left_out: bool, slot: u32, only: Option<&[u32]>) -> bool {
     match (origin, only) {
         (ObjectOrigin::Sky { .. }, _) => true,
         (_, Some(only)) => only.binary_search(&slot).is_ok(),
-        (ObjectOrigin::Placed { .. }, None) => !hidden.contains(&kind),
+        (ObjectOrigin::Placed { .. }, None) => !left_out,
         (ObjectOrigin::VariantChild { .. } | ObjectOrigin::Held { .. } | ObjectOrigin::Made | ObjectOrigin::Opened, None) => true,
     }
 }
@@ -249,6 +285,8 @@ pub struct ViewFrame {
     /// [`ViewInput::hidden`], for what a material draws by object itself
     /// (Halo 2's live decals).
     pub hidden: Arc<[ObjectType]>,
+    /// [`ViewInput::left_out`], for the same.
+    pub left_out: Arc<[ObjectIndex]>,
     pub stages: FrameDesc,
 }
 
@@ -697,14 +735,27 @@ mod tests {
     #[test]
     fn only_selected_wins_over_hidden_types() {
         let placed = ObjectOrigin::Placed { created: 0, placement: 0 };
-        let hidden = [ObjectType::Vehicle];
-        let shows = |origin, only| shows_row(origin, ObjectType::Vehicle, 7, &hidden, only);
+        let hidden = Out { hidden: &[ObjectType::Vehicle], left_out: &[] };
+        let shows = |origin, only| shows_row(origin, hidden.leaves_out(ObjectType::Vehicle, ObjectIndex(2)), 7, only);
         assert!(!shows(placed, None));
         assert!(shows(placed, Some(&[3, 7])));
         assert!(!shows(placed, Some(&[3])));
         assert!(shows(ObjectOrigin::Sky { index: 0 }, Some(&[])), "the sky is no item");
         assert!(shows(ObjectOrigin::Made, None), "a flock member has no placement whose type counts");
         assert!(!shows(ObjectOrigin::Made, Some(&[3])));
+    }
+
+    /// An object left out by itself goes as a hidden type does, its type
+    /// and the others' aside, and a selected one still shows.
+    #[test]
+    fn an_object_left_out_goes_by_itself() {
+        let placed = ObjectOrigin::Placed { created: 0, placement: 0 };
+        let out = Out { hidden: &[], left_out: &[ObjectIndex(2), ObjectIndex(5)] };
+        assert!(out.leaves_out(ObjectType::Scenery, ObjectIndex(5)));
+        assert!(!out.leaves_out(ObjectType::Scenery, ObjectIndex(3)), "another of its type stays");
+        assert!(!shows_row(placed, out.leaves_out(ObjectType::Scenery, ObjectIndex(2)), 7, None));
+        assert!(shows_row(placed, out.leaves_out(ObjectType::Scenery, ObjectIndex(2)), 7, Some(&[7])), "only wins");
+        assert!(shows_row(ObjectOrigin::Made, true, 7, None), "a flock member isn't a placement");
     }
 
     #[test]
@@ -734,6 +785,7 @@ mod tests {
             overlay: Arc::default(),
             labels: None,
             hidden: Arc::default(),
+            left_out: Arc::default(),
             only: None,
             studio: None,
         };

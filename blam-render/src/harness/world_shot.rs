@@ -582,6 +582,7 @@ fn everything_of(view: View, studio: Option<Arc<StudioInput>>) -> ViewInput {
         overlay: Arc::default(),
         labels: None,
         hidden: Arc::default(),
+        left_out: Arc::default(),
         only: None,
         studio,
     }
@@ -637,6 +638,7 @@ fn at_app_frame(input: &ViewInput, app_frame: u64) -> ViewInput {
         overlay: Arc::clone(&input.overlay),
         labels: input.labels.clone(),
         hidden: Arc::clone(&input.hidden),
+        left_out: Arc::clone(&input.left_out),
         only: input.only.clone(),
         studio: input.studio.clone(),
     }

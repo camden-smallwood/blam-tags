@@ -100,6 +100,7 @@ fn frame(world: &RenderWorld, game: GameView) -> ViewFrame {
         camouflaged: false,
         only: None,
         hidden: Arc::default(),
+        left_out: Arc::default(),
         stages: FrameDesc::default(),
     }
 }

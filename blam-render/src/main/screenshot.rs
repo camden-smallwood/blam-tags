@@ -645,7 +645,7 @@ fn recipes(
         };
         let mut input = ViewInput {
             view, studio, labels: None, layers: input.layers, color: input.color, all_clusters: input.all_clusters,
-            app_frame: input.app_frame, overlay: Arc::new(input.overlay.for_still()), hidden: input.hidden.clone(), only: input.only.clone(),
+            app_frame: input.app_frame, overlay: Arc::new(input.overlay.for_still()), hidden: input.hidden.clone(), left_out: input.left_out.clone(), only: input.only.clone(),
         };
         let window_lens = zoom_in_camera && input.layers.shown(Layer::Post);
         let mut frame = world.view_frame(&mut still, &input, &caps);

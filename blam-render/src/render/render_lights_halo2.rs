@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use blam_sim::render::render_layers_dx9::Dx9Layer;
 
+use crate::render::views::render_view_frame::Out;
 use crate::rasterizer::rasterizer_sampler_state_cache::{Filter, SamplerState};
 use crate::render::render_instance::DrawableTags;
 use crate::render::render_stages::{DrawOrder, PassFilter, Select, StageDesc, StageView, TargetRef, TargetSet};
@@ -306,8 +307,8 @@ impl FrameFeature<Halo2Game> for Halo2Lights {
             let Some(at) = listed(row.listing.as_ref()) else { continue };
             let objects = cx.world.objects.objects();
             let owner = row.object.and_then(|object| objects.get(object));
-            let root = owner.and_then(|owner| objects.get(owner.root));
-            if cx.input.only.is_none() && root.is_some_and(|root| cx.input.hidden.contains(&root.kind)) {
+            let root = owner.and_then(|owner| Some((owner.root, objects.get(owner.root)?)));
+            if cx.input.only.is_none() && root.is_some_and(|(at, root)| Out::of(cx.input).leaves_out(root.kind, at)) {
                 continue;
             }
             let parent = owner.filter(|_| !row.made_by_effect).map(|owner| owner.root.0);

@@ -13,6 +13,7 @@ use blam_sim::visibility::visibility_portal_traversal_halo1::CeVisibility;
 use blam_sim::visibility::visibility_projections_and_volumes::{SphereTest, visibility_volume_test_sphere};
 use blam_tags::math::real_math::BoundingSphere;
 
+use crate::render::views::render_view_frame::Out;
 use crate::render::render_game_frame::ViewContext;
 use crate::render::render_lights_screen::{ClassicLight, ClassicLights};
 
@@ -74,8 +75,8 @@ pub(super) fn select(cx: &ViewContext<'_>, lists: &CeLightAdmission, reflection:
     let mut found = ClassicLights::default();
     for index in lists.gathered(cx, rows.len(), reflection) {
         let Some(&row) = rows.get(index as usize) else { continue };
-        let owner = row.object.and_then(|object| cx.world.objects.objects().get(object));
-        let hidden = owner.is_some_and(|owner| cx.input.hidden.contains(&owner.kind));
+        let owner = row.object.and_then(|object| Some((object, cx.world.objects.objects().get(object)?)));
+        let hidden = owner.is_some_and(|(at, owner)| Out::of(cx.input).leaves_out(owner.kind, at));
         if hidden && cx.input.only.is_none() {
             continue;
         }

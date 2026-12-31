@@ -27,6 +27,7 @@ use blam_tags::math::RealPoint3d;
 use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 use blam_tags::math::real_math::{BoundingSphere, SphereTest, sphere_test};
 
+use crate::render::views::render_view_frame::Out;
 use crate::effects::effect_feed::effect_pvs_row;
 use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
 use crate::rasterizer::rasterizer_occlusion_queries::{FlareCounter, FlareCurveRead, FlarePace, FlarePatch, FlareQuery, shares_target, shown_share};
@@ -606,7 +607,7 @@ impl FlareFeature {
         }
         if flare.object.and_then(|object| state.objects().get(object)).is_some_and(|object| {
             let root = object.root;
-            state.objects().get(root).is_some_and(|root_row| cx.input.hidden.contains(&root_row.kind))
+            state.objects().get(root).is_some_and(|root_row| Out::of(cx.input).leaves_out(root_row.kind, root))
                 && cx.input.only.as_ref().is_none_or(|slots| {
                     !slots.iter().copied().filter(|&slot| (slot as usize) < cx.world.instances.len()).any(|slot| {
                         cx.world.instance(slot).object.and_then(|object| state.objects().get(object)).is_some_and(|selected| selected.root == root)
@@ -1023,6 +1024,7 @@ mod tests {
             overlay: Arc::default(),
             labels: None,
             hidden: Arc::default(),
+            left_out: Arc::default(),
             only: None,
             studio: None,
         };
