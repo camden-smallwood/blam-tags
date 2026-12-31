@@ -40,6 +40,7 @@ use crate::render::render_layer_filter::Layer;
 use crate::render::render_lens_flares::patches;
 use crate::render::render_lens_flares_halo1::CeLevelFlares;
 use crate::render::render_lens_flares_halo4::transition_steps;
+use crate::render::render_lights_reach::carrier_shown_by;
 use crate::render::render_quad_batches::{FlareTexels, QuadKey, QuadList, QuadLook, QuadProgram, QuadRecord, QuadShaders, quad_indices, quad_mesh};
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_sort::SortKey;
@@ -605,9 +606,11 @@ impl FlareFeature {
                 return sky == Some(index);
             }
         }
-        if flare.object.and_then(|object| state.objects().get(object)).is_some_and(|object| {
-            let root = object.root;
-            state.objects().get(root).is_some_and(|root_row| Out::of(cx.input).leaves_out(root_row.kind, root))
+        // Its own placement counts, not the one that placement hangs on. Among only the
+        // selected, a flare left out shows with any of its family.
+        if flare.object.and_then(|object| Some((object, state.objects().get(object)?))).is_some_and(|(object, row)| {
+            let root = row.root;
+            !carrier_shown_by(Out::of(cx.input), false, state.objects(), object)
                 && cx.input.only.as_ref().is_none_or(|slots| {
                     !slots.iter().copied().filter(|&slot| (slot as usize) < cx.world.instances.len()).any(|slot| {
                         cx.world.instance(slot).object.and_then(|object| state.objects().get(object)).is_some_and(|selected| selected.root == root)
@@ -1015,7 +1018,11 @@ mod tests {
     /// Which of `flares` `feature` lists in `world` for a view that found
     /// `visible`.
     fn listed_in(world: &RenderWorld, feature: &FlareFeature, flares: &[RunningFlare], visible: &VisibleLevel) -> Vec<bool> {
-        let input = ViewInput {
+        listed_by(world, feature, flares, visible, &input_leaving_out(&[]))
+    }
+
+    fn input_leaving_out(left_out: &[u32]) -> ViewInput {
+        ViewInput {
             view: View::default(),
             layers: LevelLayers::ALL_ON,
             color: None,
@@ -1024,15 +1031,19 @@ mod tests {
             overlay: Arc::default(),
             labels: None,
             hidden: Arc::default(),
-            left_out: Arc::default(),
+            left_out: left_out.iter().copied().map(ObjectIndex).collect(),
             only: None,
             studio: None,
-        };
+        }
+    }
+
+    /// [`listed_in`] for a view with `input`.
+    fn listed_by(world: &RenderWorld, feature: &FlareFeature, flares: &[RunningFlare], visible: &VisibleLevel, input: &ViewInput) -> Vec<bool> {
         let cx = ViewContext {
             grain_frame: 0,
             world: WorldRef { assets: &world.assets, instances: &world.instances, objects: &world.objects },
             sim: &world.sim,
-            input: &input,
+            input,
             time: 0.0,
             dt: 0.0,
             visible: Some(visible),
@@ -1104,6 +1115,27 @@ mod tests {
         assert!(!sky.listed(&view, &reached(&[0, 1, 2]), Some(1)));
         assert!(!sky.listed(&view, &reached(&[0, 1, 2]), None));
         assert!(FlareListing::Always.listed(&view, &reached(&[]), None));
+    }
+
+    /// A placement can hang on another (Halo 3 on). Object 1 hangs on object 0:
+    /// each one's flare goes with its own placement, as its geometry does.
+    #[test]
+    fn a_flare_is_left_out_with_its_own_placement() {
+        let game = GameId::Halo3;
+        let mut world = world_of(game);
+        let mut objects = LevelObjects::clone(world.objects.objects());
+        for (at, row) in objects.objects.iter_mut().enumerate() {
+            row.origin = ObjectOrigin::Placed { created: at as u32, placement: at as u32 };
+        }
+        objects.objects[1].parent = Some(ObjectIndex(0));
+        let tags = test_kits::documents(game, Vec::new()).tags();
+        world.objects = Arc::new(ObjectStates::new(Arc::new(objects), &ObjectClips::new(&tags)));
+        let flares = [0, 1, 2].map(|object| running(FlareSourceKind::Attachment, Some(object), None));
+        let listed = |left_out: &[u32]| listed_by(&world, &level_feature(game), &flares, &reached(&[0, 1, 2]), &input_leaving_out(left_out));
+        assert_eq!(listed(&[]), [true, true, true]);
+        assert_eq!(listed(&[0]), [false, true, true], "the parent alone");
+        assert_eq!(listed(&[1]), [true, false, true], "the child alone");
+        assert_eq!(listed(&[0, 1]), [false, false, true]);
     }
 
     /// An effect's flare is listed by the cluster of the effect itself, not by
